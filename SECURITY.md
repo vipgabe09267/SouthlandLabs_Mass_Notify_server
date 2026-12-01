@@ -1,4 +1,4 @@
-> The current published prerelease is **0.2.0-beta**. Historical test results apply to the release named in each section.
+> The current published prerelease is **0.2.1-beta**. Historical test results apply to the release named in each section.
 
 # Security policy
 
@@ -14,7 +14,7 @@ Do not publish configuration, API keys, passwords, authenticator seeds, AMI cred
 
 ## Supported releases
 
-The supported prerelease is currently `0.2.0-beta`, published under tag `v0.2.0-beta`. Verify the signed manifest and the installer and package hashes before use. [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.0-beta).
+The supported prerelease is currently `0.2.1-beta`, published under tag `v0.2.1-beta`. Verify the signed manifest and the installer and package hashes before use. [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.1-beta).
 
 The earlier uppercase V0.1.9-beta release/downloads and the version-out-of-scope v0.1.10-beta release/downloads were withdrawn on 2026-11-03 and 2026-11-04 respectively. The MFA/history recovery fixes are retained. Only proved monotonic TOTP-counter and associated operator-access revision progress can enter separate durable targets; every other setting remains exact. Original snapshots, write intentions, ciphertext evidence and authenticated carrier records remain protected. Unknown missing history still requires matching evidence or a valid explicit administrator decision. L passed 424/424 independent isolated suites with required browser/schema checks and both bounded native cases: fresh 0.1.9 installation and explicit authenticated 0.1.10-to-0.1.9 PHP-FPM/HTTPS correction. Public assets and exact-tag provenance were verified. J/H/G qualification below remains historical, separate from L. The user reports that 0.1.10-beta installed successfully, passed 16 doctor checks and preserved MFA/settings/keys after the administrator explicitly accepted 21 missing history records. This is user-reported, not independent target qualification of the new 0.1.9-beta artifacts. See [qualification boundaries](docs/QUALIFICATION_MATRIX.md).
 
@@ -67,6 +67,8 @@ External voice admission inspects the supported FreePBX route before queuing and
 Active, staged and retained settings use AES-256-GCM with fresh 96-bit nonces, authenticated format/key identifiers and random 256-bit keys. Decoded settings are bounded to 2 MiB and stored envelopes to 3 MiB. Missing keys, damaged ciphertext or unsafe existing files block access instead of replacing settings with defaults.
 
 The central file is `/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config`, owned by Asterisk at mode `0640`. Its separate keyring is `/etc/sls-mass-notify/config-keys.json`, `root:asterisk` mode `0640` beneath a mode `0750` directory. Protected root maintenance rotates the active key after 365 days and retains recovery keys. This creates no rotation endpoint or listener.
+
+The key and its directory grant the named Asterisk account its ordinary group access where the filesystem supports POSIX access lists. This lets a native FreePBX backup read the key when the vendor command switches users and retains the invoking group. Rotation applies the access list before publishing a new keyring.
 
 At-rest encryption cannot isolate secrets from the PBX runtime account that needs them. Decrypted settings and complete exports contain reusable credentials. Desktop inner encryption is portable and cannot protect against theft of the complete configuration.
 

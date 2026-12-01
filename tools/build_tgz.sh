@@ -54,6 +54,7 @@ mkdir -p "${DIST_DIR}"
 rm -f "${PACKAGE}"
 
 command python3 -B "${ROOT_DIR}/tools/check_release_docs.py" --top-level-mirrors
+command python3 -B "${ROOT_DIR}/tools/check_release_identity.py"
 
 command python3 "${ROOT_DIR}/tools/verify_passkey_vendor.py"
 PHP_LINT_VERSION_ID="$(php -n -r 'echo PHP_VERSION_ID;')"
@@ -233,6 +234,7 @@ php "${ROOT_DIR}/tools/test_delivery_rehearsal.php"
 php "${ROOT_DIR}/tools/test_desktop_capacity.php"
 php "${ROOT_DIR}/tools/test_sms_bulkvs.php"
 php "${ROOT_DIR}/tools/test_general_settings_save.php"
+php "${ROOT_DIR}/tools/test_desktop_client_revocation.php"
 php "${ROOT_DIR}/tools/test_desktop_fleet.php"
 python3 "${ROOT_DIR}/tools/test_collaboration_webhooks.py"
 python3 "${ROOT_DIR}/tools/test_outbound_voice_ui.py"
@@ -590,6 +592,8 @@ python3 "${ROOT_DIR}/tools/test_installer_daemon_clients.py"
 python3 "${ROOT_DIR}/tools/test_installer_dashboard_preservation.py"
 python3 "${ROOT_DIR}/tools/test_installer_download_deadline_v020.py"
 python3 "${ROOT_DIR}/tools/test_installer_download_worker_lifetime_v020.py"
+python3 "${ROOT_DIR}/tools/test_installer_framework_menu.py"
+python3 "${ROOT_DIR}/tools/test_installer_native_cli_completion.py"
 python3 "${ROOT_DIR}/tools/test_installer_interrupted_evidence.py"
 python3 "${ROOT_DIR}/tools/test_installer_keeper_owned_configuration.py"
 python3 "${ROOT_DIR}/tools/test_installer_lifecycle_v020.py"
@@ -688,7 +692,7 @@ for required in \
   EnterpriseContinuity.php views/enterprise_lite.php \
   docs/INSTALLER_OPERATIONS.md docs/REBRANDING.md docs/SECURITY_AUDIT_0.1.9.md docs/THREAT_MODEL_0.1.9.md docs/ENTERPRISE_ACCEPTANCE.md docs/READINESS_REVIEW_0.1.6.md PhoneInventory.php ScheduleProgrammes.php ControlIdempotency.php BrowserPush.php BrowserEvents.php EnterpriseAnnouncementChannels.php EnterpriseDeliveryConnector.php ScopedTls.php IncidentLanguages.php \
   views/identity_labs.css views/schedule_programmes.php views/schedule_programmes.js views/programme_visual_calendar.js views/schedule_programmes.css views/installation_profile.php views/system_recording_browser.js portal/subscriber-worker.js \
-  bin/sls_mass_notify/sls_speech_admission.py bin/sls_mass_notify/sls_render_paging_prompt.py bin/sls_mass_notify/sls_piper_worker.py bin/sls_mass_notify/sls_desktop_history.py bin/sls_mass_notify/sls_desktop_feed_cache.py bin/sls_mass_notify/sls_php_security.py bin/sls_mass_notify/php-security-policy.json bin/sls_mass_notify/sls_phone_inventory.py bin/sls_mass_notify/sls_install_transaction.py bin/sls_mass_notify/sls_install_doctor.py bin/sls_mass_notify/sls_web_readiness.py bin/sls_mass_notify/sls_update_status.py bin/sls_mass_notify/sls_atomic_json.php bin/sls_mass_notify/sls_atomic_json.py \
+  bin/sls_mass_notify/sls_speech_admission.py bin/sls_mass_notify/sls_render_paging_prompt.py bin/sls_mass_notify/sls_piper_worker.py bin/sls_mass_notify/sls_desktop_history.py bin/sls_mass_notify/sls_desktop_feed_cache.py bin/sls_mass_notify/sls_php_security.py bin/sls_mass_notify/php-security-policy.json bin/sls_mass_notify/sls_phone_inventory.py bin/sls_mass_notify/sls_install_transaction.py bin/sls_mass_notify/sls_install_doctor.py bin/sls_mass_notify/sls_web_readiness.py bin/sls_mass_notify/sls_apache_probe_inventory.py bin/sls_mass_notify/sls_update_status.py bin/sls_mass_notify/sls_atomic_json.php bin/sls_mass_notify/sls_atomic_json.py \
   docs/OPERATORS.md docs/TRIGGERS.md docs/RELEASE_TRUST.md docs/PAGING.md \
   docs/ENTERPRISE_OPERATIONS.md docs/ENTERPRISE_LABS_PLAN.md docs/ENTERPRISE_CLUSTER.md docs/ENTERPRISE_IDENTITY.md docs/ENTERPRISE_INTEGRATIONS.md \
   LabsSafety.php BetaNotice.php BetaNoticeService.php views/beta_notice.php views/beta_notice.css views/beta_notice.js EnterpriseAdministration.php EnterpriseOperations.php EnterpriseOperationsConfig.php EnterpriseOperationsStore.php EnterpriseApprovalService.php EnterpriseFloorplanStore.php EnterpriseFloorplanAudit.php EnterpriseFloorplanReferences.php page.slsmassnotifyserver_enterprise.php views/enterprise.php views/enterprise.css views/save_state.js views/enterprise.js \
@@ -699,7 +703,7 @@ for required in \
   AudienceLimits.php DeliveryRehearsal.php \
   RadioGateway.php \
   Monitoring.php MailEvidence.php bin/sls_mass_notify/sls_mail_evidence.py bin/sls_mass_notify/sls_support_snapshot.py bin/sls_mass_notify/sls_nws_http.py bin/sls_mass_notify/sls_weather_payload.py \
-  module.xml Slsmassnotifyserver.class.php ImmediateSettings.php InitializationJournal.php StatusHealth.php LocalWebProbe.php AdvertisedAddress.php EncryptedConfig.php AdminAudit.php OperationalBackup.php AnnouncementDelivery.php AnnouncementLimits.php AnnouncementPreview.php DeliveryReview.php SpeechRules.php RegionalVoices.php DesktopFleet.php AnnouncementAdmission.php ScheduledDelivery.php SchedulePresentation.php ScheduleCalendar.php views/schedule_calendar.php UpdatePolicy.php DesktopCapacity.php PhoneEventService.php OutboundVoice.php AnnouncementEmail.php AnnouncementSms.php RecipientSelection.php TestProfiles.php SupportDiagnostics.php DeploymentReadiness.php DeploymentAcceptance.php DeviceAcceptance.php views/deployment_readiness.php views/device_acceptance.php views/device_acceptance.js Backup.php Restore.php install.php uninstall.php \
+  module.xml Slsmassnotifyserver.class.php ImmediateSettings.php InitializationJournal.php StatusHealth.php LocalWebProbe.php DesktopTransportProbe.php AdvertisedAddress.php EncryptedConfig.php AdminAudit.php OperationalBackup.php AnnouncementDelivery.php AnnouncementLimits.php AnnouncementPreview.php DeliveryReview.php SpeechRules.php RegionalVoices.php DesktopFleet.php AnnouncementAdmission.php ScheduledDelivery.php SchedulePresentation.php ScheduleCalendar.php views/schedule_calendar.php UpdatePolicy.php DesktopCapacity.php PhoneEventService.php OutboundVoice.php AnnouncementEmail.php AnnouncementSms.php RecipientSelection.php TestProfiles.php SupportDiagnostics.php DeploymentReadiness.php DeploymentAcceptance.php DeviceAcceptance.php views/deployment_readiness.php views/device_acceptance.php views/device_acceptance.js Backup.php Restore.php install.php uninstall.php \
   views/outbound_voice.php views/recipient_selection.php views/announcement_email.php views/announcement_email_selector.php views/announcement_sms.php views/announcement_sms_selector.php \
   ApiCredentialManagement.php ApiPermissionGuards.php views/api_credentials.php api/sls-mass-notify/index.php api/sls-mass-notify/security.php api/sls-mass-notify/event-log.php api/sls-mass-notify/sms-callback.php api/sls-mass-notify/sms/Config.php api/sls-mass-notify/sms/Store.php api/sls-mass-notify/sms/Continuity.php api/sls-mass-notify/sms/Provider.php api/sls-mass-notify/sms/Service.php api/sls-mass-notify/sms/.htaccess api/sls-mass-notify/sms/vendor/twilio/RequestValidator.php api/sls-mass-notify/sms/vendor/twilio/Values.php api/sls-mass-notify/sms/vendor/twilio/LICENSE api/sls-mass-notify/sms/vendor/twilio/UPSTREAM.json \
   PasswordBlocklist.php resources/common-passwords.sha256 resources/common-passwords.source.json resources/common-passwords.LICENSE \
@@ -843,5 +847,6 @@ if [ -z "${EXPECTED_INSTALLER_HASH}" ] || [ "${ACTUAL_PACKAGE_HASH}" != "${EXPEC
 fi
 
 sha256sum "${PACKAGE}"
+python3 -B "${ROOT_DIR}/tools/check_release_identity.py" --package "${PACKAGE}"
 if [[ "$UNSIGNED" == 0 ]]; then python3 "${ROOT_DIR}/tools/sign_release.py"; fi
 printf '%s\n' "${PACKAGE}"

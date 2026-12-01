@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Actual shell signals and durable evidence in private installer fixtures."""
 import importlib.util
+import fcntl
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -80,11 +82,268 @@ class Interruptions(unittest.TestCase):
             self.assertFalse((Path(name)/'recovery').exists())
 
 
+class DebianPackageLocks(unittest.TestCase):
+    """Exercise the native apt binary against separate metadata, archives and status."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix='sls-native-apt-')
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        for name in ('etc/parts','etc/sources','lists/partial','cache/archives/partial','state/updates','log'):
+            (self.root/name).mkdir(parents=True)
+        (self.root/'etc/sources.list').touch()
+        (self.root/'state/status').write_text(
+            'Package: sll-qa-installed\nStatus: install ok installed\nArchitecture: all\n'
+            'Version: 1\nDescription: isolated no-action package\n\n')
+        self.config = self.root/'apt.conf'
+        paths = {'Dir::Etc::Parts':'etc/parts','Dir::Etc::main':'etc/absent',
+            'Dir::Etc::sourcelist':'etc/sources.list','Dir::Etc::sourceparts':'etc/sources',
+            'Dir::State':'state','Dir::State::status':'state/status','Dir::State::Lists':'lists',
+            'Dir::Cache':'cache','Dir::Cache::archives':'cache/archives','Dir::Log':'log'}
+        self.config.write_text(''.join(f'{key} "{self.root / name}";\n' for key,name in paths.items())
+            + 'Dir::Bin::dpkg "/bin/false";\nAPT::Architecture "amd64";\nAPT::Get::Assume-No "true";\n')
+
+    def locked_command(self, resource, action, release, package='sll-qa-installed'):
+        command = '''source "$1"
+if [ "$2" = installer ]; then
+    if apt-get "${@:3}"; then exit 0; else code=$?; fi
+else
+    if sls_installer_apt "$2" 2 "${@:3}"; then exit 0; else code=$?; fi
+fi
+printf 'category=%s\nsolution=%s\n' "$INSTALL_ERROR_CATEGORY" "$INSTALL_SOLUTION"
+exit "$code"
+'''
+        mode='bootstrap' if action=='update' else 'installer' if release else 'supervised'
+        args=['bash','-c',command,'fixture',str(SOURCE),mode,action]
+        if action=='install':
+            args.append(package)
+        with (self.root/resource).open('a+b') as lock:
+            fcntl.lockf(lock,fcntl.LOCK_EX)
+            with subprocess.Popen(args,env={**os.environ,'APT_CONFIG':str(self.config)},
+                    stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as child:
+                if release:
+                    time.sleep(.55)
+                    self.assertIsNone(child.poll(),'A short-lived native lock ended the attempt')
+                    fcntl.lockf(lock,fcntl.LOCK_UN)
+                stdout=child.communicate(timeout=12)[0]
+        return child.returncode,stdout
+
+    def test_short_frontend_lock_releases_into_the_same_install(self):
+        code,output=self.locked_command('state/lock-frontend','install',True)
+        self.assertEqual(code,0,output)
+        self.assertIn('sll-qa-installed is already the newest version',output)
+
+    def test_short_lists_lock_releases_into_the_same_refresh(self):
+        code,output=self.locked_command('lists/lock','update',True)
+        self.assertEqual(code,0,output)
+
+    def test_persistent_dpkg_and_lists_locks_have_a_specific_remediation(self):
+        for path,action in [('state/lock-frontend','install'),('state/lock','install'),('lists/lock','update')]:
+            with self.subTest(resource=path):
+                code,output=self.locked_command(path,action,False)
+                self.assertEqual(code,100,output)
+                self.assertIn('category=debian_package_manager_busy',output)
+                self.assertIn('package operation to finish',output)
+
+    def test_unavailable_package_preserves_native_error_and_does_not_report_lock(self):
+        result=subprocess.run(['bash','-c','source "$1"; sls_installer_apt bootstrap 2 install sll-qa-absent',
+            'fixture',str(SOURCE)],env={**os.environ,'APT_CONFIG':str(self.config)},capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode,100,result.stdout+result.stderr)
+        self.assertIn('Unable to locate package',result.stdout+result.stderr)
+        self.assertNotIn('package operation to finish',result.stdout+result.stderr)
+
+    def test_lock_released_before_unrelated_package_failure(self):
+        code,output=self.locked_command('state/lock-frontend','install',True,'sll-qa-absent')
+        self.assertEqual(code,100,output)
+        self.assertIn('Unable to locate package',output)
+        self.assertNotIn('category=debian_package_manager_busy',output)
+
+
 class Journal(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         spec=importlib.util.spec_from_file_location('transaction_fixture',BIN/'sls_install_transaction.py')
         cls.module=importlib.util.module_from_spec(spec);spec.loader.exec_module(cls.module)
+
+    def test_failed_operation_is_bounded_and_survives_completion(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)/'journal'
+            transaction=self.module.begin(root)
+            self.module.record_incident(transaction,'served_php_verification_failed',17)
+            self.module.record_incident(transaction,'install_command_failed',1)
+            self.module.update(transaction,'abandoned',{})
+            self.module.clean_completed_evidence(self.module.state(transaction))
+            incident=self.module.state(transaction)['incident']
+            self.assertEqual(incident['category'],'served_php_verification_failed')
+            self.assertEqual(incident['exit_code'],17)
+            self.assertEqual(incident['stage'],'initialization')
+            self.assertEqual(set(incident),{'category','exit_code','stage'})
+            for category in ('Sensitive response body', 'token_'+('a'*20)):
+                with self.assertRaises(self.module.TransactionError):
+                    self.module.record_incident(transaction,category,1)
+
+    def test_interrupted_incident_rename_leaves_recognized_unpromoted_evidence(self):
+        with tempfile.TemporaryDirectory() as name:
+            transaction=self.module.begin(Path(name)/'journal')
+            child=os.fork()
+            if child==0:
+                with patch.object(self.module.os,'replace',side_effect=lambda *args,**kwargs:os._exit(37)):
+                    self.module.record_incident(transaction,'module_registry_failed',7)
+                os._exit(99)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child,0)[1]),37)
+            afterimages=self.module.journal_temporaries(transaction)
+            self.assertEqual(len(afterimages),1)
+            self.assertEqual(next(iter(afterimages.values()))['incident']['category'],'module_registry_failed')
+            self.assertNotIn('incident',self.module.state(transaction))
+
+    def test_incident_reader_requires_the_complete_bounded_record(self):
+        with tempfile.TemporaryDirectory() as name:
+            transaction=self.module.begin(Path(name)/'journal')
+            clean=self.module.state(transaction)
+            good={'category':'install_command_failed','exit_code':8,'stage':'initialization'}
+            for invalid in (dict(good,detail='private'),dict(good,category='unexpected'),
+                            dict(good,stage='raw output'),dict(good,exit_code=True),
+                            dict(good,category=[]),dict(good,stage={}),None):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaises(self.module.TransactionError):
+                        self.module.validate_state(dict(clean,incident=invalid),transaction)
+
+    def test_process_loss_at_commit_publication_boundaries(self):
+        # These are process exits around real filesystem calls. The kernel and
+        # filesystem stay up, so this cannot establish persistence after power loss.
+        for boundary,committed in (('before_file_sync',False),('before_rename',False),
+                                   ('before_directory_sync',True),('after_directory_sync',True)):
+            with self.subTest(boundary=boundary),tempfile.TemporaryDirectory() as name:
+                tx=self.module.begin(Path(name)/'journal')
+                prior=self.module.state(tx)
+                child=os.fork()
+                if child==0:
+                    sync=os.fsync
+                    replace=os.replace
+                    def interrupted_sync(fd):
+                        directory=stat.S_ISDIR(os.fstat(fd).st_mode)
+                        if (boundary=='before_file_sync' and not directory
+                                or boundary=='before_directory_sync' and directory):
+                            os.kill(os.getpid(),signal.SIGKILL)
+                        sync(fd)
+                        if boundary=='after_directory_sync' and directory:
+                            os.kill(os.getpid(),signal.SIGKILL)
+                    def interrupted_replace(*args,**kwargs):
+                        if boundary=='before_rename':
+                            os.kill(os.getpid(),signal.SIGKILL)
+                        return replace(*args,**kwargs)
+                    try:
+                        with patch.object(os,'fsync',side_effect=interrupted_sync),patch.object(os,'replace',side_effect=interrupted_replace):
+                            self.module.update(tx,'committed',{})
+                    finally:
+                        os._exit(99)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child,0)[1]),-signal.SIGKILL)
+                if committed:
+                    self.assertEqual(self.module.state(tx)['phase'],'committed')
+                    self.module.acknowledge_commit(tx)
+                    with self.assertRaises(self.module.TransactionError):
+                        self.module.update(tx,'recovering',{})
+                else:
+                    self.assertEqual(self.module.state(tx),prior)
+                    with self.assertRaises(self.module.TransactionError):
+                        self.module.acknowledge_commit(tx)
+
+    def test_durable_commit_is_terminal_even_when_evidence_cleanup_fails(self):
+        with tempfile.TemporaryDirectory() as name:
+            transaction=self.module.begin(Path(name)/'journal')
+            with self.assertRaises(self.module.TransactionError):
+                self.module.acknowledge_commit(transaction)
+            self.module.update(transaction,'committed',{})
+            with patch.object(self.module.os,'fsync',side_effect=OSError('disk unavailable')):
+                with self.assertRaises(OSError):
+                    self.module.acknowledge_commit(transaction)
+            self.module.acknowledge_commit(transaction)
+            with self.assertRaises(self.module.TransactionError):
+                self.module.update(transaction,'recovery_failed',{})
+            harness=r'''source "$1"
+INSTALL_COMMITTED=1; INSTALL_TRANSACTION_DIR="$2"; TRANSACTION_TOOL="$2/unavailable-helper"
+INSTALL_NOTIFICATION_SIDE_EFFECTS=0; RECOVERY_DIR="$2/evidence"
+mkdir "$RECOVERY_DIR"
+persist_install_transaction(){ printf 'journal %s\n' "$1"; }
+record_install_failure(){ printf 'reported-failure\n'; }
+clear_install_failure(){ :; }
+trap guard_config_on_exit EXIT
+exit 0
+'''
+            result=subprocess.run(['bash','-c',harness,'fixture',str(SOURCE),name],capture_output=True,text=True)
+            self.assertEqual(result.returncode,0,result.stderr+result.stdout)
+            self.assertIn('journal committed',result.stdout)
+            self.assertNotIn('journal recovery_failed',result.stdout)
+            self.assertTrue((Path(name)/'evidence').is_dir())
+
+    def test_package_failure_survives_bash_conditional_invocation(self):
+        for function in ('install_bootstrap_dependencies','install_dependencies'):
+            with self.subTest(function=function), tempfile.TemporaryDirectory() as name:
+                source=SOURCE.read_text()
+                start=source.index('\n'+function+'() {')
+                end=re.search(r'\n\w+\(\) \{',source[start+1:]).start()+start+1
+                body=source[start:end].replace('[ -x /usr/bin/php ]','[ -x /not-a-fixture-binary ]')
+                script=body+r'''
+log(){ :; }
+refresh_apt_metadata(){ return 0; }
+apt-get(){ echo intercepted; return 42; }
+if "$1"; then echo false-success; exit 0; else exit "$?"; fi
+'''
+                result=subprocess.run(['bash','-c',script,'fixture',function],cwd=name,capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,42,result.stdout+result.stderr)
+                self.assertIn('intercepted',result.stdout)
+                self.assertNotIn('false-success',result.stdout)
+
+    def test_long_native_package_and_service_calls_have_explicit_deadlines(self):
+        source=SOURCE.read_text()
+        helper=re.search(r'^sls_installer_apt\(\) \{.*?^\}',source,re.M|re.S).group()
+        self.assertIn('operation_end=$((SECONDS + 1200))',helper)
+        self.assertIn('/usr/bin/timeout --signal=TERM --kill-after=5 "$limit"',helper)
+        self.assertIn('sls_bounded_native_command "$limit" 5',helper)
+        self.assertIn('apt-get() { sls_installer_apt supervised 90 "$@"; }',source)
+        for action in ('update','install'):
+            self.assertIn('sls_installer_apt bootstrap 90 '+action,source)
+        for call in ('/usr/bin/timedatectl set-timezone', '/usr/sbin/apache2ctl configtest'):
+            line=next(line for line in source.splitlines() if call in line)
+            self.assertIn('/usr/bin/timeout --signal=TERM --kill-after=',line)
+        for line in source.splitlines():
+            if 'apt-get install -y --no-install-recommends --no-remove "${missing_packages[@]}"' in line:
+                self.assertIn('|| return',line)
+        self.assertIn('apt-get() {',source)
+        self.assertIn('systemctl() {',source)
+
+    def test_activated_settings_drift_never_records_clean_commit(self):
+        harness=r'''source "$1"
+CONFIG_FILE="$2/config"; CONFIG_SNAPSHOT="$2/snapshot"
+printf saved >"$CONFIG_SNAPSHOT"; printf new-admin-settings >"$CONFIG_FILE"
+CONFIG_HASH_BEFORE="previous"; CONFIG_HASH_EXPECTED="previous"
+INSTALL_COMMITTED=1; STATIC_MUTATION_STARTED=1
+INSTALL_TRANSACTION_DIR="$2"; INSTALL_NOTIFICATION_SIDE_EFFECTS=0
+safe_config_hash() { printf changed; }
+persist_install_transaction() { printf 'journal %s\n' "$1"; }
+record_install_failure() { :; }
+record_transaction_incident() { :; }
+trap guard_config_on_exit EXIT
+exit 0
+'''
+        with tempfile.TemporaryDirectory() as name:
+            proc=subprocess.run(['bash','-c',harness,'fixture',str(SOURCE),name],capture_output=True,text=True)
+            self.assertNotEqual(proc.returncode,0)
+            self.assertNotIn('journal committed',proc.stdout)
+            self.assertIn('journal recovery_failed',proc.stdout)
+            self.assertEqual((Path(name)/'config').read_text(),'new-admin-settings')
+            self.assertTrue((Path(name)/'snapshot').exists())
+
+    def test_final_verification_observes_native_enrollment_and_capabilities(self):
+        source=SOURCE.read_text()
+        body=source.split('\nverify_install() {',1)[1].split('\nrun_retained_release_review()',1)[0]
+        for forbidden in ('ensureFreePbxBackupEnrollment()', 'sign_and_verify_touched_modules',
+                          '  secure_central_config\n','if ! verify_ami_with_repair;',
+                          '  ensure_required_asterisk_capabilities ||'):
+            self.assertNotIn(forbidden,body)
+        self.assertIn('getFreePbxBackupHealth()',body)
+        self.assertIn('verify_touched_module_signatures',body)
+        self.assertIn('verify_installed_payload_parity',body)
 
     def test_valid_large_phone_history_baseline_is_durable_before_mutation(self):
         with tempfile.TemporaryDirectory(dir='/run') as name:

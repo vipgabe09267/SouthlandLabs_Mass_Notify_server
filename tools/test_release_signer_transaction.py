@@ -24,6 +24,9 @@ class ReleaseSignerTransaction(unittest.TestCase):
             self.fail('Unable to load release signer fixture.')
         self.signer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.signer)
+        verifier_mock = mock.patch.object(self.signer.identity, 'verify_package')
+        verifier_mock.start()
+        self.addCleanup(verifier_mock.stop)
         self.signer.ROOT = self.root / 'source'
         (self.signer.ROOT / 'slsmassnotifyserver').mkdir(parents=True)
         (self.signer.ROOT / 'tools').mkdir()

@@ -88,7 +88,7 @@ class RetainedPublisherInstaller(unittest.TestCase):
                 self.sign_candidate(number)
                 result = self.invoke(bootstrap=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn('Publisher signature and installer hash verified for 0.2.0-beta.', result.stdout)
+                self.assertIn(f'Publisher signature and installer hash verified for {fixtures.VERSION}.', result.stdout)
                 self.assertIn('Publisher signature and installer/package hashes verified.', result.stdout)
                 self.assert_read_only()
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.fixture.directory.iterdir() if path.is_file()})

@@ -121,7 +121,8 @@ download_file ignored "$2" "$3"
                 scope.enter_context(patch.object(resource, 'probe_storage', return_value=full))
                 scope.enter_context(patch.object(resource, '_piper_preparation_payloads', return_value={}))
                 scope.enter_context(patch.object(resource, 'configured_limits', return_value={}))
-                scope.enter_context(patch.object(resource, 'filesystem_types', return_value=[('/', 'ext4', set())]))
+                durable_types={mount_id:('ext4',set()) for mount_id in resource.filesystem_types()}
+                scope.enter_context(patch.object(resource, 'filesystem_types', return_value=durable_types))
                 state = os.statvfs('/tmp')
                 free = state.f_bavail * state.f_frsize
                 def writer_only(*args, **kwargs):

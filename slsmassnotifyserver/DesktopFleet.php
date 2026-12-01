@@ -4,11 +4,27 @@ namespace SLS\MassNotify;
 /** Reported client compatibility is advisory, never an authentication decision. */
 final class DesktopFleet
 {
-    public const DEFAULT_MINIMUM = '1.0.13-beta';
+    public const DEFAULT_MINIMUM = '1.0.15-beta';
+
     public static function validMinimum($value): bool
     {
         return is_string($value) && ($value === '' || (strlen($value) <= 40
-            && preg_match('/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha|beta|rc)(?:\.[0-9]+)?)?$/D', $value)));
+            && preg_match('/^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha|beta|rc)(?:\.(?:0|[1-9][0-9]*))?)?$/D', $value)));
+    }
+
+    public static function effectiveMinimum($configured): string
+    {
+        if (!is_string($configured) || $configured === '' || strlen($configured) > 40) {
+            return self::DEFAULT_MINIMUM;
+        }
+        // Earlier settings accepted zero-padded numbers after alpha, beta and rc.
+        if (preg_match('/^(.+-(?:alpha|beta|rc))\.(0[0-9]+)$/D', $configured, $legacy)) {
+            $configured = $legacy[1] . '.' . (ltrim($legacy[2], '0') ?: '0');
+        }
+        if (!self::validMinimum($configured) || self::compareVersions($configured, self::DEFAULT_MINIMUM) < 0) {
+            return self::DEFAULT_MINIMUM;
+        }
+        return $configured;
     }
 
     private static function versionParts(string $value): ?array
@@ -57,7 +73,7 @@ final class DesktopFleet
     public static function readiness(array $client, array $seen, string $minimum, ?int $now = null): array
     {
         $now = $now ?? time();
-        if ($minimum === '') $minimum = self::DEFAULT_MINIMUM;
+        $minimum = self::effectiveMinimum($minimum);
         $enabled = !empty($client['enabled']);
         if (($seen['client_id'] ?? '') !== ($client['client_id'] ?? '') || ($client['client_id'] ?? '') === '') { $seen = []; }
         $report = is_array($seen['client_report'] ?? null) ? $seen['client_report'] : [];
@@ -69,20 +85,17 @@ final class DesktopFleet
         $connection = !$enabled ? 'disabled' : ($at === false ? 'never' : ($at > $now + 60 ? 'clock_error'
             : ($connectedUntil >= $now && $connectedUntil <= $now + 120 ? 'streaming'
             : ($at >= $now - 90 ? 'recent' : 'inactive'))));
+        $validVersion = self::validReportedVersion($version);
+        $upgradeRequired = !$reportFresh || !$validVersion || self::compareVersions($version, $minimum) < 0;
         $compatibility = 'not_reported';
         if ($reportFresh) {
             $payloadReported = is_int($report['payload_schema'] ?? null);
             $streamReported = is_int($report['sse_protocol'] ?? null);
             if (!$payloadReported || !$streamReported) { $compatibility = 'protocol_not_reported'; }
             elseif ($report['payload_schema'] !== 1 || $report['sse_protocol'] !== 2) { $compatibility = 'unsupported_protocol'; }
-            elseif ($version !== '' && !self::validReportedVersion($version)) { $compatibility = 'invalid_version'; }
-            elseif ($version !== '' && self::validMinimum($minimum)) {
-                $compatibility = $minimum === '' ? 'no_minimum' : (self::compareVersions($version, $minimum) < 0 ? 'upgrade_required' : 'meets_minimum');
-            }
+            elseif ($version !== '' && !$validVersion) { $compatibility = 'invalid_version'; }
+            elseif ($validVersion) { $compatibility = $upgradeRequired ? 'upgrade_required' : 'meets_minimum'; }
         } elseif ($report) { $compatibility = 'stale_report'; }
-        $versionRequired = !self::validMinimum($minimum) || $minimum === '' ? self::DEFAULT_MINIMUM : $minimum;
-        $upgradeRequired = !$reportFresh || !self::validReportedVersion($version)
-            || self::compareVersions($version, $versionRequired) < 0;
         return ['connection'=>$connection, 'client_version'=>$version, 'compatibility'=>$compatibility,
             'upgrade_required'=>$upgradeRequired,
             'client_reported_at'=>$reportAt !== false ? gmdate('c', $reportAt) : '',

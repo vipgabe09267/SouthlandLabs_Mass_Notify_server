@@ -78,7 +78,8 @@ exec /usr/bin/python3 -I "$2/piper-runner.py" "$4" "$2"
 detached=os.fork()
 if detached==0:
     os.setsid()
-    (root/'detached.pid').write_text(str(os.getpid()))
+    (root/'detached.pending').write_text(str(os.getpid()))
+    os.replace(root/'detached.pending', root/'detached.pid')
     while not (root/'release-detached').exists():time.sleep(.01)
     (root/'detached-finished').write_text('unexpected detached write')
     os._exit(0)
@@ -200,9 +201,9 @@ while not (root/'release').exists():time.sleep(.01)
             os.close(descriptor)
 
     def stop(self):
-        # A failed assertion must also release a private native child in the
-        # waiter's separate session before killing the owning fixture group.
+        # Both private children may outlive the fixture group on early failure.
         (self.root/'native/release').touch()
+        (self.root/'native/release-detached').touch()
         super().stop()
 
     # These use the base actual native parent/keeper/signal assertions. Piper

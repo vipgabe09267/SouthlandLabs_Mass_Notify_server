@@ -23,6 +23,11 @@ class ConsentWaitModule {
   $result=$this->actualSubmissionPermitted($request,$id,$started);
   $this->authorizationWasCurrent=$result===true||(is_array($result)&&($result['allowed']??null)===true);
   $this->authorizationReturnedAt=microtime(true);
+  if (isset($this->writerPipes[0])) {
+   fwrite($this->writerPipes[0], "authorized\n");
+   fclose($this->writerPipes[0]);
+   unset($this->writerPipes[0]);
+  }
   return$result;
  }
  protected function announcementSmsService():Service{return $this->service;}
@@ -32,14 +37,33 @@ class ConsentWaitModule {
   if($final&&!$this->armed){
    $this->armed=true;
    if($this->mode==='sqlite_wait'){
-    // Enter the last authorization shortly before a real UTC-second expiry.
-    $now=microtime(true);$phase=floor($now)+.92;if($phase<$now){$phase+=1;}usleep((int)(($phase-$now)*1e6));
-    $this->settings['control_api']['credentials'][0]['expires_at']=time()+1;
-    $program='$db=new PDO("sqlite:".$argv[1]);$db->exec("BEGIN EXCLUSIVE");$start=microtime(true);fwrite(STDOUT,"ready\\n");fflush(STDOUT);usleep(180000);$db->exec("COMMIT");file_put_contents($argv[2],json_encode(["locked_at"=>$start,"released_at"=>microtime(true)]));';
-    $this->writer=proc_open(['/usr/bin/php','-r',$program,$this->directory.'/deliveries.sqlite',$this->directory.'/writer-observation.json'],[0=>['pipe','r'],1=>['pipe','w'],2=>['file','/dev/null','w']],$this->writerPipes,'/',[],['bypass_shell'=>true]);
+    $program=<<<'PHP_WRITER'
+$db = new PDO('sqlite:' . $argv[1]);
+$db->exec('BEGIN EXCLUSIVE');
+$start = microtime(true);
+fwrite(STDOUT, "ready\n");
+fflush(STDOUT);
+stream_set_timeout(STDIN, 8);
+if (fgets(STDIN) !== "authorized\n") { exit(1); }
+// Leave enough time for the real consent read to finish within its 250 ms timeout.
+usleep(190000);
+$db->exec('COMMIT');
+echo json_encode(['locked_at' => $start, 'released_at' => microtime(true)], JSON_THROW_ON_ERROR), "\n";
+PHP_WRITER;
+    $this->writer=proc_open(['/usr/bin/php','-r',$program,$this->directory.'/deliveries.sqlite'],[0=>['pipe','r'],1=>['pipe','w'],2=>['file','/dev/null','w']],$this->writerPipes,'/',[],['bypass_shell'=>true]);
     if(!is_resource($this->writer)){throw new RuntimeException('Private SQLite writer did not start.');}
-    fclose($this->writerPipes[0]);unset($this->writerPipes[0]);stream_set_timeout($this->writerPipes[1],2);
+    stream_set_timeout($this->writerPipes[1],5);
     if(fgets($this->writerPipes[1])!=="ready\n"){throw new RuntimeException('Private SQLite writer did not acquire lock.');}
+    // Arm the short UTC-second credential window only after the writer owns the lock.
+    $deadline=hrtime(true)+4000000000;
+    do {
+     $now=microtime(true);$target=floor($now)+.85;
+     if ($target<$now) { $target+=1; }
+     usleep((int)(($target-$now)*1e6));
+     $now=microtime(true);$expires=(int)floor($now)+1;$remaining=$expires-$now;
+     if (hrtime(true)>=$deadline) { throw new RuntimeException('Could not align the isolated credential expiry.'); }
+    } while ($remaining<.08 || $remaining>.16);
+    $this->settings['control_api']['credentials'][0]['expires_at']=$expires;
    }
    $this->authorizedAt=microtime(true);
    if(ApiSecurity::currentCredential($this->settings,$this->credential)===null){throw new RuntimeException('Probe did not enter final authorization before expiry.');}
@@ -48,9 +72,17 @@ class ConsentWaitModule {
  }
  public function run(array $request):array{$rows=[];$this->deliverAnnouncementSmsTargets($request,$rows,static function(){});return$rows;}
  public function finishWriter():void {
-  foreach($this->writerPipes as$pipe){if(is_resource($pipe)){fclose($pipe);}}$this->writerPipes=[];
-  if(is_resource($this->writer)){$status=proc_get_status($this->writer);if($status['running']){proc_terminate($this->writer);}$code=proc_close($this->writer);$this->writer=null;}
-  if(is_file($this->directory.'/writer-observation.json')){$this->writerObservation=json_decode(file_get_contents($this->directory.'/writer-observation.json'),true,8,JSON_THROW_ON_ERROR);}
+  if (!is_resource($this->writer)) { return; }
+  if (isset($this->writerPipes[0])) { fclose($this->writerPipes[0]); }
+  $observation=fgets($this->writerPipes[1]);
+  fclose($this->writerPipes[1]);
+  $this->writerPipes=[];
+  if ($observation===false) { proc_terminate($this->writer); }
+  $code=proc_close($this->writer);
+  $this->writer=null;
+  if ($code===0 && $observation!==false) {
+   $this->writerObservation=json_decode($observation,true,8,JSON_THROW_ON_ERROR);
+  }
  }
 }
 $root=sys_get_temp_dir().'/sls-consent-authority-wait-'.bin2hex(random_bytes(8));mkdir($root,0700);$failures=[];
@@ -65,11 +97,17 @@ try{
   try{$rows=$module->run($request);$module->returnedAt=microtime(true);}finally{$module->finishWriter();}
   $expires=$module->settings['control_api']['credentials'][0]['expires_at'];
   $validSetup=$module->armed&&$module->authorizationWasCurrent&&$module->authorizationReturnedAt<$expires;
-  if($mode==='sqlite_wait'){$validSetup=$validSetup&&($module->writerObservation['released_at']??0)>$module->authorizationReturnedAt&&($module->writerObservation['released_at']-$module->writerObservation['locked_at'])>=.15&&$module->returnedAt-$module->authorizationReturnedAt>=.15;}
+  if($mode==='sqlite_wait'){
+   $locked=$module->writerObservation['locked_at']??0;
+   $released=$module->writerObservation['released_at']??0;
+   $validSetup=$validSetup && $locked>0 && $locked<=$module->authorizedAt
+    && $released>=$expires && $released-$module->authorizationReturnedAt>=.15
+    && $module->returnedAt-$module->authorizationReturnedAt>=.15;
+  }
   $observed=['case'=>$mode,'last_authorization_at'=>$module->authorizedAt,'authorization_returned_at'=>$module->authorizationReturnedAt,'authorization_was_current'=>$module->authorizationWasCurrent,'principal_expires_at'=>$expires,'writer'=>$module->writerObservation,'service_returned_at'=>$module->returnedAt,'valid_setup'=>$validSetup,'provider_calls'=>$provider->calls,'receipt_state'=>$rows[0]['state']??null,'submission_started'=>$rows[0]['submission_started']??null];echo'SLS_CONSENT_AUTHORITY_WAIT '.json_encode($observed,JSON_THROW_ON_ERROR)."\n";
   if(!$validSetup){throw new RuntimeException('Writer probe did not prove a current authorizer followed by an actual pending writer interval.');}
   $expectEarlierSubmission=getenv('SLS_SMS_EXPECT_BEFORE_CONSENT')==='1';
-  $correct=$mode==='ordinary'||$expectEarlierSubmission?count($provider->calls)===1&&$provider->calls[0]['principal_active']:count($provider->calls)===0&&($rows[0]['submission_started']??true)===false;
+  $correct=$mode==='ordinary'||$expectEarlierSubmission?count($provider->calls)===1&&$provider->calls[0]['principal_active']:count($provider->calls)===0&&($rows[0]['state']??null)==='cancelled'&&($rows[0]['submission_started']??true)===false;
   if(!$correct){$failures[]=$mode;}
  }
  if($failures){throw new RuntimeException('SQLite consent preparation outlived actor authorization: '.implode(',',$failures));}

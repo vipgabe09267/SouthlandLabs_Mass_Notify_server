@@ -16,26 +16,19 @@ sys.dont_write_bytecode = True
 MAX_BODY = 1048576
 
 
-def targets(dump):
-    result = []
-    for line in dump[:262144].splitlines():
-        match = re.match(r'^\s*(?:(\*|[0-9.]+|\[[0-9a-f:]+\]):([0-9]+)\s+|port\s+([0-9]+)\s+namevhost\s+)([^\s(]+)', line, re.I)
-        if not match:
-            continue
-        port, host = int(match[2] or match[3]), match[4].lower()
-        if not 1 <= port <= 65535 or not re.fullmatch(r'(?=.{1,253}$)[a-z0-9.-]+', host):
-            continue
-        address = '::1' if (match[1] or '').startswith('[') else '127.0.0.1'
-        for scheme in (('https', 'http') if port in (443, 8443) else ('http', 'https')):
-            target = (scheme, address, port, host)
-            if target not in result:
-                result.append(target)
-        if len(result) >= 32:
-            break
-    for target in [('http', '127.0.0.1', 80, '127.0.0.1'), ('https', '127.0.0.1', 443, '127.0.0.1')]:
-        if target not in result:
-            result.append(target)
-    return result
+def qualified_targets(raw):
+    rows = json.loads(raw)
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 32:
+        raise ValueError('Invalid qualified Apache route count')
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 4:
+            raise ValueError('Incomplete qualified Apache route')
+        scheme, address, port, host = row
+        if (scheme not in ('http', 'https') or address not in ('127.0.0.1', '::1')
+                or type(port) is not int or not 1 <= port <= 65535 or not isinstance(host, str)
+                or not re.fullmatch(r'(?=.{1,253}$)[a-z0-9.-]+', host)):
+            raise ValueError('Invalid qualified Apache route')
+    return rows
 
 
 class LoopbackHTTP(http.client.HTTPConnection):
@@ -121,7 +114,7 @@ def read_response(scheme, address, port, host, path, accept, deadline, limit, st
         connection.connect()
         connection.sock.settimeout(connection.phase_timeout())
         connection.request('GET', path, headers={'Host': host + ':' + str(port), 'Accept': accept,
-                                                 'Connection': 'close'})
+                                                 'User-Agent': 'SLL-Mass-Notify-Installer', 'Connection': 'close'})
         response = connection.getresponse()
         connection.phase_timeout()
         raw = response.read(limit + 1) if response.status in statuses else b''
@@ -137,7 +130,8 @@ def read_response(scheme, address, port, host, path, accept, deadline, limit, st
 def probe(candidates, timeout=4):
     deadline = time.monotonic() + timeout
     failure = {'available': False, 'ok': False, 'failure_code': 'freepbx_web_probe_unavailable', 'authenticated': False}
-    limited = None
+    limited = healthy = loader_failure = None
+    timed_out = False
     for scheme, address, port, host in candidates:
         if address not in ('127.0.0.1', '::1') or scheme not in ('http', 'https') or type(port) is not int or not 1 <= port <= 65535:
             continue
@@ -148,18 +142,22 @@ def probe(candidates, timeout=4):
             break
         try:
             status, raw = read_response(scheme, address, port, host, '/admin/config.php',
-                                        'text/html', deadline, MAX_BODY, (200,))
+                                        'text/html', deadline, MAX_BODY, (200,500,503))
             if status in (301, 302, 303, 307, 308, 401, 403):
                 limited = {'available': True, 'ok': True, 'http_status': status, 'access_limited': True, 'authenticated': False}
                 continue
-            if status != 200:
+            if status not in (200,500,503):
                 continue
             if len(raw) > MAX_BODY:
-                failure = {'available': True, 'ok': False, 'http_status': 200, 'failure_code': 'freepbx_web_response_oversized', 'authenticated': False}
+                failure = {'available': True, 'ok': False, 'http_status': status, 'failure_code': 'freepbx_web_response_oversized', 'authenticated': False}
                 continue
             prefix = ' '.join(re.sub(r'<[^>]{0,512}>', ' ', raw[:16384].decode('utf-8', 'replace')).lower().split())
             if re.search(r'\bscript error:.{0,200}ioncube.{0,200}(?:loader|encoded)', prefix):
-                failure = {'available': True, 'ok': False, 'http_status': 200, 'failure_code': 'freepbx_vendor_loader_unavailable', 'authenticated': False}
+                loader_failure = {'available': True, 'ok': False, 'http_status': status, 'failure_code': 'freepbx_vendor_loader_unavailable', 'authenticated': False}
+                continue
+            if status in (500, 503):
+                failure = {'available': True, 'ok': False, 'http_status': status,
+                           'failure_code': 'freepbx_web_http_' + str(status), 'authenticated': False}
                 continue
             html = raw.lower()
             # A cohost's generic HTTP 200 must not mask a later broken PBX.
@@ -167,21 +165,39 @@ def probe(candidates, timeout=4):
             native_marker = re.search(br'\bid\s*=\s*[\"\'](?:loginform|login_admin|fpbx-container)[\"\']', html)
             if re.search(br'<!doctype\s+html\b|<html(?:\s|>)', html) and native_marker:
                 if time.monotonic() >= deadline: break
-                return {'available': True, 'ok': True, 'http_status': 200, 'authenticated': False}
-            if failure.get('failure_code') != 'freepbx_vendor_loader_unavailable':
-                failure = {'available': True, 'ok': False, 'http_status': 200, 'failure_code': 'freepbx_web_response_not_identified', 'authenticated': False}
+                healthy = {'available': True, 'ok': True, 'http_status': 200, 'authenticated': False}
+                continue
+            failure = {'available': True, 'ok': False, 'http_status': 200, 'failure_code': 'freepbx_web_response_not_identified', 'authenticated': False}
+        except TimeoutError:
+            timed_out = True
         except (OSError, ValueError, http.client.HTTPException):
             pass
+    if loader_failure:
+        return {**loader_failure, 'conflicting': healthy is not None}
+    if healthy:
+        if time.monotonic() >= deadline:
+            return {'available': False, 'ok': False, 'failure_code': 'freepbx_web_probe_timeout', 'authenticated': False}
+        return healthy
+    if not failure['available'] and limited is None and (timed_out or time.monotonic() >= deadline):
+        failure['failure_code'] = 'freepbx_web_probe_timeout'
     return failure if failure['available'] or limited is None else limited
 
 
 def main():
-    if len(sys.argv) != 1:
-        raise SystemExit('Supply the native Apache virtual-host dump on stdin; no arguments are accepted.')
+    installer_status = sys.argv[1:] == ['--installer-status']
+    if len(sys.argv) != 1 and not installer_status:
+        raise SystemExit('Supply qualified loopback routes on stdin. The only optional argument is --installer-status.')
     raw = sys.stdin.buffer.read(262145)
     if len(raw) > 262144:
         raise SystemExit('The native Apache virtual-host inventory exceeds its inspection bound.')
-    value = probe(targets(raw.decode('utf-8', 'replace')))
+    try:
+        candidates = qualified_targets(raw)
+    except (ValueError, UnicodeError):
+        raise SystemExit('Invalid qualified Apache route inventory') from None
+    value = probe(candidates)
+    if installer_status:
+        print('ready' if value['ok'] else value['failure_code'])
+        return 0 if value['ok'] else 1
     print(json.dumps(value, sort_keys=True))
     if not value['ok']:
         print('FreePBX web readiness failed: ' + value['failure_code'] + '. Check the served PHP handler and vendor ionCube loader before installing SLL; no web response body or credentials were logged.', file=sys.stderr)

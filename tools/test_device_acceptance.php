@@ -49,6 +49,11 @@ $desktopSettings = ['desktop_auth_key' => base64_encode(str_repeat('d', 32)), 'd
     'desktop_clients' => [['client_id' => 'cli_' . str_repeat('c', 24), 'username' => 'desktop-user', 'name' => 'Desk one', 'enabled' => true]]];
 $desktopId = $desktopSettings['desktop_clients'][0]['client_id'];
 $desktopFingerprint = DeviceAcceptance::fingerprint($desktopSettings, '0.1.5-beta', 'desktop', $desktopId);
+foreach (['', '1.0.13-beta', '1.0.15-beta', '1.0.16-beta'] as $policy) {
+    $candidate = array_replace($desktopSettings, ['desktop_minimum_version'=>$policy]);
+    $same = hash_equals($desktopFingerprint, DeviceAcceptance::fingerprint($candidate, '0.1.5-beta', 'desktop', $desktopId));
+    device_check($same === ($policy !== '1.0.16-beta'), 'Device observation did not track the effective desktop minimum: '.$policy);
+}
 $desktopSettings['desktop_clients'][0]['enabled'] = false;
 device_check(!hash_equals($desktopFingerprint, DeviceAcceptance::fingerprint($desktopSettings, '0.1.5-beta', 'desktop', $desktopId)),
     'Changing the selected desktop enrollment did not invalidate its qualification fingerprint.');

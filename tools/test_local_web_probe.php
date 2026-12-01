@@ -22,7 +22,8 @@ namespace {
 	$GLOBALS['vhost_fixture']=$initial;$GLOBALS['config_fixture']=$initialConfig;
 	$targets=SlsLocalWebProbe::targets('pbx.example.test');
 	check(count($GLOBALS['discovery_commands'])===2,'Both bounded native inventories are required');
-	foreach($GLOBALS['discovery_commands'] as $command){check(str_starts_with($command,'/usr/bin/timeout 5 /usr/sbin/apache2ctl -t -D '),'Native route discovery lost its deadline');}
+	foreach($GLOBALS['discovery_commands'] as $command){check(str_starts_with($command,'/usr/bin/timeout --signal=TERM --kill-after=1 5 /bin/bash -o pipefail -c ')
+			&& str_contains($command,'/usr/sbin/apache2ctl -t -D '),'The entire inventory pipeline must share the five second deadline');}
 	check($targets[0]['url']==='https://pbx.example.test:8443','Canonical hostname listener was not selected');
 	check($targets[0]['resolve']==='pbx.example.test:8443:127.0.0.1','Custom HTTPS host was not pinned to loopback');
 	check($targets[0]['host_header']==='pbx.example.test:8443','Custom Host port was lost');
@@ -97,6 +98,12 @@ namespace {
 	check(!SlsLocalWebProbe::mediaAccess([], [['status'=>404,'headers'=>['X-SLS-Media-Policy: 1'], 'body'=>'{"error":"other","error":"media_not_found"}']])['ok'], 'Ambiguous duplicate-key media response proved policy enforcement.');
 	$result = SlsLocalWebProbe::mediaAccess([], [['status'=>503,'headers'=>['X-SLS-Media-Policy: 1'], 'body'=>'{"error":"media_access_configuration_unavailable"}']]);
 	check(!$result['ok'] && str_contains($result['message'], 'protected configuration'), 'Policy read error was not actionable.');
+	$healthyMedia=['status'=>404,'headers'=>['X-SLS-Media-Policy: 1'],'body'=>'{"error":"media_not_found"}'];
+	$failedMedia=['status'=>503,'headers'=>['X-SLS-Media-Policy: 1'],'body'=>'{"error":"media_access_configuration_unavailable"}'];
+	foreach ([[$healthyMedia,$failedMedia],[$failedMedia,$healthyMedia]] as $order) {
+		$result=SlsLocalWebProbe::mediaAccess([],$order);
+		check(!$result['ok'] && str_contains($result['message'],'protected configuration'),'Healthy listener concealed a generated-media configuration failure.');
+	}
 	check(!SlsLocalWebProbe::mediaAccess(['media_access'=>null], [])['ok'], 'Malformed policy passed readiness.');
 	foreach ([null,['status'=>[],'headers'=>['X-SLS-Media-Policy: 1'],'body'=>'{}'],['status'=>404,'headers'=>[['X-SLS-Media-Policy: 1']],'body'=>'{}']] as $observation) {
 		check(!SlsLocalWebProbe::mediaAccess([],[$observation])['ok'],'Malformed media observation was accepted or escaped bounded failure.');

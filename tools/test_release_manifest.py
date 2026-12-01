@@ -2,6 +2,7 @@
 """Real Ed25519 verification fixtures; no network or production signing key."""
 import importlib.util
 import contextlib
+import re
 import hashlib
 import io
 import os
@@ -10,6 +11,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import tarfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +21,133 @@ spec.loader.exec_module(verifier)
 docs_spec = importlib.util.spec_from_file_location('release_docs_fixture', ROOT / 'tools/check_release_docs.py')
 release_docs = importlib.util.module_from_spec(docs_spec)
 docs_spec.loader.exec_module(release_docs)
+
+
+class CandidateIdentity(unittest.TestCase):
+    def test_release_gate_checks_both_configuration_reader_pins_and_the_installed_php_copy(self):
+        spec = importlib.util.spec_from_file_location('crypto_identity_fixture', ROOT / 'tools/check_release_identity.py')
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        module = ROOT / 'slsmassnotifyserver'
+        load = lambda name: (module / name).read_bytes()
+        installer = (ROOT / 'tools/install_release.sh').read_bytes()
+        sources = {b'CONFIG_CRYPTO_PHP_SHA256':'api/sls-mass-notify/config-crypto.php',
+                   b'CONFIG_CRYPTO_BOOTSTRAP_SHA256':'bin/sls_mass_notify/sls_config_crypto.py'}
+        correct = installer
+        for name, source in sources.items():
+            pattern = rb'(?m)^' + name + rb'="[0-9a-f]{64}"$'
+            correct, count = re.subn(pattern, name+b'="'+hashlib.sha256(load(source)).hexdigest().encode()+b'"', correct)
+            self.assertEqual(count, 1)
+        version = gate.source_version(ROOT)
+        gate.verify(version, load, correct)
+        for name in (*sources, b'PUBLISHED_020_CONFIG_CRYPTO_SHA256'):
+            with self.subTest(pin=name):
+                altered = re.sub(rb'(?m)^'+name+rb'="[0-9a-f]{64}"$', name+b'="'+b'0'*64+b'"', correct)
+                with self.assertRaisesRegex(ValueError, 'configuration reader'):
+                    gate.verify(version, load, altered)
+                with self.assertRaisesRegex(ValueError, 'configuration reader'):
+                    gate.verify(version, load, correct + b'\n' + name+b'="'+b'0'*64+b'"\n')
+        for path in (*sources.values(), 'bin/sls_mass_notify/sls_config_crypto.php'):
+            with self.subTest(member=path), self.assertRaisesRegex(ValueError, 'configuration reader'):
+                gate.verify(version, lambda name: load(name)+(b'\n' if name==path else b''), correct)
+
+    def test_release_signing_requires_identical_packaged_and_embedded_journal_readers(self):
+        spec = importlib.util.spec_from_file_location('reader_identity_fixture', ROOT / 'tools/check_release_identity.py')
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        module = ROOT / 'slsmassnotifyserver'
+        installer = (ROOT / 'tools/install_release.sh').read_bytes()
+        reader = 'bin/sls_mass_notify/sls_resource_capacity.py'
+        category = b'freepbx_web_response_oversized'
+
+        def stale_reader(path):
+            data = (module / path).read_bytes()
+            if path == reader:
+                self.assertEqual(data.count(category), 1)
+                return data.replace(category, b'')
+            return data
+
+        with self.assertRaisesRegex(ValueError, 'resource reader'):
+            gate.verify(gate.source_version(ROOT), stale_reader, installer)
+        duplicate = installer + b"\n<<'SLS_RESOURCE_CAPACITY_PY'\nextra\nSLS_RESOURCE_CAPACITY_PY\n"
+        with self.assertRaisesRegex(ValueError, 'resource reader'):
+            gate.verify(gate.source_version(ROOT), lambda p: (module / p).read_bytes(), duplicate)
+
+    def test_build_refuses_a_different_compiled_served_release(self):
+        path=ROOT/'tools/check_release_identity.py'
+        self.assertTrue(path.is_file())
+        spec=importlib.util.spec_from_file_location('candidate_identity_fixture',path)
+        identity=importlib.util.module_from_spec(spec);spec.loader.exec_module(identity)
+        version=identity.source_version(ROOT)
+        source=ROOT/'slsmassnotifyserver'
+        identity.verify(version, lambda name:(source/name).read_bytes(), (ROOT/'tools/install_release.sh').read_bytes())
+        for name,marker in [('api/sls-mass-notify/index.php',b"'module_version'=>"),
+                            ('Slsmassnotifyserver.class.php',b'const MODULE_VERSION = '),
+                            ('bin/sls_mass_notify_update.sh',b'CURRENT_VERSION='),
+                            ('docs/release-status.json',b'candidate_version'),
+                            ('docs/openapi.json', b'"version"'),
+                            ('docs/piper-sbom.cdx.json',b'"version"')]:
+            with self.subTest(name=name):
+                def mutate(relative):
+                    data=(source/relative).read_bytes()
+                    if name==relative:
+                        self.assertIn(marker,data)
+                        data=data.replace(version.encode(),b'9.9.9-beta')
+                    return data
+                with self.assertRaisesRegex(ValueError,'identity'):identity.verify(version,mutate,(ROOT/'tools/install_release.sh').read_bytes())
+
+    def test_packaged_doctor_and_bootstrap_must_share_the_same_route_authority(self):
+        identity_path=ROOT/'tools/check_release_identity.py'
+        spec=importlib.util.spec_from_file_location('route_identity_fixture',identity_path)
+        gate=importlib.util.module_from_spec(spec);spec.loader.exec_module(gate)
+        module=ROOT/'slsmassnotifyserver'
+        installer=(ROOT/'tools/install_release.sh').read_bytes()
+        for source in gate.PROBE_SOURCES:
+            with self.subTest(source=source):
+                def altered(name):
+                    data=(module/name).read_bytes()
+                    if name!=source: return data
+                    if source.endswith('sls_install_doctor.py'):
+                        return re.sub(rb"PROBE_DIGEST = '[0-9a-f]{64}'",b"PROBE_DIGEST = '"+b'0'*64+b"'",data)
+                    return data+b'\n'
+                with self.assertRaisesRegex(ValueError,'authority'):
+                    gate.verify(gate.source_version(ROOT),altered,installer)
+
+    def test_signing_rejects_drift_in_either_legacy_dispatch_destination(self):
+        spec=importlib.util.spec_from_file_location('dispatcher_identity_fixture',ROOT/'tools/check_release_identity.py')
+        gate=importlib.util.module_from_spec(spec);spec.loader.exec_module(gate)
+        module=ROOT/'slsmassnotifyserver'
+        for relative in ('api/sipnotify/index.php','api/sls-mass-notify/index.php'):
+            with self.subTest(relative=relative):
+                def changed(name):
+                    body=(module/name).read_bytes()
+                    return body+b'\n' if name==relative else body
+                with self.assertRaisesRegex(ValueError,'dispatcher authority'):
+                    gate.verify_probe_authority(changed,(ROOT/'tools/install_release.sh').read_bytes())
+
+    def test_package_contents_are_checked_before_publisher_signing(self):
+        spec=importlib.util.spec_from_file_location('archive_identity_fixture',ROOT/'tools/check_release_identity.py')
+        identity=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(identity)
+        version=identity.source_version(ROOT)
+        members=sorted({'module.xml',*identity.COMPONENTS,*identity.METADATA,*identity.PROBE_SOURCES,*identity.CONFIG_READERS,identity.RESOURCE_READER})
+        with tempfile.TemporaryDirectory() as work:
+            package=Path(work)/(identity.MODULE+'-'+version+'.tgz')
+            for mismatch,duplicate in [(False,False),(True,False),(False,True)]:
+                with self.subTest(mismatch=mismatch,duplicate=duplicate):
+                    with tarfile.open(package,'w:gz') as bundle:
+                        for name in members+(['module.xml'] if duplicate else []):
+                            data=(ROOT/identity.MODULE/name).read_bytes()
+                            if mismatch and name=='api/sls-mass-notify/index.php':
+                                data=data.replace(version.encode(),b'9.9.9-beta')
+                            info=tarfile.TarInfo(identity.MODULE+'/'+name)
+                            info.size=len(data)
+                            bundle.addfile(info,io.BytesIO(data))
+                    if mismatch or duplicate:
+                        with self.assertRaises(ValueError):
+                            identity.verify_package(ROOT,package,version)
+                    else:
+                        identity.verify_package(ROOT,package,version)
 
 
 class ReleaseDocumentationTests(unittest.TestCase):

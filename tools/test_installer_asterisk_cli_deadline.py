@@ -108,7 +108,7 @@ class UninstallerAsteriskCliDeadline(AsteriskCliDeadline):
 
 class NativePbxWholeCommandDeadline(unittest.TestCase):
     """A native hook may call the real CLI without SLL's CLI wrapper."""
-    def fixture(self, source_name, operation, *, immediate=None, stdin=False, invalid_uid=False, invalid_group=None):
+    def fixture(self, source_name, operation, *, immediate=None, stdin=False, invalid_uid=False, invalid_group=None, startup_delay=False):
         with tempfile.TemporaryDirectory(dir='/run', prefix='sls-pbx-command-') as name:
             base=Path(name);base.chmod(0o755)
             endpoint=base/'control.sock';connected=threading.Event();release=threading.Event()
@@ -123,11 +123,15 @@ class NativePbxWholeCommandDeadline(unittest.TestCase):
             marker=base/'account.json';marker.touch(mode=0o666);marker.chmod(0o666)
             cli='/usr/sbin/asterisk -s '+shlex.quote(str(endpoint))+' -rx '+shlex.quote('core show version')
             php='$args=$argv;file_put_contents('+json.dumps(str(marker))+',json_encode(["uid"=>posix_geteuid(),"token"=>getenv("GH_TOKEN"),"jit"=>ini_get("pcre.jit"),"args"=>$args]));'
+            if startup_delay:
+                php+='usleep(350000);'
             php+=('echo base64_encode(stream_get_contents(STDIN));exit(0);' if stdin else ('exit('+str(immediate)+');' if immediate is not None else 'passthru('+json.dumps(cli)+',$status);exit($status);'))
             native=base/'fwconsole';native.write_text('#!/usr/bin/php\n<?php\n'+php);native.chmod(0o755)
             installer=base/'entry.sh';source=(ROOT/source_name).read_text()
-            # Only the declared whole-operation TERM/KILL fixture bounds change.
-            source=source.replace('--kill-after=5 1200','--kill-after=.1 .2')
+            # Shorten the operational deadline only for the intentionally stalled hook.
+            # Responsive commands still have the independent four-second test deadline.
+            if immediate is None and not stdin:
+                source=source.replace('--kill-after=5 1200','--kill-after=.1 .2')
             installer.write_text(source);installer.chmod(0o644)
             target=Path('/usr/sbin/fwconsole').resolve(strict=False);mounted=False
             if not target.exists():
@@ -172,6 +176,14 @@ class NativePbxWholeCommandDeadline(unittest.TestCase):
                     self.assertEqual(result.account['uid'],pwd.getpwnam('asterisk').pw_uid)
                     self.assertFalse(result.account['token'])
                     if source.endswith('uninstall_release.sh'):self.assertEqual(result.account['jit'],'0')
+
+    def test_healthy_native_startup_can_exceed_the_simulated_stall_deadline(self):
+        for source, command in [('tools/install_release.sh','fwconsole ma list'),
+                                ('tools/uninstall_release.sh','run_fwconsole ma list')]:
+            with self.subTest(source=source):
+                result=self.fixture(source,command,immediate=0,startup_delay=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertEqual(result.account['uid'],pwd.getpwnam('asterisk').pw_uid)
 
     def test_all_native_fwconsole_operation_shapes_preserve_their_exact_arguments(self):
         cases=[
@@ -492,9 +504,10 @@ exec(compile(body,name,'exec'),{'__name__':'__main__','__file__':'/dev/fd/3'})
 
 
 class NativePbxOuterBoundary(unittest.TestCase):
-    def entry(self,base,source_name):
-        source=(ROOT/source_name).read_text().replace('--kill-after=5 1200','--kill-after=.1 .2')
-        source=source.replace('--kill-after=2 20','--kill-after=.1 .2').replace('--kill-after=2 10','--kill-after=.1 .2')
+    def entry(self,base,source_name,*,duration='.2',grace='.1'):
+        budget=f'--kill-after={grace} {duration}'
+        source=(ROOT/source_name).read_text().replace('--kill-after=5 1200',budget)
+        source=source.replace('--kill-after=2 20',budget).replace('--kill-after=2 10',budget)
         entry=base/'entry.sh';entry.write_text(source);entry.chmod(0o644)
         invoke='sls_bounded_as_asterisk' if source_name.endswith('/install_release.sh') else 'run_bounded_as_asterisk'
         return entry,invoke
@@ -503,11 +516,28 @@ class NativePbxOuterBoundary(unittest.TestCase):
         for source in ('tools/install_release.sh','tools/uninstall_release.sh'):
             for operation,stubborn in [('default',False),('default',True),('asterisk',False),('plain',False)]+([('soxi',False),('identify',False)] if source.endswith('/install_release.sh') else []):
                 with self.subTest(source=source,operation=operation,stubborn=stubborn),tempfile.TemporaryDirectory(dir='/run',prefix='sls-prefix-') as name:
-                    base=Path(name);base.chmod(0o755);entry,invoke=self.entry(base,source)
+                    # Keep the hard deadline short. Allow the cooperative TERM
+                    # handler time to acknowledge retirement before escalation.
+                    base=Path(name);base.chmod(0o755);entry,invoke=self.entry(base,source,duration='.4',grace='.6')
                     if operation=='plain':invoke='sls_as_asterisk' if source.endswith('/install_release.sh') else 'run_as_asterisk'
                     elif operation!='default':invoke=operation
                     prefix=base/'prefix.py'
-                    prefix.write_text('#!/usr/bin/python3\nimport signal,time\n'+('signal.signal(signal.SIGTERM,signal.SIG_IGN)\n' if stubborn else '')+'time.sleep(2)\n')
+                    prefix.write_text('''#!/usr/bin/python3
+import signal
+import sys
+import time
+
+def finish(number, frame):
+    # Simulate a cooperative account transition that needs time to release
+    # its resources. Its acknowledgement distinguishes TERM from escalation.
+    time.sleep(.18)
+    print("transition stopped", flush=True)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, %s)
+print("transition ready", flush=True)
+time.sleep(10)
+''' % ('signal.SIG_IGN' if stubborn else 'finish'))
                     prefix.chmod(0o755);target=Path('/usr/sbin/runuser').resolve()
                     subprocess.run(['mount','--bind',str(prefix),str(target)],check=True,capture_output=True)
                     try:
@@ -515,21 +545,45 @@ class NativePbxOuterBoundary(unittest.TestCase):
                         result=subprocess.run(['/bin/bash','-c','source "$1"; '+invoke+' /usr/bin/true','fixture',str(entry)],capture_output=True,text=True,timeout=3)
                         elapsed=time.monotonic()-before
                         self.assertEqual(result.returncode,137 if stubborn else 124,result.stdout+result.stderr)
-                        self.assertLess(elapsed,1.2,'Native account transition escaped the operation clock')
+                        self.assertEqual(result.stdout.splitlines(), ['transition ready'] if stubborn else
+                                         ['transition ready', 'transition stopped'])
+                        self.assertLess(elapsed,1.8,'Native account transition escaped the operation clock')
                     finally:subprocess.run(['umount',str(target)],check=True,capture_output=True)
 
     def test_cooperative_term_output_is_drained_during_the_fixed_kill_grace(self):
-        for source in ('tools/install_release.sh','tools/uninstall_release.sh'):
-            with self.subTest(source=source),tempfile.TemporaryDirectory(dir='/run',prefix='sls-term-output-') as name:
-                base=Path(name);base.chmod(0o755);entry,invoke=self.entry(base,source)
-                identity=pwd.getpwnam('asterisk');os.chown(base,identity.pw_uid,identity.pw_gid)
-                payload=base/'term.py';marker=base/'finished'
-                payload.write_text('import os,pathlib,signal,sys,time\ndef finish(n,f):\n os.write(2,b"x"*1048576)\n pathlib.Path(sys.argv[1]).write_text("finished")\n sys.exit(0)\nsignal.signal(signal.SIGTERM,finish)\ntime.sleep(3)\n');payload.chmod(0o644)
-                waiter='run_without_install_maintenance_lock' if source.endswith('/install_release.sh') else 'run_without_uninstall_worker_descriptors'
-                result=subprocess.run(['/bin/bash','-c','source "$1"; '+waiter+' sls_bounded_native_command .15 .4 /usr/bin/python3 -I "$2" "$3"','fixture',str(entry),str(payload),str(marker)],capture_output=True,timeout=2)
-                self.assertEqual(result.returncode,124,result.stderr[-200:].decode())
-                self.assertTrue(marker.exists(),'A finite cooperative TERM handler was starved of its output pipe')
-                self.assertEqual(result.stderr,b'x'*1048576)
+        for source, waiter in (
+            ('tools/install_release.sh', 'run_without_install_maintenance_lock'),
+            ('tools/uninstall_release.sh', 'run_without_uninstall_worker_descriptors'),
+        ):
+            with self.subTest(source=source), tempfile.TemporaryDirectory(dir='/run') as name:
+                base = Path(name)
+                base.chmod(0o755)
+                entry, _ = self.entry(base, source)
+                account = pwd.getpwnam('asterisk')
+                os.chown(base, account.pw_uid, account.pw_gid)
+                payload, marker = base / 'term.py', base / 'finished'
+                payload.write_text(
+                    'import pathlib, signal, sys, time\n'
+                    'def finish(number, frame):\n'
+                    '    sys.stderr.buffer.write(b"x" * 1048576)\n'
+                    '    sys.stderr.buffer.flush()\n'
+                    '    pathlib.Path(sys.argv[1]).touch()\n'
+                    '    sys.exit(0)\n'
+                    'signal.signal(signal.SIGTERM, finish)\n'
+                    'time.sleep(5)\n'
+                )
+                # The shortest production Asterisk TERM grace is two seconds.
+                cmd = 'source "$1"; ' + waiter + ' sls_bounded_native_command .4 2 /usr/bin/python3 -I "$2" "$3"'
+                with subprocess.Popen(['/bin/bash', '-c', cmd, 'fixture', str(entry), str(payload), str(marker)],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+                    fcntl.fcntl(proc.stderr, fcntl.F_SETPIPE_SZ, 4096)
+                    self.assertTrue(select.select([proc.stderr], [], [], 3)[0], 'TERM produced no diagnostic')
+                    # Pause the actual reader while the signal handler writes more than the supervisor can buffer.
+                    time.sleep(.55)
+                    _, diagnostic = proc.communicate(timeout=4)
+                    self.assertEqual(proc.returncode, 124, f'{len(diagnostic)} diagnostic bytes received')
+                    self.assertTrue(marker.exists(), 'The cooperative TERM handler did not finish')
+                    self.assertEqual(diagnostic, b'x' * 1048576)
 
     def test_regular_log_output_keeps_the_callers_shared_file_offset(self):
         for source in ('tools/install_release.sh','tools/uninstall_release.sh'):
@@ -539,6 +593,43 @@ class NativePbxOuterBoundary(unittest.TestCase):
                 result=subprocess.run(['/bin/bash','-c','source "$1"; exec 4>"$2"; printf before >&4; '+invoke+' /usr/bin/printf middle >&4; printf after >&4','fixture',str(entry),str(log)],capture_output=True,timeout=2)
                 self.assertEqual(result.returncode,0,result.stderr.decode())
                 self.assertEqual(log.read_bytes(),b'beforemiddleafter')
+
+    def test_term_output_survives_a_temporarily_full_diagnostic_pipe(self):
+        for source in ('tools/install_release.sh', 'tools/uninstall_release.sh'):
+            with self.subTest(source=source), tempfile.TemporaryDirectory(dir='/run') as name:
+                base = Path(name)
+                base.chmod(0o755)
+                entry, _ = self.entry(base, source)
+                account = pwd.getpwnam('asterisk')
+                os.chown(base, account.pw_uid, account.pw_gid)
+                marker = base / 'finished'
+                payload = base / 'term.py'
+                payload.write_text(
+                    'import os, pathlib, signal, sys, time\n'
+                    'def finish(number, frame):\n'
+                    '    os.write(2, b"x" * 32768)\n'
+                    '    pathlib.Path(sys.argv[1]).touch()\n'
+                    '    sys.exit(0)\n'
+                    'signal.signal(signal.SIGTERM, finish)\n'
+                    'time.sleep(4)\n'
+                )
+                waiter = ('run_without_install_maintenance_lock' if source.endswith('/install_release.sh')
+                          else 'run_without_uninstall_worker_descriptors')
+                command = 'source "$1"; ' + waiter + ' sls_bounded_native_command .25 .8 /usr/bin/python3 -I "$2" "$3"'
+                with subprocess.Popen(['/bin/bash', '-c', command, 'fixture', str(entry), str(payload), str(marker)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    fcntl.fcntl(proc.stderr, fcntl.F_SETPIPE_SZ, 4096)
+                    deadline = time.monotonic() + 2
+                    while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.005)
+                    self.assertTrue(marker.exists())
+                    # Hold the reader after the writer has actually exited. Its
+                    # diagnostic fits the supervisor buffer and the fixed grace.
+                    time.sleep(.08)
+                    _, diagnostic = proc.communicate(timeout=3)
+                    self.assertEqual(proc.returncode, 124)
+                    self.assertEqual(len(diagnostic), 32768)
+                    self.assertEqual(diagnostic, b'x' * 32768)
 
     def test_non_draining_socket_output_is_also_bounded(self):
         for source in ('tools/install_release.sh','tools/uninstall_release.sh'):

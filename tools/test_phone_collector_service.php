@@ -38,14 +38,14 @@ class PhoneServiceFixture {
 		}
 		throw new RuntimeException('Unexpected mocked systemctl operation.');
 	}
-	protected function phoneEventRuntimeProbe($filename, $flag) {
+	protected function phoneEventRuntimeProbeStatus($filename, $flag) {
 		$this->probes[] = [$filename, $flag];
 		if (!in_array([$filename, $flag], [['sls_phone_admission.py', '--probe-ami'], ['sls_phone_events.py', '--health']], true)) {
 			throw new RuntimeException('Unexpected runtime probe.');
 		}
-		if ($flag === '--health' && $this->healthFailures > 0) { $this->healthFailures--; return false; }
+		if ($flag === '--health' && $this->healthFailures > 0) { $this->healthFailures--; return 'phone_probe_failed'; }
 		if ($flag === '--health' && $this->activateOnHealth) { $this->active = true; }
-		return $this->ami;
+		return $this->ami ? 'ok' : 'phone_ami_action_rejected';
 	}
 	public function installFixture() { $this->ensurePhoneEventCollector(); }
 	public function removeFixture() { $this->removePhoneEventCollector(); }
@@ -200,12 +200,21 @@ require __DIR__ . '/PhoneEventService.php';
 class ActualProbeFixture {
     use \FreePBX\modules\SlsPhoneEventService;
     const RUNTIME_DIR = __DIR__;
+    public function getActiveSettings() { return ['ami' => []]; }
+    private function amiEndpointDiagnostic(array $settings) { return 'Fixture loopback endpoint.'; }
+    public function strictResult() {
+        try { $this->verifyPhoneEventCollectorReadiness(); return 'ok'; }
+        catch (\RuntimeException $error) { return $error->getMessage(); }
+    }
     public function verify() {
         return $this->phoneEventRuntimeProbe('sls_phone_admission.py', '--probe-ami')
             && $this->phoneEventRuntimeProbe('sls_phone_events.py', '--health');
     }
 }
 $fixture = new ActualProbeFixture();
+if (($argv[1] ?? null) === 'diagnose') {
+    echo json_encode(['diagnostic' => $fixture->strictResult()]); exit(0);
+}
 $health=$fixture->getPhoneEventCollectorHealth();
 echo json_encode(['ok' => $fixture->verify(), 'health_ok' => $health['ok'], 'failure_code'=>$health['failure_code'], 'uid' => function_exists('posix_geteuid') ? posix_geteuid() : null]);
 PHP;
@@ -228,6 +237,31 @@ PHP;
 	}
 	$output=[];$status=1;exec('/usr/sbin/runuser -u nobody -- '.escapeshellarg(PHP_BINARY).' '.escapeshellarg($directory.'/probe-runner.php'),$output,$status);
 	$result=json_decode(implode("\n",$output),true);serviceAssert($status===0&&$result['failure_code']==='phone_collector_web_uid_mismatch','Wrong web account did not identify its handler mismatch.');
+	// The signed installer gives the complete AMI exchange 15 seconds.
+	$admission = $directory . '/sls_phone_admission.py';
+	$testCommand = '/usr/bin/timeout --kill-after=1 20 /usr/sbin/runuser -u asterisk -- '
+		. escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg($directory . '/probe-runner.php');
+	foreach ([
+		["import time\ntime.sleep(6)\n" . $fakePython, true],
+		["import json\nprint(json.dumps({'ok':True,'ping':True,'show_dialplan':False}))\n", false],
+	] as [$program, $expected]) {
+		file_put_contents($admission, $program);
+		$output = []; $status = 1;
+		exec($testCommand, $output, $status);
+		$result = json_decode(implode("\n", $output), true);
+		serviceAssert($status === 0 && ($result['ok'] ?? null) === $expected,
+			'Repair must give a complete authorized AMI exchange its full deadline and reject missing permissions.');
+	}
+	foreach (['phone_ami_action_rejected' => 'phone_ami_action_rejected', 'fixture-private-category' => 'phone_probe_failed'] as $reported => $expected) {
+		$response = json_encode(['ok' => false, 'failure_code' => $reported, 'detail' => 'fixture-private-detail'], JSON_THROW_ON_ERROR);
+		file_put_contents($admission, 'print(' . json_encode($response, JSON_THROW_ON_ERROR) . ")\nraise SystemExit(1)\n");
+		$output = []; $status = 1;
+		exec($testCommand . ' diagnose', $output, $status);
+		$result = json_decode(implode("\n", $output), true);
+		$message = $result['diagnostic'] ?? '';
+		serviceAssert($status === 0 && str_contains($message, $expected) && !str_contains($message, 'fixture-private'),
+			'Strict AMI verification must expose only a reviewed failure category.');
+	}
 	echo "Phone collector unit: strict install/restore, nonfatal PBX reload, credential-safe diagnostics, unsafe file rejection and heartbeat health passed.\n";
 } finally {
 	if (isset($oldErrorLog)) { ini_set('error_log', $oldErrorLog); }

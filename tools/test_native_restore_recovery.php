@@ -61,6 +61,13 @@ namespace {
         $method = $reflection->getMethod($name);
         $methods .= implode('', array_slice($lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
     }
+    foreach (['nativeRestoreStagingDirectory', 'writePrivateAtomicFile', 'setPrivateOwnership'] as $name) {
+        $method = $reflection->getMethod($name);
+        $definition = implode('', array_slice($lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
+        $methods .= $name === 'writePrivateAtomicFile'
+            ? str_replace('function writePrivateAtomicFile(', 'function publishPrivateMarker(', $definition)
+            : $definition;
+    }
     eval('namespace SlsNativeRecoveryFixture;
         class Module {
             const PLUGIN_DATA_DIR=' . var_export($root . '/live', true) . ';
@@ -71,6 +78,7 @@ namespace {
             const FREEPBX_RESTORE_MARKER=self::PLUGIN_DATA_DIR . "/freepbx-restore-pending.json";
             const SCHEDULE_LOCK_FILE=self::PLUGIN_DATA_DIR . "/schedule.lock";
             const ANNOUNCEMENT_LOCK_FILE=self::PLUGIN_DATA_DIR . "/announcement.lock";
+            const MAINTENANCE_PROGRESS_FILE=self::PLUGIN_DATA_DIR . "/unused-maintenance-marker";
             const DEFAULT_ANNOUNCEMENT_OPENING_TONE="open";
             const DEFAULT_ANNOUNCEMENT_CLOSING_TONE="close";
             const DEFAULT_NWS_OPENING_TONE="weather";
@@ -80,6 +88,11 @@ namespace {
 			const NATIVE_BACKUP_MAX_TONE_BYTES=20971520;
 			const NATIVE_BACKUP_MAX_TONES_BYTES=209715200;
             public $status=[];
+            private $nativeRestoreStagingDir=null;
+            function principalRun(){
+                $this->nativeRestoreStagingDir=$this->nativeRestoreStagingDirectory();
+                try { $this->run(); } finally { $this->nativeRestoreStagingDir=null; }
+            }
             function snapshotRead($path,$max=1024){return $this->readNativeBackupFile($path,$max,"fixture read refused");}
             function snapshotWrite($path,$body){return $this->writeNativeSnapshotFile($path,$body,0600);}
 			function cleanup($path){return $this->removeNativeBackupDirectory($path);}
@@ -90,7 +103,7 @@ namespace {
 			function nativeRestoreMarkerContents($id,$warnings,$state="committed"){return json_encode(["version"=>2,"transaction_id"=>$id,"restored_at"=>gmdate("c"),"commit_state"=>$state])."\n";}
 			function writePrivateAtomicFile($path,$body,$maximum){
 				if(!empty($GLOBALS["native_final_marker_failure"]))throw new \RuntimeException("fixture final marker failure");
-				$tmp=$path.".fixture.".bin2hex(random_bytes(4));file_put_contents($tmp,$body);chmod($tmp,0640);rename($tmp,$path);return true;
+				return $this->publishPrivateMarker($path,$body,$maximum);
 			}
             function acquireNativeBackupFileLock($path,$message){$h=fopen($path,"c+b");flock($h,LOCK_EX);return $h;}
             function acquireSettingsLock($exclusive){return $this->acquireNativeBackupFileLock(self::PLUGIN_DATA_DIR . "/settings.lock", "");}
@@ -99,7 +112,6 @@ namespace {
             function assertDesktopCapacityChange($a,$b){}
             function loadSettingsFile($path){return is_file($path)?json_decode(file_get_contents($path),true):[];}
             function backupAppliedSettings(){}
-            function setPrivateOwnership($path){chmod($path,0640);}
             function rememberSettingsFingerprint($path){}
             function updateStatusData($data){$this->status=$data;if(!empty($GLOBALS["status_fault"]))throw new \\RuntimeException("fixture status write failed");}
             ' . $methods . '}');
@@ -197,6 +209,74 @@ namespace {
 			&& ($committedMarker['commit_state'] ?? '') === 'committed',
 			'A successful restore did not durably transition its first marker from preparing to committed.');
 		unset($GLOBALS['native_sync_path']);
+        $account = posix_getpwnam('asterisk');
+        recoveryCheck(posix_geteuid() === 0 && $account['uid'] > 0 && $account['gid'] > 0, 'Disposable root/service identities required.');
+        $data = $root . '/live';
+        $work = $data . '/.sll-native-restore';
+        mkdir($data . '/config-backups', 0750);
+        foreach ([$root, $data, $data.'/tones', $data.'/config-backups'] as $dir) {
+            chown($dir, $account['uid']); chgrp($dir, $account['gid']);
+        }
+        foreach (glob($data . '/*') as $entry) {
+            if (is_file($entry)) { unlink($entry); }
+        }
+        function principalRestore($group, $expectSuccess, $injectFailure = false) {
+            global $account, $data, $original, $module, $work;
+            $live = $data . '/mass-notifications.config';
+            file_put_contents($live, $original); chown($live, $account['uid']); chgrp($live, $account['gid']); chmod($live, 0640);
+            $pid = pcntl_fork();
+            if ($pid === 0) {
+                try {
+                    recoveryCheck(posix_setgid($group) && posix_setuid($account['uid']), 'Could not enter vendor service identity.');
+                    recoveryCheck($group === $account['gid'] || !in_array($account['gid'], posix_getgroups(), true), 'Unexpected service group membership.');
+                    $GLOBALS['native_fail_config_activation'] = $injectFailure;
+                    $GLOBALS['native_activation_order'] = [];
+                    $originalIdentity = lstat($live);
+                    $caught = null;
+                    try { $module->principalRun(); } catch (Throwable $error) { $caught = $error; }
+                    recoveryCheck(($caught === null) === $expectSuccess, $caught ? $caught->getMessage() : 'Unqualified native restore succeeded.');
+                    $marker = $data . '/freepbx-restore-pending.json';
+                    if ($expectSuccess) {
+                        $published = json_decode(file_get_contents($marker), true);
+                        recoveryCheck($published['commit_state'] === 'committed' && file_get_contents($live) !== $original, 'Native service restore did not commit.');
+                        foreach ([$live,$marker] as $path) {
+                            $info = lstat($path);
+                            recoveryCheck($info['uid'] === $account['uid'] && $info['gid'] === $account['gid'] && ($info['mode'] & 07777) === 0640, 'Published file has incorrect metadata.');
+                        }
+                    } else {
+                        recoveryCheck(!file_exists($marker) && file_get_contents($live) === $original, 'Refused or reversed restore changed live state.');
+                        if ($injectFailure) {
+                            recoveryCheck($caught->getMessage() === 'Unable to activate a protected restored file.'
+                                && $GLOBALS['native_activation_order'] === ['freepbx-restore-pending.json', 'mass-notifications.config'],
+                                'Failure injection did not exercise rollback after the preparing marker.');
+                            $info = lstat($live);
+                            recoveryCheck($info['uid'] === $account['uid'] && $info['gid'] === $account['gid'] && ($info['mode'] & 07777) === 0640,
+                                'Rollback installed an original with different ownership or permissions.');
+                        } else {
+                            recoveryCheck(!$GLOBALS['native_activation_order'] && lstat($live)['ino'] === $originalIdentity['ino'],
+                                'Unqualified staging changed a live inode.');
+                        }
+                    }
+                    exit(0);
+                } catch (Throwable $error) { fwrite(STDERR, $error->getMessage()."\n"); exit(1); }
+            }
+            recoveryCheck($pid > 0 && pcntl_waitpid($pid, $status) === $pid && pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0, 'Vendor restore principal regression.');
+            if (is_dir($work) && !is_link($work)) { recoveryCheck(count(scandir($work)) === 2, 'Private stage residue remained.'); }
+            if ($expectSuccess) { unlink($data . '/freepbx-restore-pending.json'); }
+        }
+        principalRestore($account['gid'], true);
+        principalRestore(0, false);
+        symlink($data . '/tones', $work);
+        principalRestore(0, false);
+        unlink($work);
+        mkdir($work, 0700); chown($work,$account['uid']); chgrp($work,$account['gid']);
+        principalRestore(0, false);
+        chmod($work,02700);
+        chown($work,0);
+        principalRestore(0, false);
+        chown($work,$account['uid']); chgrp($work,$account['gid']); chmod($work,02700);
+        principalRestore(0, false, true);
+        principalRestore(0, true);
 		echo "Native restore: marker ordering, rollback verification, cleanup containment, corruption, rename, status and directory-sync faults passed.\n";
     } finally {
         $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);

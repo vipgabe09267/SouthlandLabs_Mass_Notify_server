@@ -74,7 +74,7 @@ class DispatchTests(unittest.TestCase):
 command python3 -I "$ROOT_DIR/tools/verify_passkey_vendor.py"
 '''+source[start:]
         with tempfile.TemporaryDirectory(prefix='sls-actual-package-') as folder:
-            package=Path(folder)/'candidate.tgz'
+            package=Path(folder)/f'slsmassnotifyserver-{version}.tgz'
             result=subprocess.run(['bash','-euc',script,'fixture',str(ROOT),version,str(package)],
                 capture_output=True,text=True,timeout=60)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)

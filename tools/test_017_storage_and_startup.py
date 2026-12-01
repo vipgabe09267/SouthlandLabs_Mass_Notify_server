@@ -321,13 +321,17 @@ printf '%s %s %s %s\\n' "$fixture_status" "$fixture_checks" "$fixture_sleeps" "$
     def test_initial_platform_check_qualifies_startup_and_defers_approved_stock_loads(self):
         source=(ROOT/'tools/install_release.sh').read_text()
         platform='preflight_platform() {'+source.split('\npreflight_platform() {',1)[1].split('\npreflight_piper_platform() {',1)[0]
-        platform=platform.replace('/usr/sbin/apache2ctl','private_apache2ctl')
+        directory=tempfile.TemporaryDirectory(dir='/run')
+        self.addCleanup(directory.cleanup)
+        apache=Path(directory.name)/'apache2ctl'
+        apache.write_text("#!/bin/sh\ncase \"$*\" in configtest) exit 0;; -M) echo 'rewrite_module setenvif_module';; *) exit 2;; esac\n")
+        apache.chmod(0o700)
+        platform=platform.replace('/usr/sbin/apache2ctl','"$fixture_apache"')
         harness='''source "$1"
-fixture_allowed="$2"; fixture_mutations=0; fixture_admissions=0; fixture_startup=0
+fixture_allowed="$2"; fixture_apache="$3"; fixture_mutations=0; fixture_admissions=0; fixture_startup=0
 log() { :; }
 sls_as_asterisk() { return 0; }
 sls_supervised_as_asterisk() { return 0; }
-private_apache2ctl() { printf 'rewrite_module setenvif_module\\n'; }
 systemctl() { return 0; }
 asterisk() { [[ "$*" = '-rx core show version' ]] || fixture_mutations=$((fixture_mutations+1)); }
 verify_supported_asterisk_directories() { return 0; }
@@ -343,11 +347,11 @@ secure_asterisk_spool() { fixture_mutations=$((fixture_mutations+1)); }
 preflight_platform check
 printf '%s %s %s\\n' "$fixture_mutations" "$fixture_admissions" "$fixture_startup"
 '''
-        approved=subprocess.run(['bash','-c',harness,'fixture',str(ROOT/'tools/install_release.sh'),'1'],capture_output=True,text=True,timeout=3)
+        approved=subprocess.run(['bash','-c',harness,'fixture',str(ROOT/'tools/install_release.sh'),'1',str(apache)],capture_output=True,text=True,timeout=3)
         self.assertEqual(approved.returncode,0,approved.stderr)
         mutations,admissions,startup=map(int,approved.stdout.split())
         self.assertEqual((mutations,startup),(0,1));self.assertGreater(admissions,0)
-        denied=subprocess.run(['bash','-c',harness+'\nexit 99\n','fixture',str(ROOT/'tools/install_release.sh'),'0'],capture_output=True,text=True,timeout=3)
+        denied=subprocess.run(['bash','-c',harness+'\nexit 99\n','fixture',str(ROOT/'tools/install_release.sh'),'0',str(apache)],capture_output=True,text=True,timeout=3)
         self.assertEqual(denied.returncode,1,denied.stderr)
 
     def test_read_only_missing_provider_analysis_never_invokes_opt_in_repair(self):

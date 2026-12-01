@@ -131,13 +131,16 @@ def atomic(path, value, bound=LIMIT):
     temporary = '.new-' + os.urandom(12).hex()
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
-        with os.fdopen(fd, 'wb') as output:
-            output.write(body); output.flush(); os.fsync(output.fileno())
-        os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                output.write(body); output.flush(); os.fsync(output.fileno())
+            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            try: os.unlink(temporary, dir_fd=parent)
+            except FileNotFoundError: pass
+            raise
         os.fsync(parent)
     finally:
-        try: os.unlink(temporary, dir_fd=parent)
-        except FileNotFoundError: pass
         os.close(parent)
 
 
@@ -681,6 +684,9 @@ def validate_state(value, path):
     if ('stage' in value or 'stage_at' in value) and (value.get('stage') not in STAGES
             or type(value.get('stage_at')) is not int or not value['created_at'] <= value['stage_at'] <= value['updated_at']):
         raise TransactionError('Invalid installer stage metadata')
+    for name in ('incident', 'recovery_incident'):
+        if name in value:
+            validate_incident(value[name])
     return value
 
 
@@ -757,7 +763,8 @@ def journal_temporaries(path, *, empty_preparation=None):
                 raise TransactionError('Unsafe interrupted journal evidence; preserve it for review')
             value = validate_state(decode_json(read(path / name)), path)
             allowed = {'schema', 'directory', 'phase', 'created_at', 'updated_at', 'settings',
-                       'stage', 'stage_at', 'empty_preparation', 'recovery_evidence', 'mfa_recovery'}
+                       'stage', 'stage_at', 'empty_preparation', 'recovery_evidence', 'mfa_recovery',
+                       'incident', 'recovery_incident'}
             if set(value) - allowed:
                 raise TransactionError('Unknown interrupted journal evidence; preserve it for review')
             result[name] = value
@@ -900,11 +907,71 @@ def begin(root):
     return path
 
 
+# Only reviewed operation names enter this metadata. Captured process output,
+# request data, operator strings and configuration values are never accepted.
+INCIDENT_CATEGORIES = frozenset("""
+install_command_failed installer_stage_recording_failed install_recovery_config_conflict resource_admission_failed debian_package_manager_busy
+enterprise_worker_active notification_idle_snapshot_failed
+install_rollback_failed php_security_preflight_failed freepbx_web_preflight_failed
+freepbx_vendor_loader_unavailable freepbx_web_response_not_identified freepbx_web_response_oversized
+freepbx_web_probe_timeout freepbx_web_probe_unavailable freepbx_web_http_500 freepbx_web_http_503
+legacy_permission_recovery_failed previous_collector_recovery_failed worker_coordination_failed
+protected_config_validation_failed update_script_syntax_error install_commit_requires_review
+active_config_integrity_failed pending_config_integrity_failed runtime_signature_failed
+served_php_verification_failed worker_health_failed voice_verification_failed
+pbx_web_verification_failed module_integration_failed timezone_verification_failed
+retained_history_verification_failed protected_runtime_verification_failed
+module_payload_failed factory_defaults_failed dashboard_integration_failed
+framework_menu_failed module_registry_failed backup_enrollment_failed
+asterisk_capability_failed dialplan_verification_failed spool_verification_failed
+recording_verification_failed apache_integration_failed piper_runtime_failed
+runtime_files_failed media_delivery_failed ami_health_failed collector_health_failed
+endpoint_routes_failed api_authentication_failed desktop_rate_storage_unavailable scheduler_health_failed
+runtime_script_failed native_prerequisite_failed worker_health_record_failed
+apache_inventory_unavailable apache_inventory_invalid apache_no_qualified_route apache_config_reader_unverified
+apache_rewrite_unqualified apache_hostname_mismatch apache_listener_unreachable
+apache_probe_redirected apache_probe_forbidden apache_probe_not_found
+apache_probe_invalid_json apache_probe_identity_mismatch apache_probe_runtime_failed
+apache_probe_version_mismatch apache_probe_timeout apache_probe_conflict
+apache_probe_http_error apache_probe_conflicting_responses apache_probe_invalid_schema apache_probe_response_limit
+""".split())
+
+
+def validate_incident(incident):
+    if (type(incident) is not dict or set(incident) != {'stage', 'category', 'exit_code'}
+            or type(incident['stage']) is not str or incident['stage'] not in STAGES
+            or type(incident['category']) is not str or incident['category'] not in INCIDENT_CATEGORIES
+            or type(incident['exit_code']) is not int or not 1 <= incident['exit_code'] <= 255):
+        raise TransactionError('Invalid installer incident category, stage or status')
+
+
+def record_incident(path, category, exit_code, *, recovery=False):
+    value = state(path)
+    incident = {'stage': value.get('stage', 'initialization'), 'category': category, 'exit_code': exit_code}
+    validate_incident(incident)
+    key = 'recovery_incident' if recovery else 'incident'
+    if key not in value:
+        value[key] = incident
+        atomic(path / 'transaction.json', value)
+
+
+def acknowledge_commit(path):
+    # A successful rename followed by a directory fsync error leaves the
+    # terminal journal visible. Recheck the actual record and retry its sync.
+    parent = directory(path)
+    try:
+        if state(path)['phase'] != 'committed':
+            raise TransactionError('Commit publication could not be established')
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 def update(path, phase, settings, stage=None, *, preserve_recovery_evidence=False):
     if type(preserve_recovery_evidence) is not bool or preserve_recovery_evidence and phase != 'rolled_back':
         raise TransactionError('Original recovery evidence retention applies only to verified rollback completion')
     value = state(path)
-    if value['phase'] in TERMINAL and phase != value['phase'] and not (value['phase']=='committed' and phase=='recovery_failed'):
+    if value['phase'] in TERMINAL and phase != value['phase']:
         raise TransactionError('A finished transaction cannot return to an unfinished state')
     if (phase not in PHASES or type(settings) is not dict or set(settings) - set(FIELDS)
             or any(type(item) is not str for item in settings.values())):
@@ -1409,13 +1476,15 @@ def main():
     parser.add_argument('--transaction', type=Path)
     parser.add_argument('--phase', choices=sorted(PHASES))
     parser.add_argument('--stage', choices=sorted(STAGES))
+    parser.add_argument('--category')
+    parser.add_argument('--exit-code', type=int)
     parser.add_argument('--confirmation')
     parser.add_argument('--operator')
     parser.add_argument('--reason')
     parser.add_argument('--preserve-recovery-evidence', action='store_true')
     parser.add_argument('action', choices=('pending', 'begin', 'update', 'stage', 'authenticate', 'values',
                                          'history-review', 'approve-history-loss', 'history-approval', 'preserve-evidence',
-                                         'retain-recovery-evidence'))
+                                         'retain-recovery-evidence', 'incident', 'recovery-incident', 'acknowledge-commit'))
     args = parser.parse_args()
     if os.geteuid() != 0: raise TransactionError('Installer transaction inspection requires root')
     if args.preserve_recovery_evidence and (args.action != 'update' or args.phase != 'rolled_back'):
@@ -1447,6 +1516,10 @@ def main():
     elif args.action == 'retain-recovery-evidence':
         options = {'reason': args.reason} if args.reason is not None else {}
         print(json.dumps(retain_recovery_evidence(args.transaction, **options), sort_keys=True))
+    elif args.action in ('incident', 'recovery-incident'):
+        record_incident(args.transaction, args.category, args.exit_code, recovery=args.action == 'recovery-incident')
+    elif args.action == 'acknowledge-commit':
+        acknowledge_commit(args.transaction)
     elif args.action == 'preserve-evidence':
         preserved = preserve_completed_evidence(state(args.transaction))
         print(json.dumps({'ok': True, 'original_evidence_preserved': preserved}))

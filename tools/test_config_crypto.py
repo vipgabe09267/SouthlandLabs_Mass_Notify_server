@@ -405,10 +405,10 @@ namespace {
         active = self.private_file("mass-notifications.config", self.sealed)
         pending = self.private_file("mass-notifications.pending.config", self.sealed)
         original = crypto._atomic_write
-        def injected(path, raw, uid, gid):
+        def injected(path, raw, uid, gid, *, key_reader=None):
             if Path(path) == pending:
                 raise OSError("fixture disk failure")
-            return original(path, raw, uid, gid)
+            return original(path, raw, uid, gid, key_reader=key_reader)
         with patch.object(crypto, "_atomic_write", injected), self.assertRaises(OSError):
             crypto.maintain(self.data, self.keyring, os.getuid(), os.getgid(), rotate=True, now=self.now + crypto.ROTATE_SECONDS)
         self.assertEqual(crypto.read_config(active, self.keyring), self.settings)

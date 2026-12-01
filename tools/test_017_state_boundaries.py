@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,50 @@ def php(code, *arguments):
 
 
 class StateBoundaries(unittest.TestCase):
+    def test_native_backup_status_preserves_asterisk_group_readers_and_mutex(self):
+        account = pwd.getpwnam('asterisk')
+        reader = pwd.getpwnam('nobody')
+        with tempfile.TemporaryDirectory(prefix='sls-native-status-') as name:
+            root = Path(name)
+            root.chmod(0o755)
+            data = root/'data'; data.mkdir()
+            os.chown(data, account.pw_uid, account.pw_gid); data.chmod(0o750)
+            status = data/'status.json'
+            holder = data/'.sll-native-restore'
+            holder.mkdir(); os.chown(holder, account.pw_uid, account.pw_gid); holder.chmod(0o2700)
+            fixture = root/'writer.php'
+            source = (RUNTIME/'sls_atomic_json.php').read_text()
+            fixture.write_text(source.replace('/var/lib/asterisk/SLS_Mass_Notifications_Plugin/status.json', str(status)))
+            fixture.chmod(0o644)
+            program = ('require $argv[1]; SlsAtomicJson::transaction($argv[2],[],'
+                       'static function($data)use($argv){$data[$argv[3]]=true;return [$data,null,true];},2097152,false,true);')
+            def write(group, key):
+                return subprocess.run(['/usr/bin/php','-r',program,str(fixture),str(status),key],
+                                      user=account.pw_uid,group=group,extra_groups=[],capture_output=True,timeout=8)
+            def group_reader():
+                return subprocess.run(['/usr/bin/test','-r',str(status)],user=reader.pw_uid,group=reader.pw_gid,
+                                      extra_groups=[account.pw_gid],timeout=3).returncode
+            self.assertEqual(write(account.pw_gid,'original').returncode, 0)
+            self.assertEqual(group_reader(), 0)
+            lock = data/'status.json.lock'
+            lock_before = lock.stat()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as workers:
+                results = list(workers.map(lambda key:write(0,key), ['native1','native2','native3']))
+            self.assertEqual([result.returncode for result in results], [0,0,0])
+            self.assertEqual(group_reader(), 0, 'Native backup removed group access to the installed status file.')
+            self.assertEqual((status.stat().st_uid,status.stat().st_gid,stat.S_IMODE(status.stat().st_mode)),
+                             (account.pw_uid,account.pw_gid,0o640))
+            self.assertEqual((lock.stat().st_ino,lock.stat().st_gid),(lock_before.st_ino,lock_before.st_gid))
+            self.assertEqual(json.loads(status.read_bytes()), dict.fromkeys(('original','native1','native2','native3'),True))
+            self.assertEqual(list(holder.iterdir()), [])
+            original = (status.stat().st_ino,status.read_bytes())
+            holder.chmod(0o755)
+            self.assertNotEqual(write(0,'unsafe').returncode,0)
+            holder.rmdir()
+            holder.symlink_to(root)
+            self.assertNotEqual(write(0,'redirected').returncode,0)
+            self.assertEqual((status.stat().st_ino,status.read_bytes()), original)
+
     def test_lightning_quota_reservations_and_refunds_are_serialized(self):
         sys.path.insert(0,str(RUNTIME))
         spec=importlib.util.spec_from_file_location('quota_transaction_fixture',RUNTIME/'sls_mass_notify_xweather_poll.py')

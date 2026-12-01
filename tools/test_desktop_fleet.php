@@ -13,12 +13,12 @@ foreach ([''=>'meets_minimum', '1.2.2'=>'meets_minimum', '1.2.3'=>'meets_minimum
 }
 $changed=$seen; $changed['client_report']['version']='1.2.3-beta.2';
 fleetCheck(DesktopFleet::readiness($client,$changed,'1.2.3',$now)['compatibility']==='upgrade_required','Prerelease accepted as stable');
-$changed=$seen; $changed['client_report']['version']='1.0.13-beta';
+$changed=$seen; $changed['client_report']['version']='1.0.15-beta';
 fleetCheck(DesktopFleet::readiness($client,$changed,DesktopFleet::DEFAULT_MINIMUM,$now)['compatibility']==='meets_minimum','Current beta fails default version policy');
 $changed['client_report']['version']='1.0.12-beta';
 fleetCheck(DesktopFleet::readiness($client,$changed,DesktopFleet::DEFAULT_MINIMUM,$now)['compatibility']==='upgrade_required','Older beta meets current minimum');
 fleetCheck(DesktopFleet::readiness($client,$changed,'1.10.0',$now)['compatibility']==='upgrade_required','Explicit administrator minimum was weakened');
-foreach (['1.0.12-beta+build.7', '1.0.12-preview.1', '1.0.12+001'] as $reported) {
+foreach (['1.0.16-beta+build.7', '1.0.16-preview.1', '1.0.16+001'] as $reported) {
     $changed=$seen; $changed['client_report']['version']=$reported;
     fleetCheck(DesktopFleet::readiness($client,$changed,'1.0.10-beta',$now)['compatibility']==='meets_minimum','Valid reported SemVer was lost: '.$reported);
 }
@@ -43,6 +43,18 @@ fleetCheck(DesktopFleet::readiness($client,$changed,'1.2.3',$now)['compatibility
 fleetCheck(DesktopFleet::readiness(['client_id'=>'cli_new','enabled'=>'1'],$seen,'1.2.3',$now)['compatibility']==='not_reported','Another device inherited compatibility');
 fleetCheck(DesktopFleet::readiness(array_replace($client,['enabled'=>'0']),$seen,'',$now)['connection']==='disabled','Revoked client shown as connected');
 foreach ([null,[],true,' 1.2.3','1.2','01.2.3','1.2.3<script>',str_repeat('1',50).'.2.3'] as $bad) { fleetCheck(!DesktopFleet::validMinimum($bad),'Invalid minimum accepted'); }
+$older = $seen;
+$older['client_report']['version'] = '1.0.14';
+foreach (['', '1.0.10-beta', '1.0.13-beta', '1.0.14'] as $saved) {
+    $row = DesktopFleet::readiness($client, $older, $saved, $now);
+    fleetCheck($row['compatibility'] === 'upgrade_required' && $row['upgrade_required'] && $row['connection'] === 'streaming',
+        'Saved policy admitted a below-minimum version or interrupted its stream: '.$saved);
+}
+fleetCheck(!DesktopFleet::validMinimum('1.0.17-beta.01'), 'An unusable numeric prerelease was accepted for a new policy');
+$legacy = $seen;
+$legacy['client_report']['version'] = '1.0.17-beta';
+$row = DesktopFleet::readiness($client, $legacy, '1.0.17-beta.01', $now);
+fleetCheck($row['compatibility'] === 'upgrade_required' && $row['upgrade_required'], 'A previously accepted padded suffix lost its higher policy');
 foreach (['','1.2.3','0.1.5-beta','1.2.3-rc.2'] as $good) { fleetCheck(DesktopFleet::validMinimum($good),'Valid minimum rejected'); }
 $changed=$seen; unset($changed['connected_until']);
 fleetCheck(DesktopFleet::readiness($client,$changed,'',$now)['connection']==='recent','Polling activity treated as disconnected');
@@ -58,17 +70,51 @@ $class=new ReflectionClass(FreePBX\modules\Slsmassnotifyserver::class); $module=
 $patch=$class->getMethod('validateAndNormalizeControlConfigPatch');
 fleetCheck(!$patch->invoke($module,['desktop_minimum_version'=>'1.2.3-beta.1'])['errors'],'API rejected minimum policy');
 foreach ([null,'garbage',false,[]] as $bad) { fleetCheck((bool)$patch->invoke($module,['desktop_minimum_version'=>$bad])['errors'],'API accepted invalid minimum policy'); }
-fleetCheck(DesktopFleet::DEFAULT_MINIMUM==='1.0.13-beta','Default minimum changed');
+fleetCheck(DesktopFleet::DEFAULT_MINIMUM==='1.0.15-beta','Default minimum changed');
 fleetCheck(DesktopFleet::readiness($client,[],DesktopFleet::DEFAULT_MINIMUM,$now)['upgrade_required']===true,'Unreported version did not require an update');
-$changed=$seen;$changed['client_report']['version']='1.0.13-beta';
+$changed=$seen;$changed['client_report']['version']='1.0.15-beta';
 fleetCheck(!DesktopFleet::readiness($client,$changed,DesktopFleet::DEFAULT_MINIMUM,$now)['upgrade_required'],'Current minimum unnecessarily flagged');
-foreach (['1.0.2-beta','1.0.9-beta','1.0.10-beta','1.0.11-beta','1.0.12-beta','1.0.12'] as $version) {
+foreach (['1.0.2-beta','1.0.9-beta','1.0.10-beta','1.0.11-beta','1.0.12-beta','1.0.12','1.0.13-beta','1.0.14','1.0.15-alpha.99'] as $version) {
     $changed=$seen;$changed['client_report']['version']=$version;
     $result=DesktopFleet::readiness($client,$changed,'',$now);
     fleetCheck($result['upgrade_required'] && $result['compatibility']==='upgrade_required','Below-default app not flagged: '.$version);
 }
-foreach (['1.0.13-beta','1.0.13-beta+build.7','1.0.13','1.0.14-alpha'] as $version) {
+foreach (['1.0.15-beta','1.0.15-beta+build.7','1.0.15-beta.1','1.0.15-rc.1','1.0.15','1.0.16-alpha'] as $version) {
     $changed=$seen;$changed['client_report']['version']=$version;
     fleetCheck(!DesktopFleet::readiness($client,$changed,'',$now)['upgrade_required'],'At/above-default app unnecessarily flagged: '.$version);
+}
+// The real configuration reader and fleet endpoint use fixed paths. Only the
+// isolated runner provides disposable PBX state and an ephemeral keyring.
+foreach (['MOUNT'=>'mnt', 'NET'=>'net', 'PID'=>'pid'] as $key=>$namespace) {
+    $parent = getenv('SLS_TEST_PARENT_'.$key.'_NS');
+    if (getenv('SLS_TEST_NAMESPACE') !== 'entered' || !$parent || $parent === readlink('/proc/self/ns/'.$namespace)) {
+        throw new RuntimeException('Run the desktop fleet fixture through tools/run_isolated_tests.sh.');
+    }
+}
+class DesktopSettingsFixture extends \FreePBX\modules\Slsmassnotifyserver {
+    public function getConfiguredPjsipExtensionNumbers() { return []; }
+    public function getAllPjsipExtensions() { return []; }
+    public function getAvailableTones() { return []; }
+    public function getAvailablePiperVoices() { return []; }
+}
+$fixture = (new ReflectionClass(DesktopSettingsFixture::class))->newInstanceWithoutConstructor();
+$defaults = $class->getMethod('getDefaultSettings')->invoke($fixture);
+fleetCheck($defaults['desktop_minimum_version'] === '1.0.15-beta', 'Fresh settings supplied an older minimum');
+foreach ([
+    [null,'1.0.15-beta'], ['','1.0.15-beta'], ['1.0.13-beta','1.0.15-beta'],
+    ['1.0.15','1.0.15'], ['1.0.16-rc.01','1.0.16-rc.1'], ['2.0.0','2.0.0']
+] as [$saved, $expected]) {
+    $input = $defaults;
+    $input['public_pbx_host'] = 'pbx.example.invalid';
+    $input['desktop_clients'] = [];
+    if ($saved === null) { unset($input['desktop_minimum_version']); }
+    else { $input['desktop_minimum_version'] = $saved; }
+    $fixture = (new ReflectionClass(DesktopSettingsFixture::class))->newInstanceWithoutConstructor();
+    $path = $fixture::SETTINGS_JSON;
+    $encrypted = \FreePBX\modules\SlsConfigCrypto::encode($input);
+    fleetCheck(file_put_contents($path, $encrypted) === strlen($encrypted), 'Unable to seed protected fixture settings');
+    $fleet = $fixture->getDesktopFleet();
+    fleetCheck($fleet['minimum_version'] === $expected, 'Wrong fleet minimum for saved policy '.var_export($saved, true));
+    fleetCheck(file_get_contents($path) === $encrypted, 'Reading an inherited minimum rewrote protected settings');
 }
 echo "Desktop readiness: identity, revocation, version policy, protocol, clock/staleness and API validation passed.\n";

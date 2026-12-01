@@ -1,6 +1,6 @@
 # Installation Notes
 
-The published release is **0.2.0-beta**. Choose the fresh installation or upgrade command for your PBX. [Installation commands](README.md#install-or-update).
+The published release is **0.2.1-beta**. Choose the fresh installation or upgrade command for your PBX. [Installation commands](README.md#install-or-update).
 
 ## Requirements
 
@@ -21,13 +21,13 @@ Runtime audio also needs free `/tmp` space independently of installer scratch. W
 
 The installer detects these capabilities and installs only missing Debian packages. When the PBX is already complete, it skips both package installation and the package-index refresh.
 
-## 0.2.0-beta installer changes
+## Installer changes
 
 The installer supports the Debian 12 / FreePBX 17 support boundary. Discovery distinguishes native Asterisk server processes from remote consoles and checks the effective PBX Apache route, PHP handler, runtime user and primary group. Mixed mod_php/FPM routes must satisfy both profiles. Actual FPM patch versions are checked before mutation. Unsupported handlers, genuine root-run Asterisk daemons and shared files whose ownership cannot be preserved are reported before activation.
 
 Fresh Framework comparison recognizes only the independently authenticated omitted-tooling layouts for 17.0.33, 17.0.33.1 through 17.0.33.5, and 17.0.34. Present tooling and runtime files still require their approved bytes. A differing `GPG.class.php` needs independent review of that exact version and file; this change does not approve the reporter's unknown file.
 
-When a Framework change is selected in FreePBX Module Admin, v0.2.0-beta displays the tested stock versions on the confirmation page. Compare the proposed version and back up any custom Framework files before updating. For command-line and scheduled updates, see [Framework updates](docs/INSTALLER_OPERATIONS.md#freepbx-framework-updates).
+When a Framework change is selected in FreePBX Module Admin, SLL displays the tested stock versions on the confirmation page. Compare the proposed version and back up any custom Framework files before updating. For command-line and scheduled updates, see [Framework updates](docs/INSTALLER_OPERATIONS.md#freepbx-framework-updates).
 
 Those qualified native layouts can retain `amp_conf/etc/init.d/freepbx.init` in the Framework module tree. The installer accepts only the known file already present with exact bytes from the same authenticated vendor package, a canonical root/native account role, safe nonexecutable permissions and no extended access ACL. Tighter permissions remain valid. It creates no init script and leaves existing reviewed inventories intact; changed files and unsupported metadata still require review.
 
@@ -43,7 +43,7 @@ The profile and integration descriptions below document the released design. Sta
 
 The updater resolves a release tag to its commit, verifies the publisher’s Ed25519 signature on `release-manifest.json`, checks both the installer and TGZ hashes, and hands the already verified local archive to the installer. Each release must publish `release-manifest.json` and `release-manifest.sig` alongside the TGZ. A fresh download still requires trusting the initial installer and its embedded public key. FreePBX’s locally generated module signatures serve a separate purpose.
 
-For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.0-beta.tgz` to `v0.2.0-beta`. Use the matching manifest and signature from the release.
+For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.1-beta.tgz` to `v0.2.1-beta`. Use the matching manifest and signature from the release.
 
 Unsupported nonstandard FreePBX runtime layouts fail early with the required path/capability instead of being rewritten speculatively. A custom-built Asterisk that already provides a required capability is accepted; a missing unmanaged provider requires administrator repair. The installer does not replace custom Asterisk binaries, alter SIP peers, disable device security, or upgrade unrelated installed FreePBX modules.
 
@@ -147,6 +147,8 @@ The signed installer handles a missing `mass-notifications.config.lock` and reco
 Portable `.config` exports include schedule definitions but not the PBX-local execution history, so importing one disables its schedules for review. Native FreePBX backups include the execution journal and use the replay-safe restore path described below.
 
 The native FreePBX 17 backup adapter includes the protected config, schedule execution journal, custom module tones, SMS continuity when present, and a bounded operational evidence archive in module-based backup jobs. Historical queues, desktop inbox entries, storm state and incidents are archived for review, never reactivated. Weather/lightning automation and external voice remain disabled after restore until reviewed. See [recovery policy and acceptance checks](docs/RECOVERY.md). The installer enables FreePBX Backup, verifies adapter discovery, and enrolls Mass Notify in existing module-based jobs. A system with no administrator-defined jobs is healthy; create one in **Backup & Restore** when its schedule, storage, and retention policy have been chosen. Restores validate manifest records, SHA-256 hashes, size limits, config structure, credentials, and WAV data before an atomic replacement, then run post-restore integration repair. Due or completed occurrences are not replayed. FreePBX cannot download an unknown custom module from this project automatically, so install `slsmassnotifyserver` on a replacement PBX before restoring its archive and keep an independent `.config` backup.
+
+For a root-started native backup on a group-only filesystem, use `runuser -u asterisk -- fwconsole backup` with the original backup options and a destination writable by Asterisk. Check that FreePBX reports a successful backup. Its exit status can be zero even when it reports that the module produced no data.
 
 Executable runtime, including Piper and the automatic updater, is root-owned. Mutable configuration, voices, recordings, journals and generated media remain in the Asterisk data folder. Periodic cleanup can remove unreferenced generated audio after fifteen minutes; active jobs, queue/voicemail leases and desktop references can retain it longer. Mailbox recordings follow FreePBX's retention policy. This separation prevents the service account from replacing privileged maintenance/update code; see [media retention](docs/RESOURCES.md#generated-media-and-history).
 
@@ -275,6 +277,8 @@ The installer verifies that generated image/XML requests pass through the config
 
 ### Candidate prerequisites and release trust
 
+If Debian is already updating packages, SLL gives its package manager up to 90 seconds to acquire the lock. If the lock is still held, the installer identifies the conflict as `debian_package_manager_busy`. Let the current operation finish, leave the lock files in place and rerun the authenticated installer.
+
 Dependency repair checks the selected CLI PHP version, installs its matching SQLite, cURL, XML/DOM and other required packages, then verifies loaded CLI extensions. Post-install verification separately probes the PHP handler serving the local API route, so a mismatched Apache/FPM PHP version cannot silently pass on CLI checks alone. Missing interpreter/package metadata, failed package operations and extensions that remain unloaded produce specific errors. JavaScript actions require `/usr/bin/node`; enabled CAP feeds require DOM and cURL. Resource shortages do not trigger destructive reconfiguration.
 
 When the served handler is PHP-FPM, activation and rollback reload its qualified versioned service to replace cached code. FPM may close active web requests during reload; desktop streams reconnect. The installer verifies the release version through the served API afterward. This does not restart Asterisk or change PHP settings.
@@ -301,4 +305,4 @@ The supported adapter remains Debian 12, FreePBX 17 and the documented runtime p
 
 ### Version transitions
 
-Use the signed 0.2.0-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
+Use the signed 0.2.1-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).

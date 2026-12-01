@@ -51,6 +51,7 @@ preflight_python() { :; }
 detect_served_php_profiles() { SERVED_PHP_PROFILES='8.2:apache2'; }
 verify_served_php_configuration() { :; }
 verify_php_security_versions_before_mutation() { trace php-security-floor; [ "$scenario" != php-rejected ] || return 38; }
+preflight_local_web_authority() { :; }
 verify_freepbx_web_response() { [ "$scenario" != web-rejected ] || return 41; }
 bootstrap_missing_dashboard() { trace stock-dashboard-bootstrap; }
 preflight_profile_identity() { :; }
@@ -121,6 +122,8 @@ fwconsole() { trace "asterisk-fwconsole-$*"; [ "$1" != reload ] || [ "${SLS_MASS
 sls_as_asterisk() { trace "asterisk-fixed-command"; }
 asterisk() { trace "asterisk-fixed-command"; }
 verify_runtime_shell_syntax() { :; }
+verify_ami_with_repair() { trace ami-healthy; }
+sign_touched_modules() { trace signed-integration; }
 verify_announcement_worker_health() { :; }
 verify_piper_voices() { :; }
 verify_phone_collector() { trace collector-ready; [ "$scenario" != startup-collector-failed ] || return 39; }
@@ -265,6 +268,10 @@ retire_legacy_framework_menu
     expected_stage={'unknown-prepared-stage':'publisher and stock approval','unknown-mutating-stage':'protected runtime preparation','prepare-failed':'protected runtime preparation','install-failed':'module activation',
                     'chown-failed':'FreePBX ownership protection','legacy-permissions-failed':'legacy configuration and runtime permissions','collector-failed':'previous phone collector recovery','startup-collector-failed':'runtime integration'}.get(scenario,'post-install verification')
     self.assertEqual(journal['stage'],expected_stage)
+    if scenario=='final-failed-rollback-ok':
+     self.assertEqual(journal.get('incident'),{'category':'module_integration_failed','exit_code':34,
+                                              'stage':'post-install verification'})
+
     self.assertEqual(bool(list(journals[0].parent.glob('config.snapshot'))),expected_phase=='recovery_failed')
    self.assertNotIn('asterisk-fwconsole-chown',trace)
    if scenario=='success':
@@ -309,7 +316,7 @@ retire_legacy_framework_menu
      self.assertIn('static-restore',trace);self.assertIn('static-restore-services',trace);self.assertIn('db-restored',trace)
      if scenario=='final-failed-rollback-ok':
       self.assertEqual(list(journals[0].parent.glob('sls-mass-notify-recovery.*')),[])
-      self.assertIn('failure-34-install_command_failed',trace)
+      self.assertIn('failure-34-module_integration_failed',trace)
      else:
       self.assertTrue((Path(journal['settings']['RECOVERY_DIR'])/'idle-before.json').exists())
       self.assertIn('failure-'+str(expected)+'-install_rollback_failed',trace)

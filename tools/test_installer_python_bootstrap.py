@@ -27,8 +27,8 @@ class PythonBootstrap(unittest.TestCase):
         self.env = dict(os.environ, FIXTURE_APT_CALLS=str(self.calls),
                         FIXTURE_PYTHON=str(self.python), FIXTURE_APT_FAILURE="")
         self.source = SCRIPT.read_text()
-        self.helper = re.search(r'^ensure_installer_log_prerequisites\(\) \{.*?^\}',
-                                self.source, re.M | re.S).group()
+        self.helper = '\n'.join(re.search(r'^'+name+r'\(\) \{.*?^\}', self.source, re.M | re.S).group()
+                                for name in ('sls_forward_apt_output','sls_installer_apt','ensure_installer_log_prerequisites'))
         paths = {
             "/usr/bin/python3": self.python,
             "/usr/bin/apt-get": self.apt,
@@ -83,7 +83,7 @@ if sys.argv[1] == "install" and failure != "missing_after_install":
         result = self.run_bootstrap()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.apt_calls(), [
-            ["update"], ["install", "-y", "--no-install-recommends", "--no-remove", "python3"],
+            ["update"], ["install", "-y", "--no-install-recommends", "--no-remove", "python3", "-o", "DPkg::Lock::Timeout=90"],
         ])
         self.assertIn("metadata=1", result.stdout)
         self.assertTrue(os.access(self.python, os.X_OK))

@@ -1,0 +1,32 @@
+{
+  "evidence": "Synthetic reconstruction of reported characteristics. The customer supplied no complete effective configuration. Service-specific roots and restrictions are representative. Tests obtain the publisher-managed Apache configuration separately from the candidate source.",
+  "platform": {
+    "os": "Debian 12 Bookworm",
+    "freepbx": "17",
+    "asterisk": "22.11.0",
+    "apache": "2.4.68",
+    "php": "8.2 mod_php",
+    "mpm": "prefork",
+    "apache_user": "asterisk",
+    "cpu_cores": 4,
+    "memory_gib": 9.7,
+    "filesystem": "XFS",
+    "native_http_check": 200
+  },
+  "public_host": "pbx",
+  "ports": {
+    "50121": "admin",
+    "81": "ucp",
+    "83": "rest-api",
+    "82": "rest-apps",
+    "84": "provisioning",
+    "6002": "phone-service"
+  },
+  "form_guard": [
+    "RewriteCond %{HTTP:Content-Type} ^application/x-www-form-urlencoded [NC]",
+    "RewriteCond %{HTTP:Content-Length} >100000",
+    "RewriteRule .* - [F,L]"
+  ],
+  "vhosts": "*:50121 192.0.2.24 (/fixture/sangoma.conf:1)\n*:81 192.0.2.24 (/fixture/sangoma.conf:2)\n*:83 192.0.2.24 (/fixture/sangoma.conf:3)\n*:82 192.0.2.24 (/fixture/sangoma.conf:4)\n*:84 192.0.2.24 (/fixture/sangoma.conf:5)\n*:6002 192.0.2.24 (/fixture/sangoma.conf:6)",
+  "config": "# Generated description: ACP port 80 (stale, non-effective comment)\nDocumentRoot /var/www/html\nListen 50121\nListen 81\nListen 83\nListen 82\nListen 84\nListen 6002\n<VirtualHost *:50121>\nDocumentRoot /var/www/html\nRewriteEngine On\nRewriteRule (^\\.|/\\.) - [F]\nRewriteRule ^/\\.(well-known|freepbx-known)/ - [H=text/plain,L]\nRewriteCond %{HTTP:Content-Type} ^application/x-www-form-urlencoded [NC]\nRewriteCond %{HTTP:Content-Length} >100000\nRewriteRule .* - [F,L]\n</VirtualHost>\n<VirtualHost *:81>\nDocumentRoot /var/www/html/ucp\n</VirtualHost>\n<VirtualHost *:83>\n<Location />\nRequire all denied\n</Location>\n<Location /restapi/>\nRequire all granted\n</Location>\n</VirtualHost>\n<VirtualHost *:82>\nDocumentRoot /var/www/html/restapps\n</VirtualHost>\n<VirtualHost *:84>\nDocumentRoot /var/www/html/provisioning\n</VirtualHost>\n<VirtualHost *:6002>\nDocumentRoot /var/www/html/sangomaphone\n</VirtualHost>\n"
+}

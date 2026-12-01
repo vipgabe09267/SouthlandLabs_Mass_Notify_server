@@ -168,34 +168,53 @@ UNIT;
 
 	protected function phoneEventRuntimeProbe($filename, $flag)
 	{
+		return $this->phoneEventRuntimeProbeStatus($filename, $flag) === 'ok';
+	}
+
+	/** Only reviewed codes may enter the FreePBX exception and maintenance log. */
+	protected function phoneEventRuntimeProbeStatus($filename, $flag)
+	{
 		if (!in_array([$filename, $flag], [['sls_phone_admission.py', '--probe-ami'], ['sls_phone_events.py', '--health']], true)
-			|| !function_exists('posix_geteuid') || !function_exists('posix_getpwnam') || !function_exists('exec')) { return false; }
+			|| !function_exists('posix_geteuid') || !function_exists('posix_getpwnam') || !function_exists('exec')) { return 'phone_probe_unavailable'; }
 		$account = posix_getpwnam('asterisk');
-		if (!is_array($account) || !is_int($account['uid'] ?? null) || $account['uid'] <= 0) { return false; }
+		if (!is_array($account) || !is_int($account['uid'] ?? null) || $account['uid'] <= 0) { return 'phone_probe_account_invalid'; }
 		$uid = posix_geteuid();
-		if ($uid !== 0 && $uid !== $account['uid']) { return false; }
+		if ($uid !== 0 && $uid !== $account['uid']) { return 'phone_probe_account_invalid'; }
 		$helper=self::RUNTIME_DIR.'/'.$filename;clearstatcache(true,$helper);$meta=@lstat($helper);
-		if (!$meta || ($meta['mode']&0170000)!==0100000 || $meta['nlink']!==1 || $meta['uid']!==0 || ($meta['mode']&0022)) { return false; }
+		if (!$meta || ($meta['mode']&0170000)!==0100000 || $meta['nlink']!==1 || $meta['uid']!==0 || ($meta['mode']&0022)) { return 'phone_probe_helper_unsafe'; }
 		// GUI Apply Config inherits the Asterisk PHP-FPM account. runuser is
 		// root-only; installation uses it to drop privilege, while GUI reloads
 		// already have exactly the runtime account required by these probes.
 		$runAs = $uid === 0 ? '/usr/sbin/runuser -u asterisk -- ' : '';
 		$output = [];
 		$status = 1;
-		@exec('/usr/bin/timeout --kill-after=1 5 /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN ' . $runAs . '/usr/bin/python3 -I '
+		// The installer allows 15 seconds for login, Ping, dialplan and channel inventory.
+		$timeout = $flag === '--probe-ami' ? 15 : 5;
+		@exec('/usr/bin/timeout --kill-after=1 ' . $timeout . ' /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN ' . $runAs . '/usr/bin/python3 -I '
 			. escapeshellarg(self::RUNTIME_DIR . '/' . $filename) . ' ' . escapeshellarg($flag) . ' 2>/dev/null', $output, $status);
+		if ($status === 124 || $status === 137) { return 'phone_probe_timeout'; }
 		$result = json_decode(implode("\n", $output), true);
-		if ($status !== 0 || !is_array($result) || ($result['ok'] ?? null) !== true) { return false; }
-		return $flag === '--health' ? ($result['connected'] ?? null) === true
+		if ($status !== 0 || !is_array($result) || ($result['ok'] ?? null) !== true) {
+			$code = is_array($result) ? ($result['failure_code'] ?? null) : null;
+			return in_array($code, [
+				'phone_config_invalid', 'phone_config_unsafe', 'phone_ami_endpoint_invalid',
+				'phone_ami_credentials_invalid', 'phone_ami_action_rejected', 'phone_ami_disconnected',
+				'phone_ami_inventory_timeout', 'phone_ami_message_invalid', 'phone_ami_message_oversized',
+				'phone_runtime_unavailable',
+			], true) ? $code : 'phone_probe_failed';
+		}
+		$valid = $flag === '--health' ? ($result['connected'] ?? null) === true
 			: ($result['ping'] ?? null) === true && ($result['show_dialplan'] ?? null) === true;
+		return $valid ? 'ok' : 'phone_probe_incomplete';
 	}
 
 	protected function verifyPhoneEventCollectorReadiness()
 	{
-		if (!$this->phoneEventRuntimeProbe('sls_phone_admission.py', '--probe-ami')) {
+		$amiStatus = $this->phoneEventRuntimeProbeStatus('sls_phone_admission.py', '--probe-ami');
+		if ($amiStatus !== 'ok') {
 			$settings = $this->getActiveSettings();
 			$ami = is_array($settings['ami'] ?? null) ? $settings['ami'] : [];
-			throw new \RuntimeException(_('The phone runtime cannot verify AMI Ping and ShowDialPlan. Check the local AMI login, loopback endpoint and reporting permission; inspect the collector service journal.') . ' ' . $this->amiEndpointDiagnostic($ami));
+			throw new \RuntimeException(_('The phone runtime cannot verify AMI Ping and ShowDialPlan. Check the local AMI login, loopback endpoint and reporting permission; inspect the collector service journal.') . ' [' . $amiStatus . '] ' . $this->amiEndpointDiagnostic($ami));
 		}
 		$deadline = microtime(true) + 10;
 		do {

@@ -20,14 +20,42 @@ def embedded(name, following):
     return part.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
 
 
-HASH = embedded("safe_config_hash", "safe_config_restore")
-SNAPSHOT = embedded("safe_config_snapshot", "safe_config_hash")
-RESTORE = embedded("safe_config_restore", "snapshot_pending_config")
+PROGRAM = embedded("safe_config_io", "safe_config_snapshot")
+HASH = ('hash', 'CONFIG_SOURCE_PATH')
+SNAPSHOT = ('snapshot', 'CONFIG_SOURCE_PATH', 'CONFIG_SNAPSHOT_PATH')
+RESTORE = ('restore', 'CONFIG_SNAPSHOT_PATH', 'CONFIG_DESTINATION_PATH')
 MUTATION = """import os
 fixture_read = os.read
 fixture_changed = False
+if os.environ['SLS_FIXTURE_CHANGE'] in ('same_tick', 'same_tick_stable', 'unwatched_rewrite', 'unwatched_stable'):
+    real_fstat = os.fstat
+    real_stat = os.stat
+    class SameTick:
+        st_mtime_ns = st_ctime_ns = 1000000000
+        def __init__(self, info):
+            self.info = info
+        def __getattr__(self, name):
+            return getattr(self.info, name)
+    os.fstat = lambda fd: SameTick(real_fstat(fd))
+    os.stat = lambda *a, **kw: SameTick(real_stat(*a, **kw))
+if os.environ['SLS_FIXTURE_CHANGE'].startswith('unwatched_'):
+    import ctypes
+    class NoWatch:
+        def inotify_init1(self, flags): return -1
+    ctypes.CDLL = lambda *a, **kw: NoWatch()
 def changed_read(fd, count):
     global fixture_changed
+    change = os.environ['SLS_FIXTURE_CHANGE']
+    if change.endswith('_stable'):
+        return fixture_read(fd, count)
+    if change == 'unwatched_rewrite' and not fixture_changed:
+        # Copy the original bytes first. A second bounded read must detect the
+        # newer generation even if metadata timestamps did not advance.
+        data = fixture_read(fd, count)
+        fixture_changed = True
+        with open(os.environ['SLS_FIXTURE_SOURCE'], 'r+b') as handle:
+            handle.write(b'z')
+        return data
     if not fixture_changed:
         fixture_changed = True
         if os.environ['SLS_FIXTURE_CHANGE'] == 'grow':
@@ -42,6 +70,30 @@ os.read = changed_read
 
 
 class InstallerConfigReaders(unittest.TestCase):
+    def test_initial_idle_failure_classifies_busy_work_and_preserves_canonical_baseline_name(self):
+        installer = Path(__file__).resolve().parents[1] / 'tools/install_release.sh'
+        with tempfile.TemporaryDirectory(prefix='sls-initial-idle-') as name:
+            root=Path(name)
+            (root/'services.py').write_text('raise SystemExit(0)\n')
+            for code, category in [(75,'enterprise_worker_active'),(1,'notification_idle_snapshot_failed')]:
+                with self.subTest(code=code):
+                    (root/'idle.py').write_text(f'print("partial baseline")\nraise SystemExit({code})\n')
+                    program = '''
+source "$1"
+INSTALL_TRANSACTION_DIR="$2"
+RECOVERY_TOOL="$2/services.py"
+IDLE_TOOL="$2/idle.py"
+DATA_DIR="$2"
+status=0
+prepare_install_recovery || status=$?
+printf '%s\\n' "$status" "$INSTALL_ERROR_CATEGORY" "$INSTALL_SOLUTION"
+test ! -e "$RECOVERY_DIR/idle-before.json"
+'''
+                    result=subprocess.run(['bash','-c',program,'fixture',str(installer),str(root)],
+                                          capture_output=True,text=True,timeout=8)
+                    self.assertEqual(result.stdout.splitlines()[:2], [str(code),category])
+                    self.assertEqual(result.returncode,0,'An incomplete baseline was published.')
+
     def test_recovery_without_original_configuration_preserves_fresh_settings(self):
         helpers = Path(__file__).resolve().parents[1] / 'slsmassnotifyserver/bin/sls_mass_notify'
         spec = importlib.util.spec_from_file_location('fresh_recovery_crypto', helpers / 'sls_config_crypto.py')
@@ -95,15 +147,17 @@ verify_recovery_configuration || exit $?
             self.assertEqual(target['active_sha256'], hashlib.sha256(active.read_bytes()).hexdigest())
             self.assertEqual(target['pending_sha256'], 'absent')
 
-    def run_reader(self, body, settings, change=""):
+    def run_reader(self, operation, settings, change=""):
+        mode, *fields = operation
         return subprocess.run(
-            ["/usr/bin/python3", "-I", "-c", (MUTATION if change else "") + body],
+            ["/usr/bin/python3", "-I", "-c", (MUTATION if change else "") + PROGRAM,
+             mode, *(settings[field] for field in fields)],
             env={**os.environ, **settings, "SLS_FIXTURE_CHANGE": change},
             capture_output=True, text=True, timeout=3,
         )
 
     def test_hash_rejects_growth_and_same_size_changes_after_inspection(self):
-        for change in ("grow", "rewrite"):
+        for change in ("grow", "rewrite", "same_tick", "unwatched_rewrite"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as name:
                 source = Path(name) / "config"; source.write_bytes(b"valid")
                 result = self.run_reader(HASH, {"CONFIG_SOURCE_PATH": str(source), "SLS_FIXTURE_SOURCE": str(source)}, change)
@@ -111,7 +165,7 @@ verify_recovery_configuration || exit $?
                 self.assertEqual(result.stdout, "")
 
     def test_snapshot_rejects_concurrent_source_changes(self):
-        for change in ("grow", "rewrite"):
+        for change in ("grow", "rewrite", "same_tick", "unwatched_rewrite"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as name:
                 source = Path(name) / "config"; source.write_bytes(b"valid")
                 snapshot = Path(name) / "snapshot"; snapshot.touch(mode=0o600)
@@ -129,7 +183,7 @@ verify_recovery_configuration || exit $?
             self.assertEqual(victim.read_bytes(), b"preserved")
 
     def test_restore_rejects_changed_snapshot_before_promoting_anything(self):
-        for change in ("grow", "rewrite"):
+        for change in ("grow", "rewrite", "same_tick", "unwatched_rewrite"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as name:
                 source = Path(name) / "snapshot"; source.write_bytes(b"valid"); source.chmod(0o600)
                 target = Path(name) / "config"; target.write_bytes(b"preserved")
@@ -148,6 +202,10 @@ verify_recovery_configuration || exit $?
             self.assertEqual(snapshot.read_bytes(), body)
             result = self.run_reader(HASH, {"CONFIG_SOURCE_PATH": str(source)})
             self.assertEqual(result.stdout.strip(), hashlib.sha256(body).hexdigest())
+            for change in ('same_tick_stable', 'unwatched_stable'):
+                stable = self.run_reader(HASH, {'CONFIG_SOURCE_PATH': str(source)}, change)
+                self.assertEqual(stable.returncode, 0, stable.stderr)
+                self.assertEqual(stable.stdout.strip(), hashlib.sha256(body).hexdigest())
             result = self.run_reader(RESTORE, {"CONFIG_SNAPSHOT_PATH": str(snapshot), "CONFIG_DESTINATION_PATH": str(source)})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(source.read_bytes(), body)

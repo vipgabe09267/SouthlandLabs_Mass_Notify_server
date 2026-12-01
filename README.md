@@ -6,7 +6,9 @@
 
 Send phone pages, desktop alerts, email, SMS and webhooks from FreePBX. Schedule announcements, publish weather alerts, and see results for each destination.
 
-Built by [Southland Labs](https://southlandlabs.dev) for **FreePBX 17 on Debian 12 (amd64)**. The current beta release is **0.2.0-beta**. [Release notes and signed downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.0-beta).
+Built by [Southland Labs](https://southlandlabs.dev) for **FreePBX 17 on Debian 12 (amd64)**. The current beta release is **0.2.1-beta**. [Release notes and signed downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.1-beta).
+
+This release fixes installation on Sangoma admin sites with custom ports and recovery after interrupted upgrades. Desktop client removal now asks for confirmation. [Full changelog](CHANGELOG.md#021-beta).
 
 > Beta software. Do not rely on it for critical or urgent notifications. Test your phones, network and delivery providers before use.
 
@@ -20,18 +22,18 @@ Use the checksum-pinned bootstrap below. For an existing installation, use `--up
 
 ```bash
 curl --fail --location --proto '=https' --tlsv1.2 -o sls-bootstrap.sh \
-  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.0-beta/tools/install_bootstrap.sh &&
+  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.1-beta/tools/install_bootstrap.sh &&
 printf '%s\n' '4cb772cb82f3c2c7ce7754efcc25d3cf265ce50b388b3f00b5dd042a05b20aa1  sls-bootstrap.sh' | sha256sum --check &&
-sudo bash ./sls-bootstrap.sh 0.2.0-beta
+sudo bash ./sls-bootstrap.sh 0.2.1-beta
 ```
 
 **Upgrade an existing installation**
 
 ```bash
 curl --fail --location --proto '=https' --tlsv1.2 -o sls-bootstrap.sh \
-  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.0-beta/tools/install_bootstrap.sh &&
+  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.1-beta/tools/install_bootstrap.sh &&
 printf '%s\n' '4cb772cb82f3c2c7ce7754efcc25d3cf265ce50b388b3f00b5dd042a05b20aa1  sls-bootstrap.sh' | sha256sum --check &&
-sudo bash ./sls-bootstrap.sh 0.2.0-beta --upgrade
+sudo bash ./sls-bootstrap.sh 0.2.1-beta --upgrade
 ```
 
 For eligible unattended Lite installations, explicitly add `--lite` after the version and any `--upgrade` option. For interrupted installations, preserve the transaction path printed by the installer and follow the [recovery guide](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
@@ -45,13 +47,9 @@ For eligible unattended Lite installations, explicitly add `--lite` after the ve
 
 The locked speech runtime requires an x86-64-v2 CPU on every CPU available to the process. AVX is not required. Virtual machines must expose those features; the installer reports missing features before preparing SLL state.
 
-**Standard is the default.** If usable RAM falls below its baseline, the installer checks whether Lite can run, explains its limits and asks before installing it. Ordinary kernel reservations on a nominal 4 GiB system are allowed. Declining the Lite prompt cancels installation.
+The installer offers Lite on eligible low-memory hosts and asks before proceeding. Lite runs one speech renderer with two waiting jobs. Four desktops can stream at once, with polling for the others. Weather and Lightning share one delivery worker. Saved Enterprise settings are retained.
 
-Unattended Lite installation requires explicit `--lite` selection after `--upgrade` when applicable. Eligible interactive users receive the Lite offer only after its resource checks pass.
-
-Lite allows one speech renderer, two waiting speech jobs, four simultaneous desktop streams, one Weather/Lightning delivery worker and two Weather.gov fetch workers. It retains core notifications, scheduling and local operator authentication. Saved Enterprise configuration is retained but disabled. Hosts that meet Standard requirements cannot select Lite.
-
-Both profiles need free space for the application, speech models, logs and installer recovery. PBX recordings and backups need additional space. See [resource requirements](docs/RESOURCES.md) for capacity and storage details. A 2 GiB installation is intended for light use; plan more RAM for ordinary PBX traffic or frequent speech generation.
+Allow separate space for PBX recordings and backups. [CPU, memory and storage requirements](docs/RESOURCES.md).
 
 ## Features
 

@@ -4,6 +4,7 @@ $settings = is_array($settings ?? null) ? $settings : [];
 $deploymentProfile = (($settings['deployment_profile'] ?? 'standard') === 'lite') ? 'lite' : 'standard';
 $liteMode = $deploymentProfile === 'lite';
 require_once dirname(__DIR__) . '/AdvertisedAddress.php';
+require_once dirname(__DIR__) . '/DesktopFleet.php';
 require_once dirname(__DIR__).'/RegionalVoices.php';
 require_once dirname(__DIR__) . '/api/sls-mass-notify/media-policy.php';
 $addressFields = \FreePBX\modules\SlsAdvertisedAddress::fields($settings);
@@ -560,10 +561,11 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 				<input type="hidden" name="desktop_clients_present" value="1">
 				<div class="form-group" style="max-width:420px">
 					<label for="sls-desktop-minimum-version"><?php echo _('Minimum desktop app version'); ?></label>
-					<input class="form-control" id="sls-desktop-minimum-version" name="desktop_minimum_version" type="text" maxlength="40" placeholder="1.0.13-beta" value="<?php echo htmlspecialchars($settings['desktop_minimum_version'] ?? '', ENT_QUOTES, 'UTF-8'); ?>">
-					<p class="help-block"><?php echo _('Default: 1.0.13-beta. Leave blank to use the default. Older, invalid or unreported app versions show Update required in Help. This advisory does not block notification delivery.'); ?></p>
+					<input class="form-control" id="sls-desktop-minimum-version" name="desktop_minimum_version" type="text" maxlength="40" placeholder="<?php echo \SLS\MassNotify\DesktopFleet::DEFAULT_MINIMUM; ?>" value="<?php echo htmlspecialchars(\SLS\MassNotify\DesktopFleet::effectiveMinimum($settings['desktop_minimum_version'] ?? ''), ENT_QUOTES, 'UTF-8'); ?>">
+					<p class="help-block"><?php echo htmlspecialchars(sprintf(_('Leave blank to use %s or enter a higher desktop app version. Older versions show Update required in Help and can still receive notifications.'), \SLS\MassNotify\DesktopFleet::DEFAULT_MINIMUM), ENT_QUOTES, 'UTF-8'); ?></p>
 				</div>
 				<input type="hidden" name="desktop_clients_json" id="sls-desktop-clients-json" value="">
+				<input type="hidden" name="desktop_clients_deleted" id="sls-desktop-clients-deleted" value="[]">
 					<p class="help-block"><?php echo _('Each desktop app should use its own username and password against /api/sipnotify/desktop. Client IDs are generated automatically and cannot be edited. Passwords are AES-encrypted in the central config file.'); ?></p>
 				<div class="table-responsive sls-desktop-client-scroll" id="desktop-client-scroll" aria-label="<?php echo htmlspecialchars(_('Desktop client list')); ?>">
 					<table class="table table-striped table-bordered" id="desktop-client-table">
@@ -794,7 +796,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 						<div class="row">
 							<div class="col-sm-6 col-md-3 form-group">
 								<label for="sls-update-pin"><?php echo _('Pinned version'); ?></label>
-								<input id="sls-update-pin" class="form-control" name="updates[pinned_version]" maxlength="19" placeholder="0.2.0-beta" value="<?php echo htmlspecialchars($updates['pinned_version'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" aria-describedby="sls-update-pin-help">
+								<input id="sls-update-pin" class="form-control" name="updates[pinned_version]" maxlength="19" placeholder="0.2.1-beta" value="<?php echo htmlspecialchars($updates['pinned_version'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" aria-describedby="sls-update-pin-help">
 								<p id="sls-update-pin-help" class="help-block"><?php echo _('Optional exact version. Leave blank for the newest eligible release. An older pin holds the current installation; it does not downgrade it.'); ?></p>
 							</div>
 							<div class="col-sm-6 col-md-3 form-group">
@@ -946,8 +948,6 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 <?php readfile(__DIR__.'/device_capacity.js'); ?>
 (function () {
     'use strict';
-	function markGeneralDirty() { if (window.SlsSaveState) window.SlsSaveState.mark(document.getElementById('sls-general-settings')); }
-	window.slsMarkGeneralDirty = markGeneralDirty;
     var toggle = document.getElementById('sls-address-change');
     if (!toggle) { return; }
     var panel = document.getElementById('sls-address-editor');
@@ -1009,6 +1009,8 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
     refresh(false);
 }());
 (function() {
+	function markGeneralDirty() { if (window.SlsSaveState) window.SlsSaveState.mark(document.getElementById('sls-general-settings')); }
+	window.slsMarkGeneralDirty = markGeneralDirty;
 	var updateProgress = document.getElementById('sls-update-progress');
 	var progressStopped = false, progressRequests = new Set();
 	var observationStarted = performance.now(), observationBudget = 60 * 60 * 1000;
@@ -1247,7 +1249,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 	var deviceInventory = {};
 	var deviceFormats = <?php echo json_encode($formatLabels, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 	var savedDevices = <?php echo json_encode((object)($settings['sipnotify']['device_format_overrides'] ?? []), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
-	function addDeviceBinding(key, device) {
+	function addDeviceBinding(key, device, edited) {
 		if (!deviceList || !/^[a-f0-9]{32}$/.test(key) || deviceList.querySelector('[data-device-key="' + key + '"]')) return;
 		if (deviceList.children.length >= 100) { deviceStatus.textContent = 'Remove a binding before adding another.'; return; }
 		var row = document.createElement('div'); row.className = 'sls-editor-row'; row.setAttribute('data-device-key',key);
@@ -1260,7 +1262,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 		var automatic = document.createElement('option'); automatic.value = ''; automatic.textContent = 'No device override'; select.appendChild(automatic);
 		Object.keys(deviceFormats).forEach(function(format) { var option = document.createElement('option'); option.value = format; option.textContent = deviceFormats[format]; select.appendChild(option); });
 		select.value = device.format in deviceFormats ? device.format : ''; row.appendChild(select);
-		var remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn btn-link text-danger'; remove.textContent = 'Remove'; remove.addEventListener('click',function(){row.remove();markGeneralDirty();}); row.appendChild(remove); deviceList.appendChild(row); markGeneralDirty();
+		var remove = document.createElement('button'); remove.type = 'button'; remove.className = 'btn btn-link text-danger'; remove.textContent = 'Remove'; remove.addEventListener('click',function(){row.remove();markGeneralDirty();}); row.appendChild(remove); deviceList.appendChild(row); if (edited) markGeneralDirty();
 	}
 	Object.keys(savedDevices).forEach(function(key) { addDeviceBinding(key,savedDevices[key]); });
 	var refreshDevices = document.getElementById('sls-device-refresh');
@@ -1279,7 +1281,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 		}).catch(function() { deviceStatus.textContent = 'Unable to read registrations. No settings were changed.'; }).then(function(){refreshDevices.disabled=false;});
 	});
 	var addDevice = document.getElementById('sls-device-add');
-	if (addDevice) addDevice.addEventListener('click',function() { var device = deviceInventory[devicePicker.value]; if (device) addDeviceBinding(devicePicker.value,device); });
+	if (addDevice) addDevice.addEventListener('click',function() { var device = deviceInventory[devicePicker.value]; if (device) addDeviceBinding(devicePicker.value,device,true); });
 	var emailList = document.getElementById('sls-email-editor-list');
 	var addEmail = document.getElementById('sls-add-email');
 	var emailTemplate = document.getElementById('sls-email-row-template');
@@ -1436,6 +1438,8 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 	var capacity = document.getElementById('sls-desktop-limit');
 	var capacityError = document.getElementById('sls-desktop-capacity-error');
 	var clientJson = document.getElementById('sls-desktop-clients-json');
+	var deletedField = document.getElementById('sls-desktop-clients-deleted');
+	var deletedIds = new Set();
 	// A single JSON field avoids PHP's max_input_vars truncating large fleets.
 	// Serialize only this manager; all other settings keep their usual form fields.
 	if (clientJson && clientJson.form) clientJson.form.addEventListener('submit', function () {
@@ -1463,10 +1467,21 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 		return highest + 1;
 	}
 	table.addEventListener('click', function(event) {
-		if (event.target.matches('[data-remove-desktop-client]')) {
-			event.target.closest('tr').remove();
-			markGeneralDirty();
+		var remove = event.target.closest('[data-remove-desktop-client]');
+		if (!remove) return;
+		var row = remove.closest('[data-desktop-client-row]');
+		var name = row.querySelector('[name$="[name]"]').value.trim();
+		var username = row.querySelector('[name$="[username]"]').value.trim();
+		var label = name && username ? name + ' (' + username + ')' : name || username || 'Unnamed desktop';
+		if (!window.confirm('Delete desktop client “' + label + '”? Save General Settings and Apply Config to activate the change.')) return;
+		var recordId = row.querySelector('[name$="[id]"]').value;
+		if (recordId) {
+			deletedIds.add(recordId);
+			deletedField.value = JSON.stringify(Array.from(deletedIds));
 		}
+		row.remove();
+		capacityError.textContent = '';
+		markGeneralDirty();
 	});
 		add.addEventListener('click', function() {
 			if (table.querySelectorAll('[data-desktop-client-row]').length >= Number(capacity.value || 25)) {

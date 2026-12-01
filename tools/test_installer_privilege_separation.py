@@ -297,7 +297,7 @@ kill -KILL "$$"
         positions=[main.index(value) for value in phases]
         self.assertEqual(positions,sorted(positions))
         self.assertNotIn('fwconsole chown\n',main)
-        signer=SOURCE.split('ensure_local_signer() {',1)[1].split('\nsign_and_verify_touched_modules()',1)[0]
+        signer=SOURCE.split('ensure_local_signer() {',1)[1].split('\nsign_touched_modules()',1)[0]
         self.assertIn('protected_install_phase admit',signer)
         self.assertNotIn('install -m',signer)
         rollback=SOURCE.split('rollback_module_install() {',1)[1].split('\nguard_config_on_exit()',1)[0]

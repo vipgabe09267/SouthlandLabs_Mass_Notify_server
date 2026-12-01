@@ -7,17 +7,16 @@ import sys
 import tempfile
 
 def qualification_suites(root):
-    common = [
-        "test_sls_live_polling", "test_sls_delivery_store",
-        "test_sls_backend_contract", "test_sls_transport_deadlines",
-    ]
-    # Current clients consolidate cursor, negotiation and authenticated-media
-    # checks in this suite. Earlier reviewed clients kept separate modules.
-    if (root / "tests/test_sls_desktop_compatibility.py").is_file():
-        names = common + ["test_sls_desktop_compatibility"]
+    prefix = "sll" if (root / "src/sll_mass_notify.py").exists() else "sls"
+    modules = ["live_polling", "delivery_store", "backend_contract", "transport_deadlines"]
+    # SLL-branded clients use the consolidated suite. Earlier SLS clients
+    # shipped either the consolidated suite or three separate contract suites.
+    if prefix == "sll" or (root / "tests/test_sls_desktop_compatibility.py").is_file():
+        modules.append("desktop_compatibility")
     else:
-        names = common + ["test_sls_live_poll_cursor", "test_sls_panic", "test_sls_media_auth"]
-    required = [root / "src/sls_mass_notify.py", root / "tests/__init__.py"]
+        modules.extend(["live_poll_cursor", "panic", "media_auth"])
+    names = [f"test_{prefix}_{module}" for module in modules]
+    required = [root / "src" / f"{prefix}_mass_notify.py", root / "tests/__init__.py"]
     required += [root / "tests" / (name + ".py") for name in names]
     missing = [str(path.relative_to(root)) for path in required if not path.is_file() or path.is_symlink()]
     if missing:

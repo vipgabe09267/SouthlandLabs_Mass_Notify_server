@@ -5,7 +5,10 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 # Read-only bootstrap recovery may use only these independently pinned bytes.
-CONFIG_CRYPTO_BOOTSTRAP_SHA256="e944ceec47e3db62ae2071aac6d4368f40447764976d554ba4662c620b46a215"
+CONFIG_CRYPTO_BOOTSTRAP_SHA256="8be33f99a73f0cd4de49c5567b1043f065743bc33957b63973b1ceaf7f3a9ea0"
+PUBLISHED_020_CONFIG_CRYPTO_SHA256="e944ceec47e3db62ae2071aac6d4368f40447764976d554ba4662c620b46a215"
+
+CONFIG_CRYPTO_PHP_SHA256="9a77feee09d495b086b9a44c992011bc4f376807c972d3f6ed2021372bcf1395"
 
 umask 027
 
@@ -163,12 +166,13 @@ if [ -n "${SLS_MASS_NOTIFY_MODULE:-}" ] \
     "SLS_MASS_NOTIFY_MODULE is fixed to the FreePBX raw module name '$MODULE'; refusing an alternate value." >&2
   exit 2
 fi
-TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-0.2.0-beta.tgz}"
+INSTALLER_RELEASE_VERSION="0.2.1-beta"
+TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz}"
 URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="0def77274d45beae009e09aeea45271baa50bd64637019b6a5fa2da34114b693"
+EXPECTED_TGZ_SHA256="845ab33c2b1147289d66c6c5242389961479c0b7d460192c3ee3bd98fd5017dc"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -233,6 +237,7 @@ RECOVERY_DIR=""
 STATIC_MUTATION_STARTED=0
 UPGRADE_TRUST_DIR=""
 AUTHENTICATED_INSTALLER_APPROVED=0
+CANDIDATE_RELEASE_VERSION=""
 CAPACITY_STOCK_CACHE_PROOF_SHA256=""
 LEGACY_PERMISSION_TOOL=""
 FREEPBX_CHOWN_CONFIG="/etc/asterisk/freepbx_chown.conf"
@@ -1451,7 +1456,7 @@ try:
             progress = output.flush() or progress
         for output in outputs: progress = output.flush() or progress
         if draining and not pipes and not any(output.pending for output in outputs): break
-        if expired is not None and result is not None and not progress: break
+        # A transiently full caller pipe can still drain during the fixed TERM grace.
         if not progress: time.sleep(.01)
     cleanup = status != 0
 except (OSError, ValueError, RuntimeError):
@@ -1512,6 +1517,57 @@ sls_as_asterisk() { sls_runtime_account bounded "$@"; }
 sls_bounded_as_asterisk() { sls_runtime_account bounded "$@"; }
 sls_supervised_as_asterisk() { sls_runtime_account supervised "$@"; }
 
+web_authority_observer_program() {
+  cat <<'PYWEBEPOCH'
+import hashlib
+import os
+import resource
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+
+sys.excepthook = lambda *_: sys.stderr.write('Apache authority recheck failed.\n')
+digest = sys.argv[1]
+def limit_inventory():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
+
+def current():
+    # The process receives no caller-provided paths, flags, or expressions.
+    # Raw effective configuration remains exclusively in the root process.
+    with tempfile.TemporaryFile() as data:
+        status = subprocess.run(['/usr/bin/timeout','--kill-after=1','6','/usr/sbin/apache2ctl',
+            '-t','-D','DUMP_VHOSTS','-D','DUMP_CONFIG','-C',
+            'LoadModule info_module /usr/lib/apache2/modules/mod_info.so'],
+            stdin=subprocess.DEVNULL, stdout=data, stderr=subprocess.DEVNULL,
+            preexec_fn=limit_inventory).returncode
+        data.seek(0)
+        raw = data.read(1048577)
+        return status == 0 and 0 < len(raw) <= 1048576 and hashlib.sha256(raw).hexdigest() == digest
+
+observer, probe = socket.socketpair()
+with observer, probe:
+    name = 'SLS_LOCAL_WEB_GUARD_FD='
+    child_args = [name + str(probe.fileno()) if arg == name else arg for arg in sys.argv[2:]]
+    child = subprocess.Popen(child_args, pass_fds=(probe.fileno(),))
+    probe.close()
+    requests = 0
+    while child.poll() is None:
+        if not select.select([observer], [], [], 0.05)[0]: continue
+        inquiry = observer.recv(1)
+        if not inquiry: break
+        requests += 1
+        if inquiry != b'?' or requests > 80: break
+        try:
+            observer.sendall(b'+' if current() else b'-')
+        except (BrokenPipeError, ConnectionResetError):
+            break
+    status = child.wait()
+    sys.exit(128 - status if status < 0 else status)
+PYWEBEPOCH
+}
+
 sls_runtime_account() {
   local mode="$1"; shift
   case "$mode" in bounded|supervised) ;; *) return 64 ;; esac
@@ -1547,14 +1603,85 @@ sls_runtime_account() {
     [ "${native_operation[0]:-}" = /usr/bin/timeout ] && \
       [ "${native_operation[1]:-}" = --signal=TERM ] && \
       [[ "${native_operation[2]:-}" = --kill-after=* ]] || return 64
+    local -a observer=()
+    if [ "${SLS_VERIFY_WEB_EPOCH:-0}" = 1 ]; then
+      [[ "${SLS_LOCAL_WEB_AUTHORITY_DIGEST:-}" =~ ^[a-f0-9]{64}$ ]] || return 1
+      observer=(/usr/bin/python3 -I -c "$(web_authority_observer_program)" "$SLS_LOCAL_WEB_AUTHORITY_DIGEST")
+      child_environment+=('SLS_LOCAL_WEB_GUARD_FD=')
+    fi
     run_without_install_maintenance_lock sls_bounded_native_command \
-      "${native_operation[3]}" "${native_operation[2]#--kill-after=}" \
+      "${native_operation[3]}" "${native_operation[2]#--kill-after=}" "${observer[@]}" \
       /usr/bin/env -i "${child_environment[@]}" /usr/sbin/runuser -u asterisk -- \
       /usr/bin/env -i "${child_environment[@]}" "${native_operation[@]}"
   )
 }
 
 php() { sls_bounded_as_asterisk /usr/bin/php "$@"; }
+
+sls_forward_apt_output() {
+  local LC_ALL=C chunk first=1 holder=0 refusal=0
+  while IFS= read -r -n 4096 chunk || [ -n "$chunk" ]; do
+    if (( first )); then
+      case "$chunk" in
+        "E: Could not get lock /"*". It is held by process "[0-9]*|"E: Could not get lock /"*" (11: Resource temporarily unavailable)"*|"Waiting for cache lock: Could not get lock /"*". It is held by process "[0-9]*) holder=1 ;;
+        "E: Unable to acquire the dpkg frontend lock ("*|"E: Unable to lock the administration directory ("*|"E: Unable to lock directory "*) refusal=1 ;;
+      esac
+    fi
+    printf '%s' "$chunk" || return 1
+    if (( ${#chunk} < 4096 )); then
+      printf '\n' || return 1
+      first=1
+    else
+      first=0
+    fi
+  done
+  if (( holder && refusal )); then return 75; fi
+  return 0
+}
+
+sls_installer_apt() {
+  local mode="$1" lock_wait="$2" action="$3"
+  shift 3
+  [[ "$lock_wait" =~ ^(0|[1-9][0-9]?)$ ]] && (( lock_wait <= 90 )) || return 64
+  case "$mode" in bootstrap|supervised) ;; *) return 64 ;; esac
+  case "$action" in install|update) ;; *) return 64 ;; esac
+  local lock_end=$((SECONDS + lock_wait)) operation_end=$((SECONDS + 1200)) remaining limit
+  local -a supervisor=() options=() status
+  while :; do
+    remaining=$((lock_end - SECONDS))
+    (( remaining >= 0 )) || remaining=0
+    limit=$((operation_end - SECONDS))
+    (( limit > 0 )) || return 124
+    if [ "$mode" = supervised ]; then
+      supervisor=(run_without_install_maintenance_lock sls_bounded_native_command "$limit" 5)
+    fi
+    if [ "$action" = install ]; then options=(-o "DPkg::Lock::Timeout=$remaining"); fi
+    if LC_ALL=C "${supervisor[@]}" /usr/bin/timeout --signal=TERM --kill-after=5 "$limit" \
+        /usr/bin/apt-get "$action" "$@" "${options[@]}" 2>&1 | sls_forward_apt_output; then
+      return "${PIPESTATUS[0]}"
+    else
+      status=("${PIPESTATUS[@]}")
+    fi
+    # Only Debian's actual lock refusal permits another index refresh. A
+    # package installation is issued once and waits in APT's native lock code.
+    if [ "${status[0]}" -eq 100 ] && [ "${status[1]}" -eq 75 ]; then
+      if [ "$action" = update ] && (( SECONDS < lock_end )); then
+        /usr/bin/sleep 1 || return 1
+        continue
+      fi
+      INSTALL_ERROR_CATEGORY=debian_package_manager_busy
+      INSTALL_SOLUTION='Wait for the current Debian package operation to finish, then rerun the authenticated installer. Leave the package-manager locks in place.'
+      printf '%s\n' "$INSTALL_SOLUTION" >&2
+      return 100
+    fi
+    [ "${status[0]}" -eq 0 ] || return "${status[0]}"
+    [ "${status[1]}" -eq 75 ] || return "${status[1]}"
+    return 0
+  done
+}
+
+apt-get() { sls_installer_apt supervised 90 "$@"; }
+systemctl() { run_without_install_maintenance_lock sls_bounded_native_command 90 2 /usr/bin/timeout --signal=TERM --kill-after=2 90 /usr/bin/systemctl "$@"; }
 
 asterisk() { sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/sbin/asterisk "$@"; }
 soxi() { sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 10 /usr/bin/soxi "$@"; }
@@ -1575,6 +1702,9 @@ protected_install_phase() {
     return 1
   }
   local -a dependency_options=()
+  if [ "${1:-}" = prepare ] && [ -n "$RECOVERY_DIR" ]; then
+    dependency_options+=(--configuration-snapshot "$RECOVERY_DIR/static")
+  fi
   if [ "${1:-}" = dependencies ]; then
     [ -z "${SLS_MASS_NOTIFY_OFFLINE_ASSETS:-}" ] || dependency_options+=(--offline-assets "$SLS_MASS_NOTIFY_OFFLINE_ASSETS")
     [ -z "$REQUESTED_DEPLOYMENT_PROFILE" ] || dependency_options+=(--resource-profile "$REQUESTED_DEPLOYMENT_PROFILE")
@@ -1642,6 +1772,12 @@ web = Path('/var/www/html')
 import json
 approvals = json.loads(trust.read(Path(sys.argv[4]), trust.MAX_MANIFEST * 4, protected=True))
 prior = approvals['prior']
+signature_review = Path(sys.argv[4]).parent / 'staged-signature-review.json'
+projected = {}
+if signature_review.exists() or signature_review.is_symlink():
+    trust.recover_staged_signatures(Path(sys.argv[2]), web, signature_review)
+    for row in json.loads(trust.read(signature_review, 65536, protected=True))['differences']:
+        projected.setdefault(row['module'], set()).add(row['path'])
 for module in ('dashboard', 'framework'):
     data = approvals['approved'][module]
     trust.check_reviewed_omissions(data, web)
@@ -1654,7 +1790,7 @@ for module in ('dashboard', 'framework'):
             raise SystemExit('Reviewed Dashboard integration does not match this signed candidate: ' + name)
     actual = trust.inventory_tree(web / 'admin/modules' / module, module)
     expected = {name for name, entry in data['files'].items() if entry['target'].startswith('admin/modules/' + module + '/')}
-    if actual - set(overlays) != expected - set(overlays):
+    if actual - projected.get(module, set()) - set(overlays) != expected - set(overlays):
         raise SystemExit('Installed ' + module + ' file inventory is not covered by independent approval')
     total = 0
     for name, entry in data['files'].items():
@@ -1888,18 +2024,18 @@ ensure_installer_log_prerequisites() {
   if [ "$platform_id" != "debian" ] || [ "$platform_version" != "12" ] \
     || [ ! -x /usr/sbin/fwconsole ] || [ ! -x /usr/sbin/asterisk ] \
     || [ ! -r /etc/freepbx.conf ] || [ ! -d /var/www/html/admin/modules ] \
-    || [ ! -x /usr/bin/apt-get ]; then
+    || [ ! -x /usr/bin/apt-get ] || [ ! -x /usr/bin/timeout ]; then
     printf 'Python 3 is required for secure installer logging. Automatic bootstrap requires a recognized Debian 12 FreePBX host and apt-get; no packages were changed.\n' >&2
     return 1
   fi
   printf 'Installing missing Python 3 for secure installer logging. Package-manager output follows on this console.\n'
-  if ! DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update; then
-    printf 'Unable to refresh Debian package metadata for the missing Python prerequisite. Correct repository access, then retry.\n' >&2
+  if ! DEBIAN_FRONTEND=noninteractive sls_installer_apt bootstrap 90 update; then
+    [ "${INSTALL_ERROR_CATEGORY:-}" = debian_package_manager_busy ] || printf 'Unable to refresh Debian package metadata for the missing Python prerequisite. Correct repository access, then retry.\n' >&2
     return 1
   fi
   APT_METADATA_REFRESHED=1
-  if ! DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends --no-remove python3; then
-    printf 'Unable to install the missing Python prerequisite. Review the package-manager error above, then retry.\n' >&2
+  if ! DEBIAN_FRONTEND=noninteractive sls_installer_apt bootstrap 90 install -y --no-install-recommends --no-remove python3; then
+    [ "${INSTALL_ERROR_CATEGORY:-}" = debian_package_manager_busy ] || printf 'Unable to install the missing Python prerequisite. Review the package-manager error above, then retry.\n' >&2
     return 1
   fi
   if [ ! -x /usr/bin/python3 ] || ! /usr/bin/python3 -I -c "$python_probe" >/dev/null 2>&1; then
@@ -2036,6 +2172,23 @@ set_install_stage() {
   INSTALL_SOLUTION="$next_solution"
 }
 
+verification_operation() {
+  INSTALL_ERROR_CATEGORY="$1"
+  INSTALL_SOLUTION="$2"
+}
+
+record_transaction_incident() {
+  local code="$1" action="${2:-incident}"
+  log "Installer failure: stage=$INSTALL_STAGE category=$INSTALL_ERROR_CATEGORY exit=$code. $INSTALL_SOLUTION"
+  [ -n "${INSTALL_TRANSACTION_DIR:-}" ] && [ -n "${TRANSACTION_TOOL:-}" ] || return 0
+  [ "${RECOVERY_REQUEST_MODE:-0}" -eq 0 ] || action=recovery-incident
+  /usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$INSTALL_TRANSACTION_DIR" \
+    --category "$INSTALL_ERROR_CATEGORY" --exit-code "$code" "$action" || {
+      log 'The protected incident summary could not be persisted. Keep the installer log and transaction evidence.'
+      return 1
+    }
+}
+
 ensure_data_directory() {
   DATA_DIRECTORY_PATH="$DATA_DIR" /usr/bin/python3 -I - <<'PY'
 import os
@@ -2087,7 +2240,7 @@ record_install_failure() {
   ensure_data_directory 2>/dev/null || return 0
   marker_tmp="$(mktemp "$INSTALL_TEMP_ROOT/slsmassnotifyserver-install-failure.XXXXXX" 2>/dev/null || true)"
   [ -n "$marker_tmp" ] || return 0
-  if ! /usr/bin/php -r '
+  if ! /usr/bin/php -n -r '
 $payload = [
     "version" => 1,
     "failed_at" => gmdate("c"),
@@ -2141,16 +2294,21 @@ exit(0);
 }
 
 capture_local_web_probe_authority() {
-  local authority
+  local authority rc
   authority="$(/usr/bin/timeout --signal=TERM --kill-after=1 8 /usr/sbin/apache2ctl -t \
     -D DUMP_VHOSTS -D DUMP_CONFIG -C 'LoadModule info_module /usr/lib/apache2/modules/mod_info.so' \
-    2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" | /usr/bin/python3 -I -c '
-import json,re,shlex,sys
+    2>/dev/null | /usr/bin/python3 -I -c '
+import hashlib,json,re,shlex,sys
 raw=sys.stdin.buffer.read(1048577)
+if not raw: sys.exit(67)
+sys.excepthook=lambda *ignored:sys.stderr.write("Malformed native Apache inventory\n")
 if len(raw)>1048576: raise SystemExit("Apache route authority exceeds its bound")
 text=raw.decode("utf-8","strict");before,marker,config=text.partition("# In file:")
 if not marker: raise SystemExit("Native Apache effective route authority is unavailable")
+config=config.partition("\n")[2]
 allowed={"listen","servername","serveralias","documentroot","alias","aliasmatch","scriptalias","redirect","redirectmatch","sslengine","sethandler","addhandler","proxypass","proxypassmatch","balancermember","rewriterule"}
+blocked_values={"action","script","setinputfilter","requestheader","virtualdocumentroot","virtualdocumentrootip","substitute","forcetype","order","allow","deny","satisfy"}
+controlled={"allowoverride":{"all","none"},"directoryindexredirect":{"off"},"fallbackresource":{"disabled"},"authmerging":{"off"},"accessfilename":{".htaccess"},"proxypreservehost":{"off"},"proxypassinterpolateenv":{"off"},"require":{"all granted","all denied","local"}}
 lines=[]
 pending_conditions=False
 def selector(token):
@@ -2171,6 +2329,10 @@ for line in config.splitlines():
     name=parts[0].lower()
     if name=="rewritecond":
         pending_conditions=True
+        if parts[1:]==["%{HTTP:Content-Type}","^application/x-www-form-urlencoded","[NC]"]:
+            lines.append("RewriteCond %{HTTP:Content-Type} ^application/x-www-form-urlencoded [NC]");continue
+        if parts[1:]==["%{HTTP:Content-Length}",">100000"]:
+            lines.append("RewriteCond %{HTTP:Content-Length} >100000");continue
         subject=parts[1] if len(parts)>=3 else ""
         condition=parts[2] if len(parts)>=3 else ""
         # A mod_rewrite file/URL test or expanded lookup can perform work
@@ -2183,6 +2345,10 @@ for line in config.splitlines():
             continue
         path=selector(condition) if subject=="%{REQUEST_URI}" else None
         flags=sanitized_flags(parts[3:],r"NC|OR") if len(parts)>=3 else " [UNKNOWN]"
+        if subject=="%{HTTP_HOST}" and condition.startswith("^") and condition.endswith("$"):
+            exact=condition[1:-1].removesuffix("(?::[0-9]+)?")
+            if all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?",label,re.I) for label in exact.split("\\.")):
+                lines.append("RewriteCond %{HTTP_HOST} "+condition+flags);continue
         lines.append("RewriteCond "+("%{REQUEST_URI} "+path if path else "UNKNOWN UNKNOWN")+flags)
         continue
     if pending_conditions and name!="rewriterule":
@@ -2193,7 +2359,31 @@ for line in config.splitlines():
     if value.startswith("<"):
         lines.append("</SLSUnknown>" if value.startswith("</") else "<SLSUnknown>")
         continue
-    if name not in allowed: continue
+    if name=="directoryindex":
+        reviewed={"index.php","index.html","index.htm","index.xhtml","index.cgi","index.pl"}
+        lines.append(name+" "+(" ".join(parts[1:]) if parts[1:] and set(parts[1:])<=reviewed else "UNKNOWN")); continue
+    if name in controlled:
+        argument=" ".join(parts[1:]).lower()
+        lines.append(name+" "+(argument if argument in controlled[name] else "UNKNOWN"));continue
+    if name in blocked_values:
+        lines.append(name+" UNKNOWN");continue
+    if name in {"addtype","removetype"}:
+        first=2 if name=="addtype" else 1
+        valid=(len(parts)>first and all(re.fullmatch(r"\.?[A-Za-z0-9_-]{1,32}",p) for p in parts[first:]))
+        handler=("application/x-httpd-php" if name=="addtype" and parts[1:2]==["application/x-httpd-php"] else "opaque")
+        lines.append("AddHandler "+handler+" "+" ".join(parts[first:]) if valid else "AddHandler UNKNOWN");continue
+    if name=="errordocument":
+        literal=re.fullmatch(r"(?i:ErrorDocument)[ \t]+500[ \t]+\"[A-Za-z][A-Za-z0-9 .,!?-]{0,255}\"",value)
+        argument="UNKNOWN"
+        if literal: argument="500 \"Static error message\""
+        elif parts[1:]==["500","default"]: argument="500 default"
+        lines.append("ErrorDocument "+argument);continue
+    if name=="proxyerroroverride":
+        options=[word.lower() for word in parts[1:]]
+        lines.append("ProxyErrorOverride "+(" ".join(options) if options in (["off"],["on","500"]) else "UNKNOWN"));continue
+    if name not in allowed:
+        lines.append("SLSApacheDirective "+(name if re.fullmatch(r"[a-z][a-z0-9_]{0,63}",name) else "unknown"))
+        continue
     if name=="rewriterule" and re.search(r"[a-z][a-z0-9+.-]*://",value,re.I):
         source=selector(parts[1]) if len(parts)>=3 else None
         flags=sanitized_flags(parts[3:],r"R(?:=30[12378])?|L|END|NE|NC|F|G|P|QSA")
@@ -2227,8 +2417,14 @@ for line in before.splitlines():
 vhosts="\n".join(vhost_lines)
 config="\n".join(lines)
 if len(vhosts.encode())>65536 or len(config.encode())>65536: raise SystemExit("Sanitized Apache route authority exceeds its environment bound")
-print(json.dumps({"vhosts":vhosts,"config":config},separators=(",",":")))
-')" || { log 'The native Apache route authority could not be captured; no authenticated local probe was sent.'; return 1; }
+print(json.dumps({"vhosts":vhosts,"config":config,"digest":hashlib.sha256(raw).hexdigest()},separators=(",",":")))
+')" || {
+    rc=$?
+    case "$rc" in 67|124|137) INSTALL_ERROR_CATEGORY=apache_inventory_unavailable ;; *) INSTALL_ERROR_CATEGORY=apache_inventory_invalid ;; esac
+    log "The native Apache route authority could not be captured ($INSTALL_ERROR_CATEGORY); no authenticated local probe was sent."
+    return 1
+  }
+  SLS_LOCAL_WEB_AUTHORITY_DIGEST="$(printf '%s' "$authority" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["digest"])')" || return 1
   SLS_LOCAL_WEB_VHOST_DUMP="$(printf '%s' "$authority" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["vhosts"])')" || return 1
   SLS_LOCAL_WEB_CONFIG_DUMP="$(printf '%s' "$authority" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["config"])')" || return 1
 }
@@ -2238,12 +2434,12 @@ authenticated_local_web_probe_program() {
   # rollback and corrected recovery has its own authenticated, private archive.
   local bootstrap="${RECOVERY_PROGRAM_DIR:-$INSTALL_BOOTSTRAP_DIR}"
   [ -n "$bootstrap" ] || return 1
-  /usr/bin/timeout --signal=TERM --kill-after=1 8 /usr/bin/python3 -I - "$bootstrap" <<'PYCURRENTPROBE'
+  /usr/bin/timeout --signal=TERM --kill-after=1 8 /usr/bin/python3 -I - "$bootstrap" "${1:-}" <<'PYCURRENTPROBE'
 import hashlib, os, stat, sys, tarfile
 from pathlib import Path
 
 try:
-    path = Path(sys.argv[1]).parent / 'package.tgz'
+    path = Path(sys.argv[2]) if sys.argv[2] else Path(sys.argv[1]).parent / 'package.tgz'
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(fd)
@@ -2260,7 +2456,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != 'ad9a9f25b9d15ab087ac3074690b556bdba810059b7cb5816e8b533a183977f3'):
+                        or hashlib.sha256(source).hexdigest() != '353e0204ae18f6db8d51011660f75fdc057be4fb2e1ff66a5a3231cba54899f5'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -2273,8 +2469,122 @@ except (OSError, EOFError, ValueError, tarfile.TarError):
 PYCURRENTPROBE
 }
 
+preflight_local_web_authority() {
+  # The authenticated archive is private here; the projected route check
+  # does not need active SLL files, workers, sockets or credentials.
+  local program overlay="" host="" portal=0 authority_hint crypto result category ports mode="${1:-proposed}" decoder
+  local reason route_path observed_ports detail=""
+  capture_local_web_probe_authority || return 1
+  if [ "$mode" = proposed ]; then
+    program="$(authenticated_local_web_probe_program "$TGZ")" || return 1
+    decoder="$STAGING_DIR/$MODULE/api/sls-mass-notify/config-crypto.php"
+    overlay="$(/usr/bin/python3 -I - "$PRIVILEGED_INSTALL_BOOTSTRAP" <<'PYSLLROUTES'
+import ast, sys
+from pathlib import Path
+tree=ast.parse(Path(sys.argv[1]).read_bytes())
+values=[ast.literal_eval(row.value) for row in tree.body if isinstance(row,ast.Assign)
+        and any(isinstance(name,ast.Name) and name.id=="APACHE" for name in row.targets)]
+if len(values)!=1 or not isinstance(values[0],str) or not 0<len(values[0])<=16384: sys.exit(1)
+print(values[0],end="")
+PYSLLROUTES
+)" || return 1
+  elif [ "$mode" = active ]; then
+    program="$(authenticated_local_web_probe_program)" || return 1
+    decoder="/usr/local/bin/sls_mass_notify/sls_config_crypto.php"
+  else
+    return 1
+  fi
+  # Some upgrades repair legacy file permissions after admission. In that
+  # case preflight proves an eligible listener exists; post-activation still
+  # requires the actual saved hostname. Run the pinned decoder as asterisk.
+  if [ -e "$CONFIG_FILE" ]; then
+    if ! crypto="$(/usr/bin/python3 -I - "$decoder" "$CONFIG_CRYPTO_PHP_SHA256" <<'PYSLLROUTEHOST'
+import hashlib, os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 6 < info.st_size <= 262144:
+            sys.exit(1)
+        data = source.read(info.st_size + 1)
+except OSError:
+    sys.exit(1)
+if len(data) != info.st_size or not data.startswith(b"<?php\n") or hashlib.sha256(data).hexdigest() != sys.argv[2]:
+    sys.exit(1)
+sys.stdout.buffer.write(data[6:])
+PYSLLROUTEHOST
+)"; then
+      verification_operation apache_config_reader_unverified "Use the matching publisher-authenticated installer and release package. Preserve the installer log for review."
+      log 'The Apache route configuration reader could not be verified against the installer hash.'
+      return 1
+    fi
+    if ! authority_hint="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 6 /usr/bin/php -r "$crypto"'
+try {
+    $path=$argv[1];
+    if (!is_file($path) || is_link($path) || filesize($path)>4194304) { exit(1); }
+    $cfg=SlsConfigCrypto::decode((string)file_get_contents($path));
+    $name=$cfg["public_pbx_host"] ?? "";
+    if (!is_string($name) || strlen($name)>253 || preg_match("~[^a-zA-Z0-9.-]~", $name)) { exit(1); }
+    echo (($cfg["operator_access"]["portal_enabled"] ?? false) === true ? "1" : "0"),":",$name;
+} catch (\Throwable $error) { exit(1); }' "$CONFIG_FILE" 2>/dev/null)"; then
+      if [ "$mode" = active ]; then
+        INSTALL_ERROR_CATEGORY=apache_hostname_mismatch
+        log 'Apache route verification could not authenticate the saved hostname after activation.'
+        return 1
+      fi
+      host=""
+      log 'The saved hostname is unavailable before permission repair; the post-activation check will verify its identity.'
+    else
+      portal="${authority_hint%%:*}"
+      host="${authority_hint#*:}"
+      [[ "$portal" =~ ^[01]$ ]] || return 1
+    fi
+  fi
+  local SLS_LOCAL_WEB_CONFIG_DUMP="$SLS_LOCAL_WEB_CONFIG_DUMP"$'\n'"$overlay"
+  if ! result="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 12 /usr/bin/php -r "$program"'
+try {
+    $admin=[];
+    $paths=["/admin/config.php", "/api/sls-mass-notify/", "/api/sipnotify/desktop/stream", "/api/sipnotify/desktop",
+            "/api/sls-mass-notify/sms-callback.php", "/sls_mass_notify/installer-probe.png"];
+    if ($argv[2]==="1") { $paths[]="/mass-notify/"; }
+    foreach ($paths as $path) {
+        $host=$argv[1];
+        if ($host==="" && $path==="/mass-notify/" && $admin) { $host=$admin[0][3]; }
+        $routes=SlsLocalWebProbe::targets($host,null,null,$path,$diag);
+        if (!$routes) { echo $diag["category"],"|",$path,"|",implode(",",$diag["candidate_ports"]); exit(1); }
+        if ($path === "/admin/config.php") {
+            foreach ($routes as $route) {
+                $connect=parse_url($route["connect_url"]);
+                $admin[]=[$connect["scheme"],trim($connect["host"],"[]"),$connect["port"],$route["host"]];
+            }
+        }
+    }
+    echo json_encode($admin,JSON_THROW_ON_ERROR);
+} catch (\Throwable $error) { echo "apache_inventory_invalid"; exit(1); }' "$host" "$portal" 2>/dev/null)"; then
+    IFS='|' read -r reason route_path observed_ports <<< "$result"
+    case "$reason" in apache_inventory_invalid|apache_rewrite_unqualified|apache_hostname_mismatch|apache_no_qualified_route) category="$reason" ;; *) category=apache_inventory_unavailable ;; esac
+    case "$route_path" in
+      /admin/config.php|/api/sls-mass-notify/|/api/sipnotify/desktop/stream|/api/sipnotify/desktop|/api/sls-mass-notify/sms-callback.php|/sls_mass_notify/installer-probe.png|/mass-notify/)
+        detail=" path=$route_path"
+        if [ -z "$observed_ports" ]; then
+          detail+=" candidate_ports=none"
+        elif [[ "$observed_ports" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4}){0,31}$ ]]; then
+          detail+=" candidate_ports=$observed_ports"
+        fi ;;
+    esac
+    INSTALL_ERROR_CATEGORY="$category"
+    log "Apache route preflight failed ($category)$detail. Review the active admin virtual host, API and generated-media paths."
+    return 1
+  fi
+  ports="$(printf '%s' "$result" | /usr/bin/python3 -I -c 'import json,sys; rows=json.load(sys.stdin); print(",".join(str(i) for i in sorted({r[2] for r in rows})))')" || return 1
+  [[ "$ports" =~ ^[0-9]{1,5}(,[0-9]{1,5}){0,15}$ ]] || return 1
+  SLS_ADMIN_WEB_ROUTES="$result"
+  SLS_ADMIN_WEB_AUTHORITY_DIGEST="$SLS_LOCAL_WEB_AUTHORITY_DIGEST"
+  log "Apache route qualification ($mode) found administrative listener ports $ports."
+}
+
 local_web_probe() {
-  local path="$1" output="$2" expected_pattern="$3" program code
+  local path="$1" output="$2" expected_pattern="$3" response_kind="${4:-transport}" media_digest="${5:-}" program code
   if ! capture_local_web_probe_authority >&2 || ! program="$(authenticated_local_web_probe_program)"; then
     printf '000\n'; return 1
   fi
@@ -2294,12 +2604,15 @@ $code = 0; $body = "";
 foreach (SlsLocalWebProbe::responses($settings["public_pbx_host"] ?? "", $argv[1], [], 10, $vhosts, $config) as $response) {
     $code = $response["status"];
     if ($code && preg_match("~" . $argv[2] . "~D", (string)$code) === 1) {
+        if ($argv[3] !== "transport" && !SlsLocalWebProbe::installerResponseMatches($argv[1],$code,$response["body"],$argv[4])) {
+            $code = 0; continue;
+        }
         $body = $response["body"]; break;
     }
 }
 printf("%03d\n", $code);
 echo $body;
-' "$path" "$expected_pattern" 2>/dev/null | /usr/bin/python3 -I -c '
+' "$path" "$expected_pattern" "$response_kind" "$media_digest" 2>/dev/null | /usr/bin/python3 -I -c '
 import os, re, stat, sys
 frame = sys.stdin.buffer.read(262149)
 if (len(frame) > 262148 or not re.fullmatch(rb"(?:000|[1-5][0-9]{2})\n", frame[:4])):
@@ -2469,8 +2782,22 @@ prepare_install_recovery() {
   RECOVERY_DIR="$(mktemp -d "${INSTALL_TRANSACTION_DIR:-$INSTALL_TEMP_ROOT}/sls-mass-notify-recovery.XXXXXX")" || return 1
   chmod 0700 "$RECOVERY_DIR" || return 1
   /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" preflight-services || return 1
-  /usr/bin/python3 -I "$IDLE_TOOL" --data "$DATA_DIR" inspect --repair-collector >"$RECOVERY_DIR/idle-before.json" || return 1
-  chmod 0600 "$RECOVERY_DIR/idle-before.json" || return 1
+  local idle_status pending_baseline="$RECOVERY_DIR/.idle-before.pending"
+  if /usr/bin/python3 -I "$IDLE_TOOL" --data "$DATA_DIR" inspect --repair-collector >"$pending_baseline"; then
+    if ! chmod 0600 "$pending_baseline" || ! mv -T -- "$pending_baseline" "$RECOVERY_DIR/idle-before.json"; then
+      verification_operation notification_idle_snapshot_failed "The protected idle baseline could not be published. Check storage and preserve the private transaction directory."
+      return 1
+    fi
+  else
+    idle_status=$?
+    if [ "$idle_status" -eq 75 ]; then
+      verification_operation enterprise_worker_active "An enterprise worker is still active. Allow the cluster, edge or incident-response work to finish before retrying installation."
+    else
+      verification_operation notification_idle_snapshot_failed "SLL could not establish notification idleness. Check active paging, pending work and phone history, then retry when idle."
+    fi
+    rm -f -- "$pending_baseline" || log "An incomplete private idle snapshot remains in the transaction directory."
+    return "$idle_status"
+  fi
   # Complete closed rows remain private evidence only. They can prove a later
   # retention expiry even on an old collector; no recovery operation restores
   # this copy over live admissions, reservations or delivery outcomes.
@@ -2908,6 +3235,27 @@ restore_previous_module_tree() {
     --module-backup "$MODULE_BACKUP_DIR" --had-existing-module "$HAD_EXISTING_MODULE"
 }
 
+legacy_recovery_rotation_days() {
+  # The corrected carrier has already authenticated the original transaction.
+  # A legacy afterimage is proven only against that protected original snapshot.
+  if [ -z "$CONFIG_HASH_BEFORE" ] && [ -z "$CONFIG_SNAPSHOT" ]; then printf '90\n'; return 0; fi
+  [ -n "$CONFIG_SNAPSHOT" ] && [[ "$CONFIG_HASH_BEFORE" =~ ^[0-9a-f]{64}$ ]] || return 1
+  /usr/bin/python3 -I - "$RECOVERY_PROGRAM_DIR/sls_config_crypto.py" "$CONFIG_SNAPSHOT" "$CONFIG_HASH_BEFORE" <<'PYLEGACYROTATION'
+import hashlib, pathlib, re, sys, types
+helper, snapshot, expected = sys.argv[1:]
+module=types.ModuleType('authenticated_rotation_reader')
+module.__file__=helper
+exec(compile(pathlib.Path(helper).read_bytes(),helper,'exec'),module.__dict__)
+raw=module._read_protected(pathlib.Path(snapshot),module.MAX_FILE_BYTES)
+if hashlib.sha256(raw).hexdigest()!=expected: raise SystemExit(1)
+settings=module.decode_config(raw)
+value=settings.get('log_retention_days',90)
+if type(value) not in (str,int) or not re.fullmatch(r'[0-9]{1,4}',str(value)) or not 1<=int(value)<=365:
+    raise SystemExit(1)
+print(int(value))
+PYLEGACYROTATION
+}
+
 rollback_module_install() {
   ROLLBACK_ATTEMPTED=1
   [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || {
@@ -2926,7 +3274,16 @@ rollback_module_install() {
     restore_previous_module_tree || rollback_failure "the previous module directory could not be restored"
   fi
   [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during module recovery'; return 1; }
-  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" restore >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+  local historical_days
+  local -a restore_options=()
+  if [ "$RECOVERY_REQUEST_MODE" -eq 1 ] && [ -n "$RECOVERY_PROGRAM_DIR" ] && [ "$RECOVERY_PROGRAM_DIR" != "$INSTALL_TRANSACTION_DIR/bootstrap" ]; then
+    if historical_days="$(legacy_recovery_rotation_days 2>/dev/null)"; then
+      restore_options+=(--legacy-rotation-days "$historical_days")
+    else
+      log 'Original rotation settings could not be established. A changed legacy logrotate file requires review.'
+    fi
+  fi
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" "${restore_options[@]}" restore >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
     || rollback_failure "the static integration snapshot could not be fully restored"
   [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during static recovery'; return 1; }
   restore_module_registration || rollback_failure "the original module/AMI registration and Dashboard hook index could not be restored"
@@ -3039,15 +3396,25 @@ guard_config_on_exit() {
   local status=$? current_hash
   INSTALL_EXIT_CODE="$status"
   trap - EXIT
+  # Finish the bounded journal decision and cleanup as one EXIT operation.
+  # A hard stop remains recoverable from the last durable journal state.
+  trap '' TERM INT HUP
   # A failed recovery command must not interrupt later config restoration or
   # delete the only recovery copy. Preserve the original install exit status.
   set +e
+  if [ "$status" -ne 0 ]; then
+    # main requests a commit only after successful checks. A signal before
+    # finalization still refers to an uncommitted transaction.
+    INSTALL_COMMITTED=0
+    if [ "$RECOVERY_REQUEST_MODE" -eq 0 ]; then record_transaction_incident "$status"; fi
+  fi
   if [ "$INSTALL_COMMITTED" -eq 0 ] && ! restore_configuration_under_keeper; then
     log 'CRITICAL: coordinated configuration recovery stopped. Preserve live settings, durable targets and original transaction evidence; no further runtime restoration was started.'
     persist_install_transaction recovery_failed || true
     INSTALL_EXIT_CODE=1
     INSTALL_ERROR_CATEGORY="install_recovery_config_conflict"
     INSTALL_SOLUTION="Preserve the current active/pending settings and original protected snapshots. Review their differences before retrying authenticated recovery; recovery will not overwrite an unrecognized administrator edit."
+    record_transaction_incident 1 recovery-incident
     record_install_failure
     release_worker_coordination
     exit 1
@@ -3055,7 +3422,10 @@ guard_config_on_exit() {
   # EXIT status alone is not a commit marker. A premature successful exit or
   # a signal observed after a successful child must still restore changed state.
   if { [ "$STATIC_MUTATION_STARTED" -eq 1 ] || [ -n "$INSTALL_TRANSACTION_DIR" ]; } \
-    && [ "$INSTALL_COMMITTED" -eq 0 ] && [ "$status" -eq 0 ]; then status=1; fi
+    && [ "$INSTALL_COMMITTED" -eq 0 ] && [ "$status" -eq 0 ]; then
+    status=1
+    if [ "$RECOVERY_REQUEST_MODE" -eq 0 ]; then record_transaction_incident "$status"; fi
+  fi
 
   if [ "$status" -ne 0 ] && [ "$SYSTEM_TIMEZONE_CHANGED" -eq 1 ] && [ -n "$ORIGINAL_SYSTEM_TIMEZONE" ]; then
     if set_system_timezone "$ORIGINAL_SYSTEM_TIMEZONE" \
@@ -3090,6 +3460,17 @@ guard_config_on_exit() {
     [ "$status" -ne 0 ] || status=1
   fi
 
+  if [ "$INSTALL_COMMITTED" -eq 1 ] && [ "$status" -ne 0 ]; then
+    # A verified activation acquired a conflicting live settings change.
+    # Keep both sides intact for the authenticated recovery conflict check.
+    INSTALL_EXIT_CODE="$status"
+    verification_operation install_commit_requires_review "Activation completed, but settings changed before commit. Preserve live settings and this transaction for authenticated recovery review."
+    record_transaction_incident "$status"
+    persist_install_transaction recovery_failed || log 'The final review state could not be written. Preserve the existing transaction for authenticated recovery.'
+    record_install_failure
+    release_worker_coordination
+    exit "$status"
+  fi
   if [ "$status" -ne 0 ] && [ "$STATIC_MUTATION_STARTED" -eq 1 ] && [ "$INSTALL_COMMITTED" -eq 0 ]; then
     persist_install_transaction recovering || rollback_failure 'the persistent recovery journal could not be updated'
     rollback_module_install
@@ -3118,7 +3499,22 @@ guard_config_on_exit() {
   if [ "$ROLLBACK_FAILED" -eq 0 ] && { [ "$INSTALL_COMMITTED" -eq 1 ] || [ "$ROLLBACK_VERIFIED" -eq 1 ] || [ "$STATIC_MUTATION_STARTED" -eq 0 ]; }; then
     local finish_phase=abandoned
     if [ "$INSTALL_COMMITTED" -eq 1 ]; then finish_phase=committed; elif [ "$ROLLBACK_VERIFIED" -eq 1 ]; then finish_phase=rolled_back; fi
-    persist_install_transaction "$finish_phase" || rollback_failure 'verified completion could not be recorded durably; evidence remains protected'
+    if ! persist_install_transaction "$finish_phase"; then
+      if [ "$finish_phase" = committed ]; then
+        if [ -z "$INSTALL_TRANSACTION_DIR" ] || ! /usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$INSTALL_TRANSACTION_DIR" acknowledge-commit; then
+          INSTALL_EXIT_CODE=1
+          verification_operation install_commit_requires_review "Commit durability could not be established. Preserve the complete transaction and determine its journal state before recovery."
+          log "Installer outcome requires review: category=$INSTALL_ERROR_CATEGORY. $INSTALL_SOLUTION"
+          # The rename may already have published the terminal record. Never
+          # overwrite an uncertain commit with a rollback or remove its inputs.
+          record_install_failure
+          release_worker_coordination
+          exit 1
+        fi
+      else
+        rollback_failure 'verified completion could not be recorded durably; evidence remains protected'
+      fi
+    fi
   fi
   local retain_review_evidence=0 evidence_status=3
   if [ "$ROLLBACK_FAILED" -eq 0 ] && [ -n "$INSTALL_TRANSACTION_DIR" ]; then
@@ -3128,7 +3524,13 @@ guard_config_on_exit() {
     case "$evidence_status" in
       0) retain_review_evidence=1 ;;
       3) : ;;
-      *) rollback_failure 'recovery evidence could not be authenticated for retention; preserve this entire transaction' ;;
+      *)
+        if [ "$INSTALL_COMMITTED" -eq 1 ]; then
+          retain_review_evidence=1
+          log 'Installation is committed. Evidence cleanup could not verify its retention policy. Keep this protected transaction for review.'
+        else
+          rollback_failure 'recovery evidence could not be authenticated for retention; preserve this entire transaction'
+        fi ;;
     esac
   fi
   if [ "$ROLLBACK_FAILED" -eq 0 ] && { [ "$INSTALL_COMMITTED" -eq 1 ] || [ "$ROLLBACK_VERIFIED" -eq 1 ] || [ "$STATIC_MUTATION_STARTED" -eq 0 ]; }; then
@@ -3137,6 +3539,8 @@ guard_config_on_exit() {
         log "Administrator-accepted historical loss: all original recovery evidence and the approval receipt are retained at $INSTALL_TRANSACTION_DIR. Archive privately; they are never restored over live delivery state."
       elif [ -n "$CONFIG_RECOVERY_HASH" ] && [ -f "$RECOVERY_DIR/configuration-mfa-recovery.json" ]; then
         log "Monotonic MFA consumption was preserved. Original configuration snapshots, installer intentions, recovery targets and authenticated carrier evidence are retained at $INSTALL_TRANSACTION_DIR."
+      elif [ "$INSTALL_COMMITTED" -eq 1 ]; then
+        log "Protected installation evidence remains at $INSTALL_TRANSACTION_DIR."
       else
         log "Authenticated manual recovery completed. Original configuration snapshots and publisher authentication evidence are retained at $INSTALL_TRANSACTION_DIR."
       fi
@@ -3171,6 +3575,7 @@ guard_config_on_exit() {
     else
       INSTALL_SOLUTION="Protected preflight recovery was incomplete. Preserve the recovery locations printed in the installer log and correct the specified configuration or timezone restoration failure before retrying."
     fi
+    record_transaction_incident "$status" recovery-incident
   fi
   [ -z "$DOWNLOAD_DIR" ] || rm -rf -- "$DOWNLOAD_DIR"
 
@@ -3184,6 +3589,9 @@ guard_config_on_exit() {
   if [ "$status" -ne 0 ]; then
     INSTALL_EXIT_CODE="$status"
     record_install_failure
+  elif [ "$INSTALL_COMMITTED" -eq 1 ]; then
+    clear_install_failure
+    log "SLL Mass Notify Server install finished."
   fi
 
   cleanup_install_temp_root
@@ -3226,7 +3634,7 @@ validate_system_timezone() {
 
   timezone_zoneinfo_path "$timezone_name" >/dev/null 2>&1 || return 1
   [ -x /usr/bin/timedatectl ] || return 1
-  listed_timezones="$(/usr/bin/timedatectl list-timezones --no-pager 2>/dev/null || true)"
+  listed_timezones="$(/usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/timedatectl list-timezones --no-pager 2>/dev/null || true)"
   [ -n "$listed_timezones" ] || return 1
   LC_ALL=C grep -Fxq -- "$timezone_name" <<<"$listed_timezones"
 }
@@ -3235,7 +3643,7 @@ detect_system_timezone() {
   local timezone_name=""
 
   if [ -x /usr/bin/timedatectl ]; then
-    timezone_name="$(/usr/bin/timedatectl show --property=Timezone --value 2>/dev/null || true)"
+    timezone_name="$(/usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/timedatectl show --property=Timezone --value 2>/dev/null || true)"
   fi
   if ! timezone_zoneinfo_path "$timezone_name" >/dev/null 2>&1; then
     if [ -r /etc/timezone ] && [ ! -L /etc/timezone ]; then
@@ -3260,7 +3668,7 @@ timezone_names_equivalent() {
 set_system_timezone() {
   local timezone_name="$1"
 
-  /usr/bin/timedatectl set-timezone "$timezone_name"
+  /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/timedatectl set-timezone "$timezone_name"
 }
 
 configure_system_timezone() {
@@ -3806,7 +4214,7 @@ refresh_apt_metadata() {
   if [ "$APT_METADATA_REFRESHED" -eq 1 ]; then
     return 0
   fi
-  command -v apt-get >/dev/null 2>&1 || return 1
+  [ -x /usr/bin/apt-get ] || return 1
   log "Refreshing Debian package metadata for dependency verification."
   apt-get update >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return 1
   APT_METADATA_REFRESHED=1
@@ -4144,7 +4552,7 @@ repair_asterisk_provider_package() {
     log 'An administrator may explicitly request verified packaged-Asterisk repair with SLS_MASS_NOTIFY_REPAIR_ASTERISK_PACKAGES=1; custom builds require their matching build artifacts.'
     return 1
   }
-  for utility in apt-get dpkg-query readlink; do
+  for utility in /usr/bin/apt-get dpkg-query readlink; do
     command -v "$utility" >/dev/null 2>&1 || {
       log "Automatic Asterisk provider-package repair requires $utility, but it is unavailable."
       return 1
@@ -4202,9 +4610,9 @@ repair_asterisk_provider_package() {
     log 'Asterisk is no longer verifiably idle after repository refresh; provider package repair was deferred.'
     return 1
   fi
-  if /usr/bin/systemctl is-active --quiet freepbx.service; then
+  if systemctl is-active --quiet freepbx.service; then
     service_owner=freepbx
-  elif /usr/bin/systemctl is-active --quiet asterisk.service; then
+  elif systemctl is-active --quiet asterisk.service; then
     service_owner=asterisk
   fi
   if [ "$service_owner" = unmanaged ]; then
@@ -4228,13 +4636,13 @@ repair_asterisk_provider_package() {
     return 1
   }
   if ! wait_for_asterisk_cli; then
-    if [ "$service_owner" != asterisk ] || /usr/bin/systemctl is-active --quiet freepbx.service; then
+    if [ "$service_owner" != asterisk ] || systemctl is-active --quiet freepbx.service; then
       log "Asterisk did not recover under its previous $service_owner service manager after package repair."
       log 'Restore Asterisk with the normal PBX service manager, then retry authenticated installer recovery. The installer will not start a different Asterisk service or run FreePBX module hooks as root.'
       return 1
     fi
     log 'Asterisk stopped during package repair; restoring the previously active asterisk.service.'
-    /usr/bin/systemctl start asterisk.service >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    systemctl start asterisk.service >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
       log "FreePBX could not start Asterisk after package repair. See $LOG_FILE."
       return 1
     }
@@ -4332,6 +4740,10 @@ ensure_asterisk_capability() {
 
   if asterisk_capability_available "$capability_type" "$capability_name"; then
     return 0
+  fi
+  if [ "${ASTERISK_VERIFY_ONLY:-0}" -eq 1 ]; then
+    log "Required Asterisk $capability_type $capability_name is unavailable after activation."
+    return 1
   fi
 
   verify_asterisk_provider_admission "$provider_module" || return 1
@@ -4925,7 +5337,8 @@ mixed_endpoint_visual_route_supported() {
 }
 
 bootstrap_cached_config_crypto_directory() {
-  /usr/bin/python3 -I - "$CONFIG_CRYPTO_BOOTSTRAP_SHA256" <<'SLS_CACHED_CRYPTO_PY'
+  # A rolled-back published 0.2.0 install may retain just its authenticated configuration reader.
+  /usr/bin/python3 -I - "$CONFIG_CRYPTO_BOOTSTRAP_SHA256" "$PUBLISHED_020_CONFIG_CRYPTO_SHA256" <<'SLS_CACHED_CRYPTO_PY'
 from pathlib import Path
 import hashlib,itertools,os,re,stat,sys
 
@@ -4952,7 +5365,7 @@ def pinned(path):
         identity=lambda value:(value.st_dev,value.st_ino,value.st_mode,value.st_uid,value.st_gid,value.st_nlink,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
         if len(body)!=before.st_size or identity(before)!=identity(os.fstat(descriptor)) or identity(before)!=identity(path.lstat()):
             raise ValueError('cached helper changed during inspection')
-        return hashlib.sha256(body).hexdigest()==sys.argv[1]
+        return hashlib.sha256(body).hexdigest() in (sys.argv[1], sys.argv[2])
     finally:os.close(descriptor)
 try:
     directory(root)
@@ -4993,6 +5406,7 @@ These engineering allocations do not certify delivery throughput. Desktop
 transport retains its separate stream limit and requires JSON-poll fallback.
 """
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import math
@@ -5331,6 +5745,61 @@ def storage_requirements(measured=None, missing_voices=None, allocation_units=No
 
 _FRESH_KIND = 'sll-fresh-release-storage-proof-v1'
 _FRESH_FILE = 'resource-relationship-proof.json'
+# The standalone capacity bootstrap cannot import transaction code before
+# package authentication. The release tests compare these closed vocabularies
+# against the durable transaction writer.
+_JOURNAL_STAGES = {'initialization', 'hardware admission', 'platform validation', 'release download and validation',
+          'publisher and stock approval', 'FreePBX ownership protection',
+          'legacy configuration and runtime permissions', 'authenticated prerequisite validation',
+          'previous phone collector recovery', 'notification worker coordination',
+          'configuration coordination', 'dependency installation', 'timezone validation',
+          'protected runtime preparation', 'module activation', 'runtime integration',
+          'post-install verification', 'interrupted installation recovery'}
+_JOURNAL_INCIDENT_CATEGORIES = frozenset("""
+install_command_failed installer_stage_recording_failed install_recovery_config_conflict resource_admission_failed debian_package_manager_busy
+enterprise_worker_active notification_idle_snapshot_failed
+install_rollback_failed php_security_preflight_failed freepbx_web_preflight_failed
+freepbx_vendor_loader_unavailable freepbx_web_response_not_identified freepbx_web_response_oversized
+freepbx_web_probe_timeout freepbx_web_probe_unavailable freepbx_web_http_500 freepbx_web_http_503
+legacy_permission_recovery_failed previous_collector_recovery_failed worker_coordination_failed
+protected_config_validation_failed update_script_syntax_error install_commit_requires_review
+active_config_integrity_failed pending_config_integrity_failed runtime_signature_failed
+served_php_verification_failed worker_health_failed voice_verification_failed
+pbx_web_verification_failed module_integration_failed timezone_verification_failed
+retained_history_verification_failed protected_runtime_verification_failed
+module_payload_failed factory_defaults_failed dashboard_integration_failed
+framework_menu_failed module_registry_failed backup_enrollment_failed
+asterisk_capability_failed dialplan_verification_failed spool_verification_failed
+recording_verification_failed apache_integration_failed piper_runtime_failed
+runtime_files_failed media_delivery_failed ami_health_failed collector_health_failed
+endpoint_routes_failed api_authentication_failed desktop_rate_storage_unavailable scheduler_health_failed
+runtime_script_failed native_prerequisite_failed worker_health_record_failed
+apache_inventory_unavailable apache_inventory_invalid apache_no_qualified_route apache_config_reader_unverified
+apache_rewrite_unqualified apache_hostname_mismatch apache_listener_unreachable
+apache_probe_redirected apache_probe_forbidden apache_probe_not_found
+apache_probe_invalid_json apache_probe_identity_mismatch apache_probe_runtime_failed
+apache_probe_version_mismatch apache_probe_timeout apache_probe_conflict
+apache_probe_http_error apache_probe_conflicting_responses apache_probe_invalid_schema apache_probe_response_limit
+""".split())
+_JOURNAL_FIELDS = {'schema','directory','phase','created_at','updated_at','settings','stage','stage_at'}
+
+
+def _terminal_journal_fields(value):
+    allowed = _JOURNAL_FIELDS | {'incident','recovery_incident'}
+    if type(value) is not dict or set(value) - allowed:
+        return False
+    for name in ('incident','recovery_incident'):
+        if name not in value:
+            continue
+        entry = value[name]
+        if (type(entry) is not dict or set(entry) != {'stage','category','exit_code'}
+                or type(entry['stage']) is not str or entry['stage'] not in _JOURNAL_STAGES
+                or type(entry['category']) is not str or entry['category'] not in _JOURNAL_INCIDENT_CATEGORIES
+                or type(entry['exit_code']) is not int or not 1 <= entry['exit_code'] <= 255):
+            return False
+    return True
+
+
 _FRESH_SETTINGS = frozenset(('RECOVERY_DIR', 'INSTALL_BOOTSTRAP_DIR', 'UPGRADE_TRUST_DIR',
     'CONFIG_SNAPSHOT', 'CONFIG_HASH_BEFORE', 'PENDING_CONFIG_STATE', 'PENDING_CONFIG_PATH',
     'PENDING_CONFIG_SNAPSHOT', 'PENDING_CONFIG_HASH', 'MODULE_BACKUP_DIR', 'STAGING_DIR',
@@ -5476,8 +5945,10 @@ def _fresh_review_binding(review, candidate):
 
 
 def _fresh_journal(value, path, phase):
-    allowed = {'schema','directory','phase','created_at','updated_at','settings','stage','stage_at'}
-    if (not isinstance(value, dict) or set(value) - allowed or type(value.get('schema')) is not int
+    # Only terminal incidents describe a harmless previous diagnostic. An
+    # already failed active/prepared generation cannot issue a capacity proof.
+    fields_ok = _terminal_journal_fields(value) if phase == 'abandoned' else type(value) is dict and not set(value) - _JOURNAL_FIELDS
+    if (not fields_ok or type(value.get('schema')) is not int
             or value['schema'] != 1 or value.get('directory') != str(path) or value.get('phase') != phase
             or type(value.get('created_at')) is not int or type(value.get('updated_at')) is not int
             or not 0 <= value['created_at'] <= value['updated_at'] <= 2**63 - 1):
@@ -5492,10 +5963,7 @@ def _fresh_journal(value, path, phase):
         if settings[name]: raise ValueError('previous snapshot or mutation')
     if settings['PENDING_CONFIG_STATE'] not in ('', 'absent'): raise ValueError('previous pending configuration')
     if 'stage' in value or 'stage_at' in value:
-        stages = {'initialization','hardware admission','platform validation','release download and validation',
-                  'publisher and stock approval','FreePBX ownership protection','legacy configuration and runtime permissions',
-                  'authenticated prerequisite validation','previous phone collector recovery','notification worker coordination','configuration coordination'}
-        if value.get('stage') not in stages or type(value.get('stage_at')) is not int or not value['created_at'] <= value['stage_at'] <= value['updated_at']:
+        if value.get('stage') not in _JOURNAL_STAGES or type(value.get('stage_at')) is not int or not value['created_at'] <= value['stage_at'] <= value['updated_at']:
             raise ValueError('transaction reached unqualified mutation')
     return settings
 
@@ -5768,8 +6236,7 @@ def _install_storage_history(prefix, exclude=None):
             os.close(fd)
         raw, _ = _fresh_read(path / 'transaction.json')
         value = _fresh_json(raw)
-        allowed = {'schema', 'directory', 'phase', 'created_at', 'updated_at', 'settings', 'stage', 'stage_at'}
-        if (not isinstance(value, dict) or set(value) - allowed or type(value.get('schema')) is not int
+        if (not _terminal_journal_fields(value) or type(value.get('schema')) is not int
                 or value['schema'] != 1 or value.get('directory') != str(path)
                 or value.get('phase') not in ('abandoned', 'rolled_back')
                 or type(value.get('created_at')) is not int or type(value.get('updated_at')) is not int
@@ -6257,7 +6724,7 @@ def capture_prepared_upgrade_storage_proof(review, candidate_source, native_stat
 
 def _upgrade_current_journal(raw, current, review):
     value = _fresh_json(raw)
-    allowed = {'schema', 'directory', 'phase', 'created_at', 'updated_at', 'settings', 'stage', 'stage_at'}
+    allowed = _JOURNAL_FIELDS
     if (type(value) is not dict or set(value) - allowed or type(value.get('schema')) is not int
             or value['schema'] != 1 or value.get('directory') != str(current) or value.get('phase') != 'prepared'
             or type(value.get('created_at')) is not int or type(value.get('updated_at')) is not int
@@ -7023,37 +7490,62 @@ def probe_compute():
 
 
 def filesystem_types():
-    mounts = []
+    mounts = {}
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         before, after = line.split(' - ', 1)
-        mount = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match.group(1), 8)), before.split()[4])
+        identity = before.split()
+        mount_id = int(identity[0])
         fields = after.split()
-        options = frozenset(before.split()[5].split(',') + fields[2].split(','))
-        mounts.append((mount.rstrip('/') or '/', fields[0], options))
-    return sorted(mounts, key=lambda item: len(item[0]), reverse=True)
+        options = frozenset(identity[5].split(',') + fields[2].split(','))
+        if mount_id in mounts:
+            raise ResourceProbeError('filesystem_topology_changed', 'The mount inventory changed. Retry storage admission after mounts settle.')
+        mounts[mount_id] = (fields[0], options)
+    return mounts
+
+
+@contextmanager
+def mounted_filesystem(path):
+    """Keep the visible mount pinned until its kernel record has been read."""
+    descriptor = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    try:
+        with open(f'/proc/self/fdinfo/{descriptor}', encoding='ascii') as stream:
+            mount_ids = [int(line.split()[1]) for line in stream if line.startswith('mnt_id:')]
+        if len(mount_ids) != 1:
+            raise ResourceProbeError('filesystem_topology_changed', 'The active filesystem could not be identified. Retry storage admission after mounts settle.')
+        yield mount_ids[0], os.fstat(descriptor).st_dev, os.fstatvfs(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def storage_observations(paths):
+    with ExitStack() as descriptors:
+        destinations = []
+        for path in paths:
+            existing = Path(path)
+            while not existing.exists():
+                existing = existing.parent
+            mount_id, device, usage = descriptors.enter_context(mounted_filesystem(existing))
+            destinations.append((path, mount_id, device, usage))
+        mounts = filesystem_types()
+        for path, mount_id, device, usage in destinations:
+            if mount_id not in mounts:
+                raise ResourceProbeError('filesystem_topology_changed', 'A destination mount changed during storage admission. Retry after mounts settle.')
+            kind, options = mounts[mount_id]
+            yield path, device, usage, kind, options
 
 
 def probe_filesystems(free_budgets=None, inode_budgets=None):
     free_budgets = FREE_BUDGETS if free_budgets is None else free_budgets
-    mounts = filesystem_types()
     devices = {}
-    for path in dict.fromkeys((*PERSISTENT_PATHS, *free_budgets)):
-        existing = Path(path)
-        while not existing.exists():
-            existing = existing.parent
-        actual = str(existing.resolve())
-        metadata = existing.stat()
-        usage = os.statvfs(existing)
-        matched = next((entry for entry in mounts if actual == entry[0] or actual.startswith(entry[0].rstrip('/') + '/')), ('', '', frozenset()))
-        kind = matched[1]
-        options = matched[2] if len(matched) > 2 else frozenset()
+    paths = dict.fromkeys((*PERSISTENT_PATHS, *free_budgets))
+    for path, device, usage, kind, options in storage_observations(paths):
         # OverlayFS explicitly mounted volatile does not promise durable upper
         # state. Keep the real filesystem type in diagnostics and reject only
         # the exact option, without assuming every container overlay is unsafe.
         persistent = (path not in ('/tmp', '/var/tmp') and kind not in {'tmpfs', 'ramfs', 'devtmpfs'}
                       and not (kind == 'overlay' and 'volatile' in options))
-        record = devices.setdefault(metadata.st_dev, {
-            'device': str(metadata.st_dev), 'paths': [], 'total_bytes': usage.f_blocks * usage.f_frsize,
+        record = devices.setdefault(device, {
+            'device': str(device), 'paths': [], 'total_bytes': usage.f_blocks * usage.f_frsize,
             'available_bytes': usage.f_bavail * usage.f_frsize, 'required_free_bytes': 0, 'persistent': False,
             'read_only': False, 'inodes_exhausted': False,
             'filesystem_type': kind, 'required_inodes': 0,
@@ -7796,8 +8288,12 @@ validate_installer_memory_profile() {
   esac
 }
 
+installer_freepbx_startup_state() {
+  /usr/bin/timeout --signal=TERM --kill-after=1 3 /usr/bin/systemctl show --property=ActiveState --value freepbx.service 2>/dev/null
+}
+
 preflight_hardware_requirements() {
-  local report status state lite_report answer
+  local report status state lite_report answer startup_state startup_deadline
   # Select the final installation workspace before retaining any preparation
   # paths. Inspection has its separate, lighter source-only admission.
   local -a arguments=(--check --mode prepare --reserve-install-workspace --desktop-limit 25 --auto-phone-limit)
@@ -7806,6 +8302,31 @@ preflight_hardware_requirements() {
   fi
   [ -z "$REQUESTED_DEPLOYMENT_PROFILE" ] || arguments+=(--profile "$REQUESTED_DEPLOYMENT_PROFILE")
   if report="$(bootstrap_resource_capacity "${arguments[@]}")"; then status=0; else status=$?; fi
+  if [ "$status" -eq 3 ] && [ ! -e "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ] &&
+    /usr/bin/python3 -I -c '
+import json,sys
+try:
+    errors = json.loads(sys.argv[1])["errors"]
+    sys.exit(0 if isinstance(errors,list) and len(errors)==1 and errors[0]["code"]=="phone_inventory_unavailable" else 1)
+except (ValueError,KeyError,TypeError):
+    sys.exit(1)
+' "$report"; then
+    startup_state="$(installer_freepbx_startup_state)" || startup_state=""
+    if [ "$startup_state" = activating ]; then
+      log "FreePBX is starting. Waiting up to two minutes before repeating phone inventory and resource admission."
+      startup_deadline=$((SECONDS + 120))
+      while [ "$startup_state" = activating ] && [ "$SECONDS" -lt "$startup_deadline" ]; do
+        sleep 2
+        startup_state="$(installer_freepbx_startup_state)" || startup_state=""
+      done
+      if [ "$startup_state" = active ]; then
+        if report="$(bootstrap_resource_capacity "${arguments[@]}")"; then status=0; else status=$?; fi
+      fi
+    fi
+    if [ "$status" -eq 3 ]; then
+      INSTALL_SOLUTION="Review the resource diagnostic in the protected installer log. For phone_inventory_unavailable, wait for FreePBX and Asterisk to finish starting and verify that the Asterisk service account can read the DEVICE database and PJSIP contact inventory, then retry."
+    fi
+  fi
   state="$(installer_profile_memory_state "$report" || true)"
   if [ "$status" -ne 0 ] && [ "$state" = standard:0:1 ] && [ "$REQUESTED_DEPLOYMENT_PROFILE" != standard ]; then
     log 'This PBX does not meet the 4 GiB Standard RAM baseline. Checking whether the bounded Lite profile can be offered.'
@@ -7845,17 +8366,34 @@ preflight_hardware_requirements() {
     return 0
   fi
   log "Resource admission failed before optional dependency or module changes."
-  printf '%s\n' "$report" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"
-  /usr/bin/python3 -I -c '
-import json, sys
-try:
-    result = json.loads(sys.argv[1])
-    for item in result.get("errors", [])[:20]:
-        print("[" + str(item.get("code", "resource_error"))[:80] + "] " + str(item.get("message", "Review the installer log."))[:1000])
-except (ValueError, TypeError, AttributeError):
-    print("The resource probe did not return valid diagnostics. Review the installer log before retrying.")
-' "$report"
+  report_install_resource_failure "$report"
   return "$status"
+}
+
+report_install_resource_failure() {
+  if ! printf '%s\n' "$1" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"; then
+    printf '%s\n' 'The protected installer log could not store the resource report.' >&2
+  fi
+  /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    report = json.load(sys.stdin)
+except ValueError:
+    report = None
+errors = report.get("errors") if isinstance(report, dict) else None
+shown = False
+for item in errors[:20] if isinstance(errors, list) else []:
+    if not isinstance(item, dict):
+        continue
+    code, message = item.get("code"), item.get("message")
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code) or not isinstance(message, str):
+        continue
+    line = "".join(character if character.isprintable() else " " for character in message[:1000])
+    print(f"[{code}] {line}")
+    shown = True
+if not shown:
+    print("The resource probe returned no usable diagnostics. Review the protected installer log.")
+' <<<"$1"
 }
 
 install_temporary_root_action() {
@@ -8106,8 +8644,8 @@ verify_staged_hardware_requirements() {
   fi
   [ -z "$REQUESTED_DEPLOYMENT_PROFILE" ] || arguments+=(--profile "$REQUESTED_DEPLOYMENT_PROFILE")
   report="$(/usr/bin/python3 -I "$helper" "${arguments[@]}" --mode install --candidate-source "$STAGING_DIR/$MODULE" --temporary-directory "$INSTALL_TEMP_ROOT" --prepared-release-review "$UPGRADE_TRUST_DIR" 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}")" || {
-    log "$report"
-    log "This PBX does not meet the configured desktop/phone capacities or SLL free-space requirements. See $LOG_FILE."
+    log "The staged resource check failed. Review the reported requirement and $LOG_FILE."
+    report_install_resource_failure "$report"
     return 1
   }
   validate_installer_memory_profile "$report" || return $?
@@ -8154,7 +8692,7 @@ PHP
       exit 1
     }
   done
-  /usr/sbin/apache2ctl configtest >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+  /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/sbin/apache2ctl configtest >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
     log "Apache configuration validation failed before installation. See $LOG_FILE."
     exit 1
   }
@@ -8171,7 +8709,7 @@ PHP
       exit 1
     fi
   }
-  apache_modules="$(/usr/sbin/apache2ctl -M 2>/dev/null)"
+  apache_modules="$(/usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/sbin/apache2ctl -M 2>/dev/null)"
   for apache_module in rewrite_module setenvif_module; do
     grep -Fq "$apache_module" <<<"$apache_modules" || {
       log "Required Apache module is not loaded: $apache_module"
@@ -8342,7 +8880,7 @@ install_bootstrap_dependencies() {
   { [ -x /usr/bin/curl ] || [ -x /usr/bin/wget ]; } || missing_packages+=(curl)
 
   if [ "${#missing_packages[@]}" -gt 0 ]; then
-    command -v apt-get >/dev/null 2>&1 || {
+    [ -x /usr/bin/apt-get ] || {
       log "Missing installation bootstrap prerequisites and no supported Debian package manager is available: ${missing_packages[*]}"
       exit 1
     }
@@ -8351,7 +8889,7 @@ install_bootstrap_dependencies() {
       log "Unable to refresh Debian package metadata for bootstrap prerequisites. See $LOG_FILE."
       exit 1
     }
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "${missing_packages[@]}"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "${missing_packages[@]}" || return $?
   fi
 
   for bootstrap_utility in /usr/bin/php /usr/bin/flock /usr/bin/readlink /usr/bin/timeout /usr/bin/timedatectl /usr/sbin/runuser; do
@@ -8382,7 +8920,7 @@ install_dependencies() {
     missing_packages+=("$candidate")
   }
 
-  if command -v apt-get >/dev/null; then
+  if [ -x /usr/bin/apt-get ]; then
     [ -x /usr/bin/curl ] || add_missing_package curl
     [ -x /usr/bin/wget ] || add_missing_package wget
     [ -r /etc/ssl/certs/ca-certificates.crt ] || add_missing_package ca-certificates
@@ -8438,7 +8976,7 @@ install_dependencies() {
         log "Unable to refresh Debian package metadata for missing prerequisites. See $LOG_FILE."
         exit 1
       }
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "${missing_packages[@]}"
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "${missing_packages[@]}" || return $?
     else
       log "Runtime package prerequisites are already available; skipping apt metadata refresh."
     fi
@@ -8742,7 +9280,7 @@ if any(sapi=='apache2' for unused,sapi in profiles):
     for name in apache_groups:
         if name=='${APACHE_RUN_GROUP}': name=group_match.group(1).strip('\'"') if group_match else ''
         if gid(name)!=expected_gid: raise SystemExit('Apache mod_php must use the asterisk primary group. Review the Apache Group directive/envvars before activation.')
-required_functions={'exec','proc_open','posix_geteuid','posix_getpwnam','openssl_encrypt','openssl_decrypt','sodium_crypto_pwhash','sodium_crypto_pwhash_str','sodium_crypto_aead_xchacha20poly1305_ietf_encrypt','sem_get','sem_acquire','sem_remove'}
+required_functions={'fsync','exec','proc_open','posix_geteuid','posix_getpwnam','openssl_encrypt','openssl_decrypt','sodium_crypto_pwhash','sodium_crypto_pwhash_str','sodium_crypto_aead_xchacha20poly1305_ietf_encrypt','sem_get','sem_acquire','sem_remove'}
 matched={socket:[] for socket in served_sockets}
 if served_sockets:
     directories=sorted(Path('/etc/php').glob('*/fpm'))
@@ -8786,7 +9324,7 @@ if served_sockets:
             raise SystemExit('The PHP-FPM pool serving '+listen+' must use the asterisk primary group before activation.')
         disabled=set(re.split(r'[,\s]+',pool.get('php_admin_value[disable_functions]','')+','+pool.get('php_value[disable_functions]','')))
         blocked=sorted(disabled & required_functions)
-        if blocked: raise SystemExit('The PHP-FPM pool serving '+listen+' disables required functions: '+', '.join(blocked)+'. Review this pool before activation.')
+        if blocked: raise SystemExit('The PHP-FPM pool serving '+listen+' disables required functions: '+', '.join(blocked)+'. Use a PHP-FPM pool with these capabilities for this PBX handler before activation.')
         profiles.add((version,'fpm'))
 if not profiles: raise SystemExit('No qualified Apache PHP module or local PHP-FPM pool was detected. Qualify this handler before installation.')
 if len(profiles)>4: raise SystemExit('More than four active PHP handler profiles require explicit administrator review.')
@@ -8800,6 +9338,9 @@ PYPHPHANDLER
 
 verify_php_security_versions_before_mutation() {
   /usr/bin/php -r '
+if (!function_exists("fsync")) {
+    fwrite(STDERR,"The FreePBX PHP CLI requires fsync for durable SLL state. Review disable_functions in the CLI configuration used by this PBX before retrying.".PHP_EOL);exit(1);
+}
 $missing=[]; foreach (["sem_get","sem_acquire","sem_remove"] as $function) { if (!function_exists($function)) $missing[]=$function; }
 if ($missing) { fwrite(STDERR,"Native FreePBX cron coordination requires enabled PHP functions: ".implode(", ",$missing).". Restore sysvsem in the active CLI PHP configuration before retrying; no SLL transaction or native hook was started.".PHP_EOL);exit(1); }
 ' || return 1
@@ -8849,15 +9390,41 @@ verify_freepbx_web_response() {
     log 'The authenticated FreePBX web-response checker is missing from the staged package.'
     return 1
   }
-  if ! /usr/bin/timeout --signal=TERM --kill-after=1 5 /usr/sbin/apache2ctl -t -D DUMP_VHOSTS 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" \
-    | /usr/bin/python3 -I "$checker" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
-    log 'The local FreePBX web response could not be verified. Check the served PHP/FPM handler and native vendor ionCube loader; an HTTP 200 error page does not establish readiness. No web credentials or response body were logged.'
-    return 1
-  fi
+  local inspection reason probe_status
+  for inspection in before after; do
+    capture_local_web_probe_authority || return 1
+    if [[ ! "${SLS_ADMIN_WEB_AUTHORITY_DIGEST:-}" =~ ^[0-9a-f]{64}$ ]] ||
+       [ "$SLS_ADMIN_WEB_AUTHORITY_DIGEST" != "$SLS_LOCAL_WEB_AUTHORITY_DIGEST" ]; then
+      INSTALL_ERROR_CATEGORY=apache_inventory_invalid
+      log 'The administrative Apache inventory changed during GUI verification. Finish the native configuration operation and rerun the installer.'
+      return 1
+    fi
+    if [ "$inspection" = before ]; then
+      probe_status=0
+      reason="$(printf '%s' "${SLS_ADMIN_WEB_ROUTES:-[]}" | /usr/bin/timeout --signal=TERM --kill-after=1 8 \
+        /usr/bin/python3 -I "$checker" --installer-status 2>/dev/null)" || probe_status=$?
+      if [ "$probe_status" -ne 0 ] || [ "$reason" != ready ]; then
+        case "$probe_status" in 124|137) reason=freepbx_web_probe_timeout ;; esac
+        case "$reason" in
+          freepbx_vendor_loader_unavailable) INSTALL_SOLUTION="Check the vendor ionCube loader in the PHP handler serving the FreePBX administrative page." ;;
+          freepbx_web_response_not_identified) INSTALL_SOLUTION="Check which application serves /admin/config.php on each qualified local listener." ;;
+          freepbx_web_response_oversized) INSTALL_SOLUTION="Check why the local FreePBX administrative page exceeds the 1 MiB inspection limit." ;;
+          freepbx_web_http_500) INSTALL_SOLUTION="FreePBX returned HTTP 500 for /admin/config.php. Check the native PHP and Apache error logs for this request." ;;
+          freepbx_web_http_503) INSTALL_SOLUTION="FreePBX returned HTTP 503 for /admin/config.php. Check the PHP handler and service availability on the qualified listener." ;;
+          freepbx_web_probe_timeout) INSTALL_SOLUTION="Check response latency on the qualified administrative listeners and the availability of their PHP workers." ;;
+          *) reason=freepbx_web_probe_unavailable; INSTALL_SOLUTION="Check that Apache and the served PHP handler respond on the qualified local administrative listeners." ;;
+        esac
+        INSTALL_ERROR_CATEGORY="$reason"
+        log "FreePBX web readiness failed ($reason). $INSTALL_SOLUTION"
+        return 1
+      fi
+    fi
+  done
 }
 
 verify_served_php_configuration() {
-  local profile version sapi
+  local profile version sapi policy
+  policy="$(cat "$STAGING_DIR/$MODULE/bin/sls_mass_notify/php-security-policy.json")" || return 1
   while IFS= read -r profile; do
     [ -n "$profile" ] || continue
     version="${profile%:*}"; sapi="${profile#*:}"
@@ -8865,12 +9432,13 @@ verify_served_php_configuration() {
     sls_as_asterisk /usr/bin/env "PHP_INI_SCAN_DIR=/etc/php/$version/$sapi/conf.d" "/usr/bin/php$version" -c "/etc/php/$version/$sapi/php.ini" -r '
 $missing=[]; foreach (["pdo_sqlite","curl","dom","mbstring","posix","openssl","sodium"] as $extension) { if (!extension_loaded($extension)) $missing[]=$extension; }
 if (PHP_VERSION_ID < 80200) $missing[]="php_8_2_or_newer";
-$securityFloors=["8.2"=>"8.2.35","8.3"=>"8.3.36","8.4"=>"8.4.27","8.5"=>"8.5.12"];
+$policy=json_decode($argv[1],true,16,JSON_THROW_ON_ERROR);
+$securityFloors=($policy["schema"]??null)===1 ? ($policy["branches"]??[]) : [];
 $branch=PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;
-if (!isset($securityFloors[$branch]) || version_compare(PHP_VERSION,$securityFloors[$branch],"<")) { fwrite(STDERR,"PHP ".PHP_VERSION." does not meet the reviewed security policy. Update this PHP branch using its trusted vendor packages, then retry. Unknown backports need independent vendor review; SLL does not change the PHP branch.".PHP_EOL); exit(1); }
-foreach (["exec","proc_open","posix_geteuid","posix_getpwnam","openssl_encrypt","openssl_decrypt","sodium_crypto_pwhash","sodium_crypto_aead_xchacha20poly1305_ietf_encrypt","sem_get","sem_acquire","sem_remove"] as $function) { if (!function_exists($function)) $missing[]=$function."_enabled"; }
+if (!is_string($securityFloors[$branch]??null) || preg_match("/(?:dev|alpha|beta|rc)/i",PHP_VERSION) || version_compare(PHP_VERSION,$securityFloors[$branch],"<")) { fwrite(STDERR,"PHP ".PHP_VERSION." does not meet the reviewed security policy. Update this PHP branch using its trusted vendor packages, then retry. Unknown backports need independent vendor review; SLL does not change the PHP branch.".PHP_EOL); exit(1); }
+foreach (["fsync","exec","proc_open","posix_geteuid","posix_getpwnam","openssl_encrypt","openssl_decrypt","sodium_crypto_pwhash","sodium_crypto_pwhash_str","sodium_crypto_aead_xchacha20poly1305_ietf_encrypt","sem_get","sem_acquire","sem_remove"] as $function) { if (!function_exists($function)) $missing[]=$function."_enabled"; }
 if ($missing) { fwrite(STDERR,"Served PHP configuration missing: ".implode(", ",$missing).PHP_EOL); exit(1); }
-' || { log "Review the named PHP $version/$sapi security or extension prerequisite; update this handler through trusted vendor packages. No module activation has started."; return 1; }
+' "$policy" || { log "The simulated PHP configuration check failed. Review the named requirement in the PHP $version/$sapi configuration serving this PBX. For disabled functions, use a PBX handler that permits the listed operations. No module activation has started."; return 1; }
   done <<<"$SERVED_PHP_PROFILES"
 }
 
@@ -9060,8 +9628,8 @@ verify_tgz() {
       log 'The release archive does not match the explicitly trusted SLS_MASS_NOTIFY_SHA256.'
       return 1
     fi
-  elif [ "$requested_basename" = "slsmassnotifyserver-0.2.0-beta.tgz" ] && [ "$actual_sha" != "$EXPECTED_TGZ_SHA256" ]; then
-    log "$TGZ does not match the current slsmassnotifyserver-0.2.0-beta package."
+  elif [ "$requested_basename" = "slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz" ] && [ "$actual_sha" != "$EXPECTED_TGZ_SHA256" ]; then
+    log "$TGZ does not match the current slsmassnotifyserver-${INSTALLER_RELEASE_VERSION} package."
     log "Expected SHA256: $EXPECTED_TGZ_SHA256"
     log "Actual SHA256:   $actual_sha"
     log "Remove the stale local TGZ or install with SLS_MASS_NOTIFY_TGZ_URL so the current release is downloaded."
@@ -9075,7 +9643,7 @@ verify_tgz() {
     [ -n "$SHA256" ] || { log 'A local/offline TGZ requires an explicit trusted SLS_MASS_NOTIFY_SHA256.'; return 1; }
     verify_publisher_release || return 1
   fi
-  TGZ_PATH="$TGZ" MODULE_NAME="$MODULE" python3 -I - <<'PY'
+  TGZ_PATH="$TGZ" MODULE_NAME="$MODULE" MODULE_VERSION="$INSTALLER_RELEASE_VERSION" python3 -I - <<'PY'
 import os
 import pathlib
 import tarfile
@@ -9130,8 +9698,8 @@ with tarfile.open(archive, "r:gz") as handle:
     version = root.findall("version")
     if len(rawname) != 1 or (rawname[0].text or "").strip() != module:
         raise SystemExit("module.xml rawname does not match the requested module")
-    if len(version) != 1 or (version[0].text or "").strip() != "0.2.0-beta":
-        raise SystemExit("module.xml does not contain the expected 0.2.0-beta version")
+    if len(version) != 1 or (version[0].text or "").strip() != os.environ["MODULE_VERSION"]:
+        raise SystemExit("module.xml does not contain the authenticated installer version")
 PY
 }
 
@@ -9144,7 +9712,7 @@ verify_publisher_release() {
     copy_private_release_asset "${SLS_MASS_NOTIFY_MANIFEST:-${OFFLINE_ASSET_DIR}/release-manifest.json}" "$DOWNLOAD_DIR/release-manifest.json" 16384 || return 1
     copy_private_release_asset "${SLS_MASS_NOTIFY_MANIFEST_SIGNATURE:-${OFFLINE_ASSET_DIR}/release-manifest.sig}" "$DOWNLOAD_DIR/release-manifest.sig" 64 || return 1
   fi
-  SLS_RELEASE_DIRECTORY="$DOWNLOAD_DIR" SLS_RELEASE_URL="$URL" SLS_RELEASE_TGZ="$TGZ" SLS_RELEASE_INSTALLER="$INSTALLER_SOURCE_PATH" /usr/bin/python3 -I - <<'PY'
+  CANDIDATE_RELEASE_VERSION="$(SLS_EXPECTED_VERSION="$INSTALLER_RELEASE_VERSION" SLS_RELEASE_DIRECTORY="$DOWNLOAD_DIR" SLS_RELEASE_URL="$URL" SLS_RELEASE_TGZ="$TGZ" SLS_RELEASE_INSTALLER="$INSTALLER_SOURCE_PATH" /usr/bin/python3 -I - <<'PY'
 import hashlib
 import json
 import os
@@ -9164,7 +9732,7 @@ if match and match.group(1).startswith('V') and match.group(1) != 'V0.1.9-beta':
 reserved_alias = url == 'https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/download/release-0.1.9-beta/slsmassnotifyserver-0.1.9-beta.tgz'
 if url and not (match or reserved_alias):
     raise SystemExit('Use a signed GitHub release URL or a signed offline package.')
-release_tag, version, package = match.groups() if match else (('release-0.1.9-beta', '0.1.9-beta', 'slsmassnotifyserver-0.1.9-beta.tgz') if reserved_alias else ('v0.2.0-beta', '0.2.0-beta', 'slsmassnotifyserver-0.2.0-beta.tgz'))
+release_tag, version, package = match.groups() if match else (('release-0.1.9-beta', '0.1.9-beta', 'slsmassnotifyserver-0.1.9-beta.tgz') if reserved_alias else ('v'+os.environ['SLS_EXPECTED_VERSION'], os.environ['SLS_EXPECTED_VERSION'], 'slsmassnotifyserver-'+os.environ['SLS_EXPECTED_VERSION']+'.tgz'))
 public_key = b'-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAFMDOgOaBGcaI8d+v0w/NX4RbwGlBsoktNc2V2F8UkUQ=\n-----END PUBLIC KEY-----\n'
 
 def unique(pairs):
@@ -9310,8 +9878,11 @@ try:
                 raise ValueError('Signed release artifact mismatch: ' + field)
 except Exception as error:
     raise SystemExit('Publisher verification failed before activation: ' + str(error))
-print('Publisher signature and installer/package hashes verified.')
+print(manifest['version'])
 PY
+)" || return 1
+  [[ "$CANDIDATE_RELEASE_VERSION" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){2}(-beta)?$ ]] || return 1
+  log 'Publisher signature and installer/package hashes verified.'
 }
 
 prepare_settings_lock() {
@@ -9403,234 +9974,176 @@ acquire_settings_coordination() {
   fi
 }
 
-safe_config_snapshot() {
-  source_path="$1"
-  snapshot_path="$2"
-  CONFIG_SOURCE_PATH="$source_path" CONFIG_SNAPSHOT_PATH="$snapshot_path" /usr/bin/python3 -I - <<'PY'
-import hashlib
-import os
-import stat
-
-source_path = os.environ["CONFIG_SOURCE_PATH"]
-snapshot_path = os.environ["CONFIG_SNAPSHOT_PATH"]
-limit = 16 * 1024 * 1024
-
-def open_regular(path, flags):
-    parts = [part for part in path.split("/") if part]
-    if not path.startswith("/") or not parts or "\x00" in path:
-        raise RuntimeError("invalid path")
-    directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    parent_fd = os.open("/", directory_flags)
-    try:
-        for component in parts[:-1]:
-            next_fd = os.open(component, directory_flags, dir_fd=parent_fd)
-            os.close(parent_fd)
-            parent_fd = next_fd
-        file_fd = os.open(parts[-1], flags | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
-    finally:
-        os.close(parent_fd)
-    if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-        os.close(file_fd)
-        raise RuntimeError("protected config is not a regular file")
-    return file_fd
-
-source_fd = open_regular(source_path, os.O_RDONLY)
-source_before = os.fstat(source_fd)
-if source_before.st_nlink != 1 or source_before.st_size > limit:
-    os.close(source_fd)
-    raise RuntimeError("protected config is linked or exceeds the size limit")
-snapshot_fd = open_regular(snapshot_path, os.O_WRONLY)
-snapshot_before = os.fstat(snapshot_fd)
-if snapshot_before.st_uid != 0 or snapshot_before.st_nlink != 1 or snapshot_before.st_mode & 0o077:
-    os.close(snapshot_fd)
-    os.close(source_fd)
-    raise RuntimeError("config snapshot is not a private root-owned file")
-os.ftruncate(snapshot_fd, 0)
-digest = hashlib.sha256()
-total = 0
-try:
-    while True:
-        chunk = os.read(source_fd, 1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit:
-            raise RuntimeError("protected config exceeds the size limit")
-        digest.update(chunk)
-        view = memoryview(chunk)
-        while view:
-            written = os.write(snapshot_fd, view)
-            if written <= 0:
-                raise RuntimeError("config snapshot write made no progress")
-            view = view[written:]
-    source_after = os.fstat(source_fd)
-    stable = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
-    if total != source_before.st_size or stable(source_before) != stable(source_after):
-        raise RuntimeError("protected config changed during snapshot")
-    os.fsync(snapshot_fd)
-finally:
-    os.close(snapshot_fd)
-    os.close(source_fd)
-print(digest.hexdigest())
-PY
-}
-
-safe_config_hash() {
-  CONFIG_SOURCE_PATH="$1" /usr/bin/python3 -I - <<'PY'
-import hashlib
-import os
-import stat
-
-path = os.environ["CONFIG_SOURCE_PATH"]
-parts = [part for part in path.split("/") if part]
-if not path.startswith("/") or not parts or "\x00" in path:
-    raise SystemExit(2)
-directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-parent_fd = os.open("/", directory_flags)
-try:
-    for component in parts[:-1]:
-        next_fd = os.open(component, directory_flags, dir_fd=parent_fd)
-        os.close(parent_fd)
-        parent_fd = next_fd
-    file_fd = os.open(parts[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
-finally:
-    os.close(parent_fd)
-try:
-    metadata = os.fstat(file_fd)
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 16 * 1024 * 1024:
-        raise SystemExit(3)
-    digest = hashlib.sha256()
-    total = 0
-    while True:
-        chunk = os.read(file_fd, 1024 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > 16 * 1024 * 1024:
-            raise SystemExit(3)
-        digest.update(chunk)
-    after = os.fstat(file_fd)
-    stable = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
-    if total != metadata.st_size or stable(metadata) != stable(after):
-        raise SystemExit(4)
-finally:
-    os.close(file_fd)
-print(digest.hexdigest())
-PY
-}
-
-safe_config_restore() {
-  snapshot_path="$1"
-  destination_path="$2"
-  CONFIG_SNAPSHOT_PATH="$snapshot_path" CONFIG_DESTINATION_PATH="$destination_path" /usr/bin/python3 -I - <<'PY'
+safe_config_io() {
+  /usr/bin/python3 -I - "$@" <<'PY'
+import ctypes
 import hashlib
 import os
 import pwd
 import secrets
+import select
 import stat
+import sys
+from contextlib import ExitStack
 
-source_path = os.environ["CONFIG_SNAPSHOT_PATH"]
-destination_path = os.environ["CONFIG_DESTINATION_PATH"]
-limit = 16 * 1024 * 1024
-directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-file_nofollow = os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+LIMIT = 16 * 1024 * 1024
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE = os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
 
-def open_parent(path):
+
+def parent(path, stack):
     parts = [part for part in path.split("/") if part]
-    if not path.startswith("/") or not parts or "\x00" in path:
-        raise RuntimeError("invalid path")
-    parent_fd = os.open("/", directory_flags)
+    if not path.startswith("/") or not parts or any(part in (".", "..") for part in parts):
+        raise ValueError("invalid protected configuration path")
+    directory = os.open("/", DIRECTORY)
     for component in parts[:-1]:
-        next_fd = os.open(component, directory_flags, dir_fd=parent_fd)
-        os.close(parent_fd)
-        parent_fd = next_fd
-    return parent_fd, parts[-1]
+        try:
+            child = os.open(component, DIRECTORY, dir_fd=directory)
+        finally:
+            os.close(directory)
+        directory = child
+    stack.callback(os.close, directory)
+    return directory, parts[-1]
 
-source_parent_fd, source_name = open_parent(source_path)
-try:
-    source_fd = os.open(source_name, os.O_RDONLY | os.O_NONBLOCK | file_nofollow, dir_fd=source_parent_fd)
-finally:
-    os.close(source_parent_fd)
-source_before = os.fstat(source_fd)
-if (not stat.S_ISREG(source_before.st_mode) or source_before.st_nlink != 1
-        or source_before.st_uid != 0 or source_before.st_mode & 0o077 or source_before.st_size > limit):
-    os.close(source_fd)
-    raise SystemExit("config snapshot is not a bounded, private root-owned regular file")
 
-destination_parent_fd, destination_name = open_parent(destination_path)
-temporary_name = ".mass-notifications.config.restore." + secrets.token_hex(8)
-temporary_fd = -1
-try:
-    temporary_fd = os.open(
-        temporary_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | file_nofollow,
-        0o600,
-        dir_fd=destination_parent_fd,
-    )
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def change_watch(fd, stack):
+    # A pinned Linux inode can change twice within one filesystem clock tick.
+    # Watch modifications, attribute changes, writable close, deletion and move.
+    try:
+        libc = ctypes.CDLL(None)
+        descriptor = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if descriptor >= 0:
+            stack.callback(os.close, descriptor)
+            if libc.inotify_add_watch(descriptor, os.fsencode("/proc/self/fd/" + str(fd)), 0xC0E) >= 0:
+                watch = select.poll()
+                watch.register(descriptor, select.POLLIN)
+                return watch
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def copy_digest(source, target=None):
     total = 0
     digest = hashlib.sha256()
     while True:
-        chunk = os.read(source_fd, 1024 * 1024)
+        chunk = os.read(source, min(1024 * 1024, LIMIT - total + 1))
         if not chunk:
-            break
+            return digest.digest(), total
         total += len(chunk)
-        if total > limit:
-            raise RuntimeError("config snapshot exceeds the size limit")
+        if total > LIMIT:
+            raise ValueError("protected configuration exceeds the size limit")
         digest.update(chunk)
-        view = memoryview(chunk)
-        while view:
-            written = os.write(temporary_fd, view)
-            if written <= 0:
-                raise RuntimeError("config restore write made no progress")
-            view = view[written:]
-    source_after = os.fstat(source_fd)
-    stable = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
-    if total != source_before.st_size or stable(source_before) != stable(source_after):
-        raise RuntimeError("config snapshot changed during restoration")
-    account = pwd.getpwnam("asterisk")
-    os.fchmod(temporary_fd, 0o640)
-    os.fchown(temporary_fd, account.pw_uid, account.pw_gid)
-    os.fsync(temporary_fd)
-    os.close(temporary_fd)
-    temporary_fd = -1
-    os.replace(temporary_name, destination_name, src_dir_fd=destination_parent_fd, dst_dir_fd=destination_parent_fd)
-    os.fsync(destination_parent_fd)
-    restored_fd = os.open(destination_name, os.O_RDONLY | os.O_NONBLOCK | file_nofollow, dir_fd=destination_parent_fd)
-    try:
-        metadata = os.fstat(restored_fd)
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or stat.S_IMODE(metadata.st_mode) != 0o640
-            or metadata.st_uid != account.pw_uid
-            or metadata.st_gid != account.pw_gid
-        ):
-            raise RuntimeError("restored config metadata is invalid")
-        restored = hashlib.sha256()
-        restored_total = 0
-        while True:
-            chunk = os.read(restored_fd, 1024 * 1024)
-            if not chunk:
-                break
-            restored_total += len(chunk)
-            if restored_total > limit:
-                raise RuntimeError("restored config exceeds the size limit")
-            restored.update(chunk)
-        if restored_total != total or stable(metadata) != stable(os.fstat(restored_fd)):
-            raise RuntimeError("restored config changed during verification")
-        if restored.digest() != digest.digest():
-            raise RuntimeError("restored config digest mismatch")
-    finally:
-        os.close(restored_fd)
-finally:
-    if temporary_fd >= 0:
-        os.close(temporary_fd)
-    try:
-        os.unlink(temporary_name, dir_fd=destination_parent_fd)
-    except FileNotFoundError:
-        pass
-    os.close(destination_parent_fd)
-    os.close(source_fd)
+        if target is not None:
+            view = memoryview(chunk)
+            while view:
+                count = os.write(target, view)
+                if count <= 0:
+                    raise OSError("protected configuration write made no progress")
+                view = view[count:]
+
+
+def read_checked(directory, name, stack, target=None, *, private=False, installed=None):
+    fd = os.open(name, FILE | os.O_RDONLY, dir_fd=directory)
+    stack.callback(os.close, fd)
+    watch = change_watch(fd, stack)
+    before = os.fstat(fd)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > LIMIT:
+        raise ValueError("protected configuration must be a bounded, singly linked regular file")
+    if private and (before.st_uid != 0 or before.st_mode & 0o077):
+        raise ValueError("config snapshot must be private and root-owned")
+    if installed and (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode)) != installed:
+        raise ValueError("restored configuration metadata differs")
+    if target is not None and os.path.samestat(before, os.fstat(target)):
+        raise ValueError("configuration source and destination must be distinct")
+    if target is not None:
+        os.ftruncate(target, 0)
+    digest, total = copy_digest(fd, target)
+    if watch is None:
+        # Without local event reporting, independently reread the pinned inode.
+        # The caller still holds its configuration mutex and compares any known digest.
+        os.lseek(fd, 0, os.SEEK_SET)
+        if copy_digest(fd) != (digest, total):
+            raise ValueError("protected configuration changed between reads")
+    def verify():
+        if (total != before.st_size or identity(os.fstat(fd)) != identity(before)
+                or identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != identity(before)
+                or (watch is not None and watch.poll(0))):
+            raise ValueError("protected configuration changed during the read")
+    verify()
+    return digest, verify
+
+
+def main(mode, source, destination=None):
+    with ExitStack() as stack:
+        directory, name = parent(source, stack)
+        if mode == "hash":
+            digest, _ = read_checked(directory, name, stack)
+            print(digest.hex())
+            return
+        out_dir, out_name = parent(destination, stack)
+        if mode == "snapshot":
+            out = os.open(out_name, FILE | os.O_WRONLY, dir_fd=out_dir)
+            stack.callback(os.close, out)
+            info = os.fstat(out)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise ValueError("config snapshot must be a private root-owned regular file")
+            digest, verify = read_checked(directory, name, stack, out)
+            os.fsync(out)
+            if not os.path.samestat(info, os.stat(out_name, dir_fd=out_dir, follow_symlinks=False)):
+                raise ValueError("config snapshot path changed")
+            verify()
+            print(digest.hex())
+            return
+        if mode != "restore":
+            raise ValueError("unknown protected configuration operation")
+        account = pwd.getpwnam("asterisk")
+        temporary = ".mass-notifications.config.restore." + secrets.token_hex(8)
+        out = os.open(temporary, FILE | os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=out_dir)
+        stack.callback(os.close, out)
+        try:
+            digest, verify = read_checked(directory, name, stack, out, private=True)
+            os.fchown(out, account.pw_uid, account.pw_gid)
+            os.fchmod(out, 0o640)
+            os.fsync(out)
+            verify()
+            os.replace(temporary, out_name, src_dir_fd=out_dir, dst_dir_fd=out_dir)
+            os.fsync(out_dir)
+            restored, _ = read_checked(out_dir, out_name, stack, installed=(account.pw_uid, account.pw_gid, 0o640))
+            if restored != digest:
+                raise ValueError("restored configuration digest mismatch")
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=out_dir)
+            except FileNotFoundError:
+                pass
+
+
+try:
+    main(*sys.argv[1:])
+except (OSError, ValueError) as error:
+    # Paths and file contents may identify a customer. Only our own messages are safe.
+    detail = str(error) if isinstance(error, ValueError) else "protected configuration I/O failed"
+    sys.exit(detail)
 PY
+}
+
+safe_config_snapshot() {
+  safe_config_io snapshot "$1" "$2"
+}
+
+safe_config_hash() {
+  safe_config_io hash "$1"
+}
+
+safe_config_restore() {
+  safe_config_io restore "$1" "$2"
 }
 
 snapshot_pending_config() {
@@ -9788,9 +10301,10 @@ apply_factory_branding_defaults() {
 
 validate_preserved_config_prerequisites() {
   [ -n "$CONFIG_HASH_BEFORE" ] || return 0
-  if ! CONFIG_PATH="$CONFIG_SNAPSHOT" /usr/bin/php -r '
+  [ -n "$STAGING_DIR" ] || { log 'The authenticated config reader stage is unavailable.'; return 1; }
+  if ! CONFIG_PATH="$CONFIG_SNAPSHOT" SLS_CONFIG_CRYPTO_PHP="$STAGING_DIR/$MODULE/api/sls-mass-notify/config-crypto.php" /usr/bin/php -r '
 $path = getenv("CONFIG_PATH");
-require_once (getenv("SLS_CONFIG_CRYPTO_PHP") ?: "/usr/local/bin/sls_mass_notify/sls_config_crypto.php");
+require_once (string)getenv("SLS_CONFIG_CRYPTO_PHP");
 $settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents($path));
 if (!is_array($settings)) {
     exit(1);
@@ -10002,13 +10516,13 @@ for name, digest in expected.items():
             + '. Preserve the package and use its matching verified installer; no PHP checks were bypassed.') from None
 PYPHP_COMPATIBILITY
   fi
-  while IFS= read -r -d '' script; do
+  find "$source_root" -type f -name '*.php' -print0 | while IFS= read -r -d '' script; do
     if [ "$php_version_id" -lt 80500 ] && [ "$script" = "$source_root/passkey-libs/vendor/symfony/polyfill-uuid/bootstrap85.php" ]; then continue; fi
     /usr/bin/php -n -l "$script" >/dev/null || {
       log "The staged module contains an invalid PHP file: $script"
       return 1
     }
-  done < <(find "$source_root" -type f -name '*.php' -print0)
+  done || { log 'The staged PHP inventory or its syntax check failed.'; return 1; }
 }
 
 stage_module_directory() {
@@ -10044,18 +10558,18 @@ stage_module_directory() {
     return 1
   fi
   lint_staged_module_php "$STAGING_DIR/$MODULE" || return 1
-  while IFS= read -r script; do
+  find "$STAGING_DIR/$MODULE" -type f -name '*.sh' -print0 | while IFS= read -r -d '' script; do
     bash -n "$script" || {
       log "The staged module contains an invalid shell script: $script"
       return 1
     }
-  done < <(find "$STAGING_DIR/$MODULE" -type f -name '*.sh' -print)
-  while IFS= read -r script; do
+  done || { log 'The staged shell inventory or its syntax check failed.'; return 1; }
+  find "$STAGING_DIR/$MODULE" -type f -name '*.py' -print0 | while IFS= read -r -d '' script; do
     python3 -I -c 'import pathlib,sys; compile(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), sys.argv[1], "exec")' "$script" || {
       log "The staged module contains an invalid Python script: $script"
       return 1
     }
-  done < <(find "$STAGING_DIR/$MODULE" -type f -name '*.py' -print)
+  done || { log 'The staged Python inventory or its syntax check failed.'; return 1; }
 }
 
 create_module_recovery_directory() {
@@ -10240,15 +10754,16 @@ sync_module_version() {
 }
 
 module_registered_at_expected_version() {
+  [ -n "$CANDIDATE_RELEASE_VERSION" ] || return 1
   SLS_MASS_NOTIFY_MODULE="$MODULE" php -r '
 require "/etc/freepbx.conf";
 $module = getenv("SLS_MASS_NOTIFY_MODULE") ?: "slsmassnotifyserver";
 $stmt = \FreePBX::Database()->prepare("SELECT version, enabled FROM modules WHERE modulename = ?");
 $stmt->execute([$module]);
 $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
-exit(count($rows) === 1 && ($rows[0]["version"] ?? null) === "0.2.0-beta"
+exit(count($rows) === 1 && ($rows[0]["version"] ?? null) === $argv[1]
     && in_array($rows[0]["enabled"] ?? null, [1, "1"], true) ? 0 : 1);
-' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+' "$CANDIDATE_RELEASE_VERSION" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
 }
 
 install_native_module() {
@@ -10427,11 +10942,13 @@ verify_runtime_shell_syntax() {
 }
 
 verify_announcement_worker_health() {
-  local runtime_dir="${1:-/usr/local/bin/sls_mass_notify}"
-  /usr/bin/php -l "$runtime_dir/sls_announcement_jobs.php" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return $?
-  /usr/bin/php -l "$runtime_dir/sls_mass_notify_announcement_worker.php" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return $?
+  local runtime_dir="${1:-/usr/local/bin/sls_mass_notify}" mode="${2:-record}"
+  local -a health_options=(--health-check)
+  case "$mode" in record) health_options+=(--record-health) ;; observe) ;; *) return 2 ;; esac
+  /usr/bin/php -n -l "$runtime_dir/sls_announcement_jobs.php" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return $?
+  /usr/bin/php -n -l "$runtime_dir/sls_mass_notify_announcement_worker.php" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return $?
   sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 45 \
-    /usr/bin/php "$runtime_dir/sls_mass_notify_announcement_worker.php" --health-check --record-health >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+    /usr/bin/php "$runtime_dir/sls_mass_notify_announcement_worker.php" "${health_options[@]}" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
 }
 
 ensure_piper_runtime() {
@@ -10479,7 +10996,8 @@ repair_runtime_permissions() {
 }
 
 secure_central_config() {
-  if ! CONFIG_PATH="$CONFIG_FILE" /usr/bin/python3 -I - <<'PY'
+  case "${1:-secure}" in secure|observe) ;; *) return 2 ;; esac
+  if ! SLS_CONFIG_METADATA_MODE="${1:-secure}" CONFIG_PATH="$CONFIG_FILE" /usr/bin/python3 -I - <<'PY'
 import os
 import pwd
 import stat
@@ -10503,8 +11021,9 @@ try:
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
         raise SystemExit(3)
     account = pwd.getpwnam("asterisk")
-    os.fchmod(file_fd, 0o640)
-    os.fchown(file_fd, account.pw_uid, account.pw_gid)
+    if os.environ.get("SLS_CONFIG_METADATA_MODE", "secure") == "secure":
+        os.fchmod(file_fd, 0o640)
+        os.fchown(file_fd, account.pw_uid, account.pw_gid)
     verified = os.fstat(file_fd)
     if stat.S_IMODE(verified.st_mode) != 0o640 or verified.st_uid != account.pw_uid or verified.st_gid != account.pw_gid:
         raise SystemExit(4)
@@ -10537,7 +11056,8 @@ PY
 }
 
 verify_ami_with_repair() (
-  local attempt probe_dir
+  local attempt probe_dir mode="${1:-repair}"
+  case "$mode" in repair|observe) ;; *) return 2 ;; esac
   probe_dir="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-ami-check.XXXXXX")" || {
     log "Unable to create private AMI verification storage. Check free space and /tmp permissions."
     return 1
@@ -10551,10 +11071,14 @@ verify_ami_with_repair() (
         return 0
       fi
     fi
+    if [ "$mode" = observe ]; then
+      log "SLL AMI authorization or readiness changed after activation. Review the loopback manager account and active Asterisk service."
+      return 1
+    fi
     cat "$probe_dir/health.err" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>/dev/null || true
     log "SLL AMI health check attempt $attempt failed; rebuilding the loopback manager integration."
-    refresh_module_install >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || true
-    asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || true
+    refresh_module_install >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: AMI integration refresh failed. A successful authenticated AMI check is required."
+    asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk manager reload failed. The authenticated AMI check will determine readiness."
     sleep 2
   done
   log "SLL AMI authentication, contact/NOTIFY discovery, or caller-ready paging authorization failed after automatic repair. See $LOG_FILE."
@@ -10645,7 +11169,7 @@ verify_local_api_route() (
     return 1
   }
   trap 'rm -f -- "$probe_dir/response.out"; rmdir -- "$probe_dir" 2>/dev/null || true' EXIT
-  code="$(local_web_probe "$path" "$probe_dir/response.out" "$expected_pattern" || true)"
+  code="$(local_web_probe "$path" "$probe_dir/response.out" "$expected_pattern" api || true)"
   if [[ ! "$code" =~ $expected_pattern ]]; then
     # A failed route may return a login page or PHP exception. Do not retain
     # that potentially sensitive response body in a shared temporary file.
@@ -10654,28 +11178,94 @@ verify_local_api_route() (
   fi
 )
 
-verify_served_php_runtime() (
-  local directory code
-  directory="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-served-php.XXXXXX")" || return 1
-  trap 'rm -f -- "$directory/response.json"; rmdir -- "$directory" 2>/dev/null || true' EXIT
-  code="$(local_web_probe '/api/sls-mass-notify/?sls_installer_runtime=1' "$directory/response.json" '^(200|503)$' || true)"
-  /usr/bin/python3 -I - "$directory/response.json" "$code" <<'PY'
+verify_served_php_runtime() {
+  local program report category details status
+  if ! capture_local_web_probe_authority; then
+    case "${INSTALL_ERROR_CATEGORY:-}" in apache_inventory_invalid) ;; *) INSTALL_ERROR_CATEGORY=apache_inventory_unavailable ;; esac
+    INSTALL_SOLUTION="Inspect the effective Apache configuration and listener inventory."
+    log "Served PHP verification failed ($INSTALL_ERROR_CATEGORY). $INSTALL_SOLUTION"
+    return 1
+  fi
+  if [ -z "${CANDIDATE_RELEASE_VERSION:-}" ] || ! program="$(authenticated_local_web_probe_program)"; then
+    INSTALL_ERROR_CATEGORY=apache_probe_identity_mismatch
+    INSTALL_SOLUTION="Verify the publisher-authenticated installer and candidate package are paired."
+    log "Served PHP verification requires the authenticated candidate version and probe helper. $INSTALL_SOLUTION"
+    return 1
+  fi
+  # Only bounded, explicitly formatted diagnostics from the runtime UID cross
+  # into the root log. Raw PHP exception messages, headers and bodies stay private.
+  if report="$(
+    sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/bin/php -d display_errors=0 -d log_errors=0 -r "$program"'
+$authority = []; $fallback = "apache_inventory_invalid";
+try {
+    require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+    $settings = SlsConfigCrypto::decode((string)file_get_contents("/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config"));
+    $vhosts = getenv("SLS_LOCAL_WEB_VHOST_DUMP"); $config = getenv("SLS_LOCAL_WEB_CONFIG_DUMP");
+    if (!is_string($vhosts) || !is_string($config) || $config === "") { throw new \RuntimeException(); }
+    $rows = SlsLocalWebProbe::responses($settings["public_pbx_host"] ?? "", "/api/sls-mass-notify/?sls_installer_runtime=1", [], 10, $vhosts, $config, $authority);
+    $result = SlsLocalWebProbe::servedRuntimeResult($rows, $argv[1]);
+    if (!$result["attempts"] && !empty($authority["category"]) && $authority["category"] !== "ok") { $result["category"] = $authority["category"]; }
+} catch (\Throwable $e) {
+    $result = ["category"=>$authority["category"] ?? $fallback,"ports"=>[],"statuses"=>[],"attempts"=>0,"conflicting"=>false,"elapsed_ms"=>0];
+    if ($result["category"] === "ok") { $result["category"] = $fallback; }
+}
+$result["candidate_count"] = $authority["candidate_count"] ?? 0;
+if (!$result["ports"]) { $result["ports"] = $authority["candidate_ports"] ?? []; }
+echo json_encode($result, JSON_THROW_ON_ERROR);
+' "$CANDIDATE_RELEASE_VERSION" 2>/dev/null | /usr/bin/python3 -I -c '
 import json, sys
-from pathlib import Path
+raw = sys.stdin.buffer.read(4097)
+if not raw: sys.exit(0)
+categories = {"ok", "apache_inventory_invalid", "apache_inventory_unavailable", "apache_no_qualified_route", "apache_rewrite_unqualified", "apache_hostname_mismatch",
+              "apache_listener_unreachable", "apache_probe_redirected", "apache_probe_forbidden", "apache_probe_not_found", "apache_probe_invalid_json",
+              "apache_probe_identity_mismatch", "apache_probe_runtime_failed", "apache_probe_version_mismatch", "apache_probe_timeout", "apache_probe_invalid_schema",
+              "apache_probe_response_limit", "apache_probe_http_error"}
 try:
-    result = json.loads(Path(sys.argv[1]).read_bytes())
-    assert result.get('probe') == 'sls_served_php_v1'
-    assert isinstance(result.get('missing'), list)
-except (OSError, ValueError, AssertionError):
-    raise SystemExit('The served PHP runtime probe did not reach SLL. Check the local virtual host, API route and PHP handler; CLI PHP alone is insufficient.')
-if result.get('ok') is not True or sys.argv[2] != '200':
-    missing = [name for name in result['missing'] if name in ('pdo_sqlite','curl','dom','mbstring','posix','openssl','sodium','php_8_2_or_newer','php_security_floor','exec_enabled','proc_open_enabled','posix_geteuid_enabled','posix_getpwnam_enabled','openssl_encrypt_enabled','openssl_decrypt_enabled','sodium_crypto_aead_xchacha20poly1305_ietf_encrypt_enabled','sodium_crypto_pwhash_str_enabled','sem_get_enabled','sem_acquire_enabled','sem_remove_enabled','web_runtime_must_run_as_asterisk')]
-    raise SystemExit('The PHP runtime serving Apache is missing: ' + ', '.join(missing) + '. Enable these for the active Apache/FPM PHP version and retry; installing CLI extensions alone does not repair another PHP handler.')
-if result.get('module_version') != '0.2.0-beta':
-    raise SystemExit('The web PHP handler is still serving another SLL release. Review Apache/PHP-FPM reload errors and draining requests, then retry; a CLI file check cannot verify cached web code.')
-print('Served PHP prerequisites verified through the local API route.')
-PY
-)
+    if len(raw)>4096: raise ValueError
+    d=json.loads(raw)
+    if type(d) is not dict or d["category"] not in categories or type(d["conflicting"]) is not bool: raise ValueError
+    def number(x,limit):
+        if type(x) is not int or not 0<=x<=limit: raise ValueError
+        return str(x)
+    def numbers(items,limit):
+        if type(items) is not list or len(items)>64: raise ValueError
+        return ",".join(number(i,limit) for i in items) or "none"
+    missing=d.get("missing",[])
+    allowed=set("pdo_sqlite curl dom mbstring posix openssl sodium web_runtime_must_run_as_asterisk php_8_2_or_newer php_security_floor".split())
+    allowed.update(name+"_enabled" for name in "exec proc_open posix_geteuid posix_getpwnam openssl_encrypt openssl_decrypt sodium_crypto_aead_xchacha20poly1305_ietf_encrypt sodium_crypto_pwhash_str sodium_crypto_pwhash fsync sem_get sem_acquire sem_remove".split())
+    if type(missing) is not list or len(missing)>len(allowed) or any(type(name) is not str or name not in allowed for name in missing): raise ValueError
+    print(d["category"], "missing="+(",".join(missing) or "none"), "ports="+numbers(d["ports"],65535), "http="+numbers(d["statuses"],599), "candidates="+number(d["candidate_count"],1024),
+          "attempts="+number(d["attempts"],256), "elapsed_ms="+number(d["elapsed_ms"],60000), "conflicting="+str(int(d["conflicting"])))
+except (KeyError, TypeError, ValueError, RecursionError): sys.exit(2)
+'
+  )"; then
+    if [ -z "$report" ]; then report="apache_probe_invalid_schema"; fi
+  else
+    status=$?
+    case "$status" in 124|137) report="apache_probe_timeout" ;; *) report="apache_probe_invalid_schema" ;; esac
+  fi
+  read -r category details <<<"$report"
+  if [ "$category" != ok ]; then
+    INSTALL_ERROR_CATEGORY="$category"
+    case "$category" in
+      apache_inventory_*|apache_no_qualified_route|apache_hostname_mismatch|apache_rewrite_unqualified)
+        INSTALL_SOLUTION="Review the effective admin virtual host, listener, server name, rewrites and SLL route in Apache." ;;
+      apache_listener_unreachable|apache_probe_timeout)
+        INSTALL_SOLUTION="Check the listed loopback listeners and the corresponding Apache or PHP worker health." ;;
+      apache_probe_redirected|apache_probe_forbidden|apache_probe_not_found)
+        INSTALL_SOLUTION="Review access, redirection and SLL API mapping on the listed admin listeners." ;;
+      apache_probe_runtime_failed)
+        INSTALL_SOLUTION="Review the listed prerequisites in the actual Apache PHP configuration or FPM pool and verify its runtime account." ;;
+      apache_probe_version_mismatch)
+        INSTALL_SOLUTION="Compare the served module and PHP opcode caches on all listed admin listeners against the authenticated release." ;;
+      *)
+        INSTALL_SOLUTION="Check the SLL API mapping and PHP error log on each listed admin listener." ;;
+    esac
+    log "Served PHP verification failed ($category). Expected sls_served_php_v1 for $CANDIDATE_RELEASE_VERSION. $details $INSTALL_SOLUTION"
+    return 1
+  fi
+  log "Served PHP prerequisites verified through the local API route for $CANDIDATE_RELEASE_VERSION. $details"
+}
 
 verify_dashboard_integration() {
   local source_section="/var/www/html/admin/modules/$MODULE/dashboard/sections/SlsMassNotifyAnnouncement.class.php"
@@ -10815,15 +11405,29 @@ PY
 }
 
 verify_desktop_transport() {
-  capture_local_web_probe_authority || return 1
-  local desktop_status=0
+  local SLS_VERIFY_WEB_EPOCH=1
+  if ! capture_local_web_probe_authority; then
+    log "Desktop transport verification failed: phase=authority cause=inventory_unavailable port=0 http=0 attempts=0"
+    return 1
+  fi
+  local desktop_status=0 desktop_detail
+  desktop_detail="$(set -o pipefail
   sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 60 /usr/bin/php -r '
-$path = "/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config";
-require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
-$settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents($path));
-if (!is_array($settings) || !function_exists("openssl_decrypt")) {
+ini_set("display_errors", "0");
+$desktopDiagnostic = static function (string $phase, string $cause, int $port, int $status, int $attempts): void {
+    printf("%s %s %d %d %d\n", $phase, $cause, $port, $status, $attempts);
+};
+$settingsFailure = static function (string $phase, string $cause) use ($desktopDiagnostic): never {
+    $desktopDiagnostic($phase, $cause, 0, 0, 0);
     exit(1);
-}
+};
+$path = "/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config";
+try {
+    require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+    $settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents($path));
+} catch (\Throwable $error) { $settingsFailure("config", "config_unavailable"); }
+if (!is_array($settings)) { $settingsFailure("config", "config_unavailable"); }
+if (!function_exists("openssl_decrypt")) { $settingsFailure("credentials", "credential_unavailable"); }
 $selected = null;
 foreach ((array)($settings["desktop_clients"] ?? []) as $client) {
     if (is_array($client) && !empty($client["enabled"])) {
@@ -10836,12 +11440,12 @@ if (!is_array($selected)) {
 }
 $key = base64_decode((string)($settings["desktop_auth_key"] ?? ""), true);
 if (!is_string($key) || strlen($key) !== 32) {
-    exit(1);
+    $settingsFailure("credentials", "credential_unavailable");
 }
 $encoded = (string)($selected["password_enc"] ?? "");
 $raw = strpos($encoded, "v1:") === 0 ? base64_decode(substr($encoded, 3), true) : false;
 if (!is_string($raw) || strlen($raw) < 29) {
-    exit(1);
+    $settingsFailure("credentials", "credential_unavailable");
 }
 $password = openssl_decrypt(
     substr($raw, 28),
@@ -10853,69 +11457,38 @@ $password = openssl_decrypt(
 );
 $username = (string)($selected["username"] ?? "");
 if (!is_string($password) || $password === "" || $username === "") {
-    exit(1);
+    $settingsFailure("credentials", "credential_unavailable");
 }
 require_once "/var/www/html/admin/modules/slsmassnotifyserver/LocalWebProbe.php";
-require_once "/var/www/html/admin/modules/slsmassnotifyserver/api/sls-mass-notify/security.php";
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/DesktopTransportProbe.php";
 $authorization = "Authorization: Basic " . base64_encode($username . ":" . $password);
-$pollingAdvertised = false;
-foreach (\FreePBX\modules\SlsLocalWebProbe::responses(
-    (string)($settings["public_pbx_host"] ?? ""),
-    "/api/sipnotify/desktop/stream?stream_seconds=1",
-    [$authorization, "Accept: text/event-stream"],
-    8
-) as $response) {
-    $headers = implode("\n", (array)$response["headers"]);
-    $body = (string)$response["body"];
-    if ((int)$response["status"] === 200
-        && stripos($headers, "Content-Type: text/event-stream") !== false
-        && strpos($body, "event: authenticated") !== false
-        && strpos($body, "\"transport\":\"live_sse\"") !== false) {
-        exit(0);
-    }
-    if ((int)$response["status"] !== 429 || stripos($headers, "Content-Type: application/json") === false) {
-        continue;
-    }
-    try { $reply = \SLS\MassNotify\ApiSecurity::jsonObject($body, false, 16); }
-    catch (\Throwable $error) { continue; }
-    $fallback = $reply["fallback"] ?? null;
-    if (($reply["ok"] ?? null) === false && ($reply["error"] ?? null) === "stream_capacity_reached"
-        && is_array($fallback) && ($fallback["transport"] ?? null) === "json_poll"
-        && ($fallback["path"] ?? null) === "/api/sipnotify/desktop"
-        && ($fallback["cursor_parameter"] ?? null) === "last_event_id"
-        && ($fallback["poll_interval_seconds"] ?? null) === 5) {
-        $pollingAdvertised = true;
-        break;
-    }
-}
-if (!$pollingAdvertised) { exit(1); }
-// The empty cursor establishes a live baseline without fetching old alerts.
-// Never send credentials to a response-supplied URL.
-foreach (\FreePBX\modules\SlsLocalWebProbe::responses(
-    (string)($settings["public_pbx_host"] ?? ""),
-    "/api/sipnotify/desktop?last_event_id=&limit=1",
-    [$authorization, "Accept: application/json"],
-    8
-) as $response) {
-    $headers = implode("\n", (array)$response["headers"]);
-    if ((int)$response["status"] !== 200 || stripos($headers, "Content-Type: application/json") === false
-        || !preg_match("/^Cache-Control:[^\\r\\n]*\\bno-store\\b/im", $headers)) { continue; }
-    try { $reply = \SLS\MassNotify\ApiSecurity::jsonObject((string)$response["body"], false, 16); }
-    catch (\Throwable $error) { continue; }
-    $identity = is_array($reply["client"] ?? null) ? ($reply["client"]["client_id"] ?? null) : null;
-    $cursor = $reply["last_event_id"] ?? null;
-    if (($reply["ok"] ?? null) === true && ($reply["transport"] ?? null) === "json_poll"
-        && ($reply["cursor_parameter"] ?? null) === "last_event_id"
-        && ($reply["poll_interval_seconds"] ?? null) === 5
-        && is_string($identity) && $identity !== "" && $identity === ($selected["client_id"] ?? null)
-        && ($reply["events"] ?? null) === [] && ($reply["count"] ?? null) === 0
-        && ($reply["has_more"] ?? null) === false && ($reply["limit"] ?? null) === 1
-        && is_string($cursor) && strlen($cursor) <= 2048 && preg_match("/^[^\\x00-\\x20\\x7f]+$/D", $cursor)) {
-        exit(4);
-    }
-}
-exit(1);
-' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || desktop_status=$?
+$responses = static fn(string $route, string $accept): iterable => \FreePBX\modules\SlsLocalWebProbe::responses(
+    (string)($settings["public_pbx_host"] ?? ""), $route, [$authorization, "Accept: " . $accept], 8
+);
+exit(\FreePBX\modules\SlsDesktopTransportProbe::verify($selected, $responses, $desktopDiagnostic));
+' 2>/dev/null | /usr/bin/python3 -I -c '
+# The service account can print arbitrary bytes. Bound memory and validate
+# the entire record before sending any data to the privileged installer log.
+import re, signal, sys
+signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))
+signal.alarm(65)  # A stray inherited write descriptor cannot hold the installer open.
+data = sys.stdin.buffer.read(129)
+if len(data) > 128:
+    while sys.stdin.buffer.read(65536):
+        pass
+    sys.exit(0)
+record = re.fullmatch(rb"(config|credentials|stream|poll) ([a-z_]{1,32}) ([0-9]{1,5}) ([0-9]{1,3}) ([0-9]{1,3})\n", data)
+if record:
+    phase, cause = (item.decode("ascii") for item in record.groups()[:2])
+    port, status, attempts = map(int, record.groups()[2:])
+    causes = {"config_unavailable","credential_unavailable","no_qualified_route","authority_changed",
+              "transport_unavailable","connect_failed","timeout","budget_exhausted","response_limit",
+              "redirected","unauthorized","forbidden","not_found","http_error","content_type_mismatch",
+              "handshake_missing","handshake_malformed","identity_mismatch","polling_mismatch",
+              "storage_unavailable","cache_policy_mismatch","invalid_json","fallback_unavailable","unexpected_payload"}
+    if cause in causes and port <= 65535 and (status == 0 or 100 <= status <= 599) and attempts <= 256:
+        print(f"phase={phase} cause={cause} port={port} http={status} attempts={attempts}")
+')" || desktop_status=$?
   if [ "$desktop_status" -eq 0 ]; then
     log "Desktop live SSE authentication handshake verified."
     return 0
@@ -10928,8 +11501,43 @@ exit(1);
     log "Desktop JSON polling authentication and live cursor baseline verified (stream capacity policy)."
     return 0
   fi
-  log "Desktop authenticated transport verification failed on the detected local Apache ports. On a custom port, the configured public PBX hostname must match that virtual host's ServerName or ServerAlias. Check that binding, Authorization-header forwarding, stream/polling policy, and $LOG_FILE."
+  case "$desktop_status" in
+    124|137) desktop_detail="phase=process cause=outer_deadline port=0 http=0 attempts=0" ;;
+    *) desktop_detail="${desktop_detail:-phase=process cause=probe_process_failed port=0 http=0 attempts=0}" ;;
+  esac
+  log "Desktop transport verification failed: $desktop_detail"
+  if [ "$desktop_status" -eq 6 ]; then
+    verification_operation desktop_rate_storage_unavailable "The Desktop API reported HTTP 503 while accessing its request counters. Check free space, inodes and permissions on the SLL data directory. Preserve existing ledgers and the protected installer log."
+    log "$INSTALL_SOLUTION"
+    return 1
+  fi
+  log "Review the reported phase, HTTP status and port in the protected installer log. Check that the administrative listener serves the Desktop API and forwards the Authorization header."
   return 1
+}
+
+snapshot_install_media() {
+  # Probe output lives under a web-writable tree. Open one stable, bounded
+  # descriptor as the producing UID before inspecting the image or its digest.
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 5 /usr/bin/python3 -I -c '
+import os, stat, sys
+name=sys.argv[1]
+try:
+    fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as source:
+        first=os.fstat(fd)
+        if (not stat.S_ISREG(first.st_mode) or first.st_uid!=os.geteuid()
+                or first.st_nlink!=1 or not 0<first.st_size<=262144):
+            raise ValueError
+        body=source.read(262145)
+        def identity(info):
+            return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+        if (len(body)!=first.st_size or identity(first)!=identity(os.fstat(fd))
+                or identity(first)!=identity(os.stat(name,follow_symlinks=False))):
+            raise ValueError
+    sys.stdout.buffer.write(body)
+except (OSError,ValueError):
+    sys.exit(1)
+' "$1"
 }
 
 verify_media_access() {
@@ -10949,6 +11557,7 @@ if (!$result["ok"]) { fwrite(STDERR, $result["message"] . "\n"); exit(1); }
 }
 
 verify_control_api_authentication() {
+  local SLS_VERIFY_WEB_EPOCH=1
   capture_local_web_probe_authority || return 1
   local control_status=0
   sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 60 /usr/bin/php -r '
@@ -11065,18 +11674,12 @@ ensure_local_signer() {
   protected_install_phase admit
 }
 
-sign_and_verify_touched_modules() {
+sign_touched_modules() {
   local signer="/usr/local/sbin/sign_sls_mass_notify_local_sig.sh"
   local module_name attempt signed
-  local -a modules_to_sign
-
   ensure_local_signer || exit 1
 
-  modules_to_sign=("$MODULE")
-  [ -d /var/www/html/admin/modules/dashboard ] && modules_to_sign+=("dashboard")
-  [ -d /var/www/html/admin/modules/framework ] && modules_to_sign+=("framework")
-
-  for module_name in "${modules_to_sign[@]}"; do
+  for module_name in "$MODULE" dashboard framework; do
     signed=0
     for attempt in 1 2; do
       if run_without_install_maintenance_lock sls_bounded_native_command 360 5 /usr/bin/timeout --signal=TERM --kill-after=5 360 "$signer" "$module_name" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
@@ -11092,6 +11695,12 @@ sign_and_verify_touched_modules() {
       exit 1
     }
 
+  done
+}
+
+verify_touched_module_signatures() {
+  local module_name
+  for module_name in "$MODULE" dashboard framework; do
     SLS_MASS_NOTIFY_MODULE="$module_name" php -r '
 require "/etc/freepbx.conf";
 $module = getenv("SLS_MASS_NOTIFY_MODULE");
@@ -11145,7 +11754,50 @@ PYMENU
 )" || return 1
   read -r before after <<< "$hashes" || return 1
   [ "$before" != "$after" ] || return 0
-  php -r 'require "/etc/freepbx.conf"; \FreePBX::Create()->Slsmassnotifyserver->retireLegacyFrameworkMenu($argv[1], $argv[2]);' "$before" "$after"
+  php -r '
+$complete = false;
+register_shutdown_function(static function () use (&$complete) {
+    if (!$complete) { exit(1); }
+});
+require "/etc/freepbx.conf";
+\FreePBX::Create()->Slsmassnotifyserver->retireLegacyFrameworkMenu($argv[1], $argv[2]);
+$complete = true;
+exit(0);
+' "$before" "$after"
+}
+
+verify_framework_menu_registration() {
+  local menu_status=0
+  php -r '
+$sllMenuStatus = 41;
+// FreePBX can terminate from its bootstrap or error handler before returning.
+// An early successful exit must not approve unverified native navigation.
+register_shutdown_function(static function () use (&$sllMenuStatus) {
+    if ($sllMenuStatus !== 0) { exit($sllMenuStatus); }
+});
+try {
+    require "/etc/freepbx.conf";
+    $sllMenuStatus = 42;
+    $sllModule = \FreePBX::Create()->Slsmassnotifyserver;
+    $sllMenuStatus = 43;
+    $sllModule->verifyFrameworkMenuRegistration();
+    $sllMenuStatus = 0;
+} catch (\FreePBX\modules\SlsFrameworkMenuDataException $error) {
+    $sllMenuStatus = 44;
+} catch (\Throwable $error) {
+    // Only the fixed stage reaches diagnostics. Local exceptions can contain secrets.
+}
+exit($sllMenuStatus);
+' >/dev/null 2>&1 || menu_status=$?
+  case "$menu_status" in
+    0) return 0 ;;
+    41) log "framework_menu_bootstrap_failed: FreePBX initialization stopped under the asterisk account. Check the native FreePBX and PHP logs." ;;
+    42) log "framework_menu_lookup_failed: FreePBX could not load the SLL module object. Check its native registration and readable module files." ;;
+    43) log "framework_menu_metadata_failed: The native menu metadata lookup stopped. Check the FreePBX module registry and database." ;;
+    44) log "framework_menu_data_failed: Required Mass Notify menu entries were missing or had an unexpected category. Check the active module metadata." ;;
+    *) log "framework_menu_execution_failed: The bounded native PHP menu verifier exited unexpectedly. Check PHP availability and native command health." ;;
+  esac
+  return 1
 }
 
 verify_install_cron() {
@@ -11159,16 +11811,21 @@ verify_install_cron() {
 }
 
 verify_install() {
+  local media_digest
+  verification_operation protected_runtime_verification_failed "Review the installed privileged generation, ownership and protected integration state."
   protected_install_phase verify
-  secure_central_config
+  secure_central_config observe
+  verification_operation runtime_signature_failed "Inspect the native FreePBX signature status for SLL, Dashboard and Framework."
+  verify_touched_module_signatures
+  verification_operation module_payload_failed "Compare the installed module and its promoted runtime with the signed package."
   verify_installed_payload_parity
+  verification_operation factory_defaults_failed "Review the initialized protected settings and preserved installation evidence."
   verify_fresh_install_defaults
-  sign_and_verify_touched_modules
+  verification_operation dashboard_integration_failed "Check the Dashboard module, announcement widget files and native hook registration."
   verify_dashboard_integration
-  php -r 'require "/etc/freepbx.conf"; \FreePBX::Create()->Slsmassnotifyserver->verifyFrameworkMenuRegistration();' || {
-    log "FreePBX could not verify the native Mass Notify menu registration."
-    exit 1
-  }
+  verification_operation framework_menu_failed "Review the enabled Framework and its native Mass Notify menu registration."
+  verify_framework_menu_registration || exit 1
+  verification_operation module_registry_failed "Check the FreePBX module registry and enabled state for SLL and its required modules."
   module_list="$(fwconsole ma list)"
   printf '%s\n' "$module_list" | grep -Ei 'slsmassnotifyserver|dashboard|framework|Module'
   module_enabled "$MODULE" || {
@@ -11181,6 +11838,7 @@ verify_install() {
         exit 1
       }
   done
+  verification_operation backup_enrollment_failed "Check the Backup module, native adapter and enrolled module-based backup jobs."
   if ! php -r '
 require "/etc/freepbx.conf";
 $freepbx = \FreePBX::Create();
@@ -11193,11 +11851,10 @@ if (!is_array($available) || !isset($available["slsmassnotifyserver"])) {
     fwrite(STDERR, "FreePBX did not discover the Mass Notify native backup adapter.\n");
     exit(2);
 }
-$enrollment = $freepbx->Slsmassnotifyserver->ensureFreePbxBackupEnrollment();
 $health = $freepbx->Slsmassnotifyserver->getFreePbxBackupHealth();
-$jobs = (int)($enrollment["jobs"] ?? 0);
-$enrolled = (int)($enrollment["enrolled"] ?? 0);
-if (empty($enrollment["success"]) || $jobs !== $enrolled || ($health["state"] ?? "") !== "ok") {
+$jobs = $health["jobs"] ?? null;
+$enrolled = $health["enrolled"] ?? null;
+if (!is_int($jobs) || $jobs < 0 || $jobs !== $enrolled || ($health["state"] ?? "") !== "ok") {
     fwrite(STDERR, "Mass Notify backup enrollment verification failed.\n");
     exit(3);
 }
@@ -11211,7 +11868,8 @@ exit(0);
     log "Native FreePBX backup integration verification failed. See $LOG_FILE."
     exit 1
   fi
-  ensure_required_asterisk_capabilities || {
+  verification_operation asterisk_capability_failed "Check the active Asterisk functions, applications and restart configuration."
+  ASTERISK_VERIFY_ONLY=1 ensure_required_asterisk_capabilities || {
     log "Required Asterisk paging capabilities disappeared after FreePBX reload."
     exit 1
   }
@@ -11219,6 +11877,7 @@ exit(0);
     log "Required Asterisk modules are not configured to survive an Asterisk restart."
     exit 1
   }
+  verification_operation dialplan_verification_failed "Inspect the active paging, auto-answer and playback contexts after FreePBX reload."
   audio_dialplan="$(asterisk -rx "dialplan show 1000@sls-alert-audio" 2>&1)"
   printf '%s\n' "$audio_dialplan"
   if ! printf '%s\n' "$audio_dialplan" | /usr/bin/python3 -I -c 'import sys; text=sys.stdin.read(); prefix="Page(${SLS_DIAL},b(sls-alert-autoanswer^s^1(${EXTEN}))A(${SLS_SAFE_SOUND})inq,"; sys.exit(0 if any(prefix+str(seconds)+")" in text for seconds in range(1,6)) else 1)'; then
@@ -11272,6 +11931,7 @@ exit(0);
     log "The SLL PJSIP auto-answer context is missing the Yealink Intercom Alert-Info policy."
     exit 1
   }
+  verification_operation spool_verification_failed "Check Asterisk call-file spool ownership, access and mount layout."
   command -v runuser >/dev/null 2>&1 || {
     log "runuser is required to verify Asterisk call-file spool access."
     exit 1
@@ -11292,6 +11952,7 @@ exit(0);
     log "Asterisk's temporary, outgoing, and test-result call-file directories are on different filesystems."
     exit 1
   fi
+  verification_operation recording_verification_failed "Check the System Recordings rows, source links and WAV format for the bundled tones."
   expected_sound_target="$DATA_DIR/sounds"
   for sound_link in \
     /var/lib/asterisk/sounds/SLS_Mass_Notifications_Plugin \
@@ -11367,6 +12028,7 @@ exit(0);
     log "Asterisk WAV file-format support is unavailable."
     exit 1
   }
+  verification_operation apache_integration_failed "Check the enabled SLL Apache configuration and route ownership."
   [ -f /etc/apache2/conf-available/sls-mass-notify.conf ] \
     && [ -e /etc/apache2/conf-enabled/sls-mass-notify.conf ] \
     && grep -Fq '<Directory /var/www/html/api/sipnotify>' /etc/apache2/conf-available/sls-mass-notify.conf \
@@ -11375,11 +12037,13 @@ exit(0);
       log "The SLL Apache integration is missing or is not enabled."
       exit 1
     }
+  verification_operation asterisk_capability_failed "Check the loaded SIP NOTIFY provider, manager action and installed templates."
   verify_asterisk_notify_readiness || exit 1
   grep -q "SLS Mass Notifications SIP NOTIFY Templates" /etc/asterisk/sip_notify_custom.conf || {
     log "Managed SIP NOTIFY templates were not installed in /etc/asterisk/sip_notify_custom.conf."
     exit 1
   }
+  verification_operation piper_runtime_failed "Check the Piper executable, ownership and approved speech environment."
   if [ ! -x /usr/local/bin/piper ]; then
     log "Piper wrapper was not created at /usr/local/bin/piper."
     exit 1
@@ -11397,6 +12061,7 @@ exit(0);
     log "Piper compatibility executable is missing at $DATA_DIR/piper/venv/bin/piper."
     exit 1
   }
+  verification_operation runtime_files_failed "Check promoted Python files and protected configuration validation."
   runtime_python_files=(
     /usr/local/bin/sls_mass_notify/sls_notify.py
     /usr/local/bin/sls_mass_notify/sls_live_paging_visual.py
@@ -11447,6 +12112,7 @@ exit(0);
     /usr/local/bin/sls_mass_notify/sls_release_trust.py
     /usr/local/bin/sls_mass_notify/sls_install_doctor.py
     /usr/local/bin/sls_mass_notify/sls_web_readiness.py
+    /usr/local/bin/sls_mass_notify/sls_apache_probe_inventory.py
     /usr/local/bin/sls_mass_notify/sls_update_status.py
     /usr/local/bin/sls_mass_notify/sls_atomic_json.py
     /usr/local/bin/sls_mass_notify/sls_install_transaction.py
@@ -11492,6 +12158,7 @@ PY
     log "Obsolete duplicate Python configuration still exists."
     exit 1
   }
+  verification_operation media_delivery_failed "Check the media directory, image renderer, qualified local route and configured access policy."
   media_probe="/var/www/html/sls_mass_notify/installer-render-check-$$.png"
   media_fetch="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-render-fetch.XXXXXX")"
   rm -f "$media_probe"
@@ -11502,14 +12169,22 @@ PY
     log "The asterisk service account could not render an alert image in the public media directory."
     exit 1
   fi
-  /usr/sbin/apache2ctl configtest >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+  /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/sbin/apache2ctl configtest >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
     rm -f "$media_probe" "$media_fetch"
     log "Apache configuration validation failed after integration was installed. See $LOG_FILE."
     exit 1
   }
   verify_media_access || { rm -f "$media_probe" "$media_fetch"; exit 1; }
-  media_code="$(local_web_probe "/sls_mass_notify/$(basename "$media_probe")" "$media_fetch" '^(200|403)$' || true)"
-  if [ "$media_code" = "200" ] && cmp -s "$media_probe" "$media_fetch"; then
+  if ! snapshot_install_media "$media_probe" >"$media_fetch"; then
+    rm -f "$media_probe" "$media_fetch"
+    log "The generated image was missing, changed, unsafe or larger than the bounded media probe."
+    exit 1
+  fi
+  media_digest="$(/usr/bin/sha256sum <"$media_fetch")" || { rm -f "$media_probe" "$media_fetch"; exit 1; }
+  media_identity="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 5 /usr/bin/identify \
+    -limit memory 16MiB -limit map 32MiB -limit disk 0 -format '%w %h %[bit-depth] %[colorspace] %[interlace]' png:- <"$media_fetch" 2>/dev/null)" || media_identity=""
+  media_code="$(local_web_probe "/sls_mass_notify/$(basename "$media_probe")" "$media_fetch" '^(200|403)$' media "${media_digest%% *}" || true)"
+  if [ "$media_code" = "200" ] && [ "$(/usr/bin/sha256sum <"$media_fetch")" = "$media_digest" ]; then
     :
   elif [ "$media_code" = "403" ] && /usr/bin/python3 -I - "$media_fetch" /usr/local/bin/sls_mass_notify/sls_config_crypto.py <<'PY'
 import json
@@ -11524,8 +12199,13 @@ path = Path(sys.argv[2])
 module = types.ModuleType('sls_config_crypto'); module.__file__ = str(path)
 exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
 config = module.read_config('/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config')
+try:
+    denial = json.loads(body)
+except (ValueError, RecursionError):
+    raise SystemExit(1)
 raise SystemExit(0 if config.get('media_access', {}).get('network_restricted') is True
-                 and json.loads(body).get('error') == 'media_network_denied' else 1)
+                 and isinstance(denial,dict) and denial.get('ok') is False
+                 and denial.get('error') == 'media_network_denied' else 1)
 PY
   then
     log 'Generated-media policy correctly blocks this local probe. Image bytes are validated locally; test image retrieval from an allowed device network.'
@@ -11534,7 +12214,6 @@ PY
     log "Public phone-image delivery check failed with HTTP $media_code."
     exit 1
   fi
-  media_identity="$(identify -format '%w %h %[bit-depth] %[colorspace] %[interlace]' "$media_probe" 2>/dev/null || true)"
   rm -f "$media_probe" "$media_fetch"
   case "$media_identity" in
     "480 272 8 sRGB None"|"480 272 8 RGB None") ;;
@@ -11544,11 +12223,14 @@ PY
       ;;
   esac
   log "Verifying Asterisk PJSIP contact inventory and SLL AMI authentication."
+  verification_operation ami_health_failed "Review the local manager user, privileges and PJSIP inventory."
   verify_pjsip_contact_inventory || exit 1
-  if ! verify_ami_with_repair; then
+  if ! verify_ami_with_repair observe; then
     exit 1
   fi
+  verification_operation collector_health_failed "Check the collector service, local AMI access and heartbeat."
   verify_phone_collector || exit 1
+  verification_operation endpoint_routes_failed "Check PJSIP endpoint discovery, NOTIFY capabilities and active paging routes."
   notify_capabilities="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-notify-capabilities.XXXXXX")"
   if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 15 /usr/bin/python3 /usr/local/bin/sls_mass_notify/sls_notify.py --notify-capabilities-json >"$notify_capabilities"; then
     rm -f "$notify_capabilities"
@@ -11642,6 +12324,7 @@ PY
   fi
   rm -f "$endpoint_inventory" "$endpoint_inventory_err"
   php -l /var/www/html/admin/modules/slsmassnotifyserver/Slsmassnotifyserver.class.php >/dev/null
+  verification_operation api_authentication_failed "Check the local Desktop and Control API routes, HTTP authorization and SSE credentials."
   verify_local_api_route /api/sipnotify/desktop '^(401|429)$' '401/429' 'Desktop notification API smoke test' || exit 1
   verify_local_api_route /api/sipnotify/desktop/stream '^(401|429)$' '401/429' 'Desktop live-stream API without credentials' || exit 1
   verify_control_api_authentication || exit 1
@@ -11658,6 +12341,7 @@ PY
     log "Piper executable is not owned by root:root."
     exit 1
   }
+  verification_operation scheduler_health_failed "Verify cron availability, native account schedules and worker permissions."
   systemctl is-active --quiet cron || {
     log "The cron scheduler stopped during installation."
     exit 1
@@ -11914,8 +12598,10 @@ main() {
   trap 'handle_install_signal INT 130' INT
   trap 'handle_install_signal HUP 129' HUP
   set_install_stage "hardware admission" "Provide the combined PBX/SLL CPU, RAM, persistent storage, and free-space requirements documented in README before retrying installation."
+  INSTALL_ERROR_CATEGORY="resource_admission_failed"
   preflight_hardware_requirements || exit $?
   set_install_stage "platform validation" "Confirm this is a healthy FreePBX 17 host with working database, Asterisk, fwconsole, package repositories, and local AMI access, then rerun the installer."
+  INSTALL_ERROR_CATEGORY="install_command_failed"
   require_freepbx
   preflight_native_dependency_versions || exit $?
   preflight_platform check
@@ -11926,18 +12612,28 @@ main() {
   verify_tgz
   stage_module_directory
   prepare_installer_bootstrap
-  INSTALL_ERROR_CATEGORY="php_security_preflight_failed"
+  set_install_stage "platform validation" "Review the local services and served PHP configuration before retrying the installer."
+  verification_operation php_security_preflight_failed "Check the PHP version and vendor security updates for each handler serving the PBX."
   verify_php_security_versions_before_mutation
-  INSTALL_ERROR_CATEGORY="freepbx_web_preflight_failed"
+  verification_operation freepbx_web_preflight_failed "Check the FreePBX administrative page on the qualified local listeners and the PHP handler named in the installer log."
+  preflight_local_web_authority || exit 1
   verify_freepbx_web_response
-  INSTALL_ERROR_CATEGORY="install_command_failed"
+  verification_operation native_prerequisite_failed "Check signed upstream Dashboard availability and FreePBX module prerequisites."
   bootstrap_missing_dashboard
+  INSTALL_ERROR_CATEGORY="install_command_failed"
   set_install_stage "publisher and stock approval" "Review the upgrade evidence directory printed in the log. Standard stock modules bootstrap from signed upstream packages; local differences require independently reviewed inventories. No maintenance changes occur before approval."
   prepare_authenticated_installer
   capture_install_resource_proof
   # Persist authenticated recovery evidence before even the bounded native
   # chown exclusion or legacy metadata repair can change protected state.
   begin_install_transaction
+  if [ -e "$UPGRADE_TRUST_DIR/staged-signature-review.json" ] || [ -L "$UPGRADE_TRUST_DIR/staged-signature-review.json" ]; then
+    verification_operation runtime_signature_failed "Preserve the interrupted local signing evidence. Check the local signing key, approved module inventory and competing signer before retrying."
+    [ "$AUTHENTICATED_INSTALLER_APPROVED" -eq 1 ] && [ -n "$INSTALL_TRANSACTION_DIR" ] || exit 1
+    run_logged /usr/bin/python3 -I "$TRUST_TOOL" --root "$TRUST_ROOT" recover-staged-signatures \
+      --web-root /var/www/html --review "$UPGRADE_TRUST_DIR/staged-signature-review.json" --apply || exit 1
+    INSTALL_ERROR_CATEGORY="install_command_failed"
+  fi
   set_install_stage "FreePBX ownership protection" "Review the FreePBX chown configuration conflict named in the log. Existing unrelated ownership rules are preserved."
   protect_freepbx_chown_permissions
   INSTALL_ERROR_CATEGORY="legacy_permission_recovery_failed"
@@ -11958,9 +12654,13 @@ main() {
   snapshot_config
   snapshot_pending_config
   validate_preserved_config_prerequisites
-  INSTALL_ERROR_CATEGORY="install_command_failed"
+  set_install_stage "hardware admission" "Review the staged resource check in the installer log. Correct the reported CPU, memory, filesystem capacity, inode or storage permissions issue before retrying."
+  INSTALL_ERROR_CATEGORY="resource_admission_failed"
   verify_staged_hardware_requirements
+  set_install_stage "configuration coordination" "Preserve the transaction directory and check that the authenticated configuration snapshots can be saved."
+  INSTALL_ERROR_CATEGORY="protected_config_validation_failed"
   retain_configuration_snapshots
+  INSTALL_ERROR_CATEGORY="install_command_failed"
   persist_install_transaction prepared
   commit_authenticated_installer
   set_install_stage "dependency installation" "Restore Debian package repository access and install the prerequisite named in the installer log, then rerun the installer. Approved system packages are retained after a module rollback."
@@ -12002,29 +12702,44 @@ main() {
   secure_central_config
   # Fresh installs need the collector running before FreePBX postReload
   # performs readiness checks. Install already wrote the loopback AMI user.
-  asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || true
+  asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk manager reload failed. Collector readiness and authenticated AMI verification must pass."
   protected_install_phase activate --apply
   refresh_served_php_workers
   SLS_MASS_NOTIFY_PRESERVE_PENDING=1 fwconsole reload
   verify_phone_collector
   protected_install_phase verify
-  asterisk -rx "module reload res_pjsip_notify.so" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || true
-  asterisk -rx "dialplan reload" || true
-  set_install_stage "post-install verification" "Review the failed verification in /tmp/slsmassnotifyserver-install.log, correct that PBX-specific prerequisite, and rerun the installer or Repair Installation."
-  verify_runtime_shell_syntax
+  asterisk -rx "module reload res_pjsip_notify.so" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk SIP NOTIFY reload failed. The active provider and manager action must pass verification."
+  asterisk -rx "dialplan reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk dialplan reload failed. The active SLL dialplan and endpoint routes must pass verification."
+  verification_operation ami_health_failed "Review the local manager account, privileges and active Asterisk service before retrying."
+  verify_ami_with_repair || exit 1
+  verification_operation runtime_signature_failed "Review the trusted module inventories and local signature verifier."
+  sign_touched_modules
+  verification_operation worker_health_record_failed "Review the initial announcement worker health publication."
   verify_announcement_worker_health
+  set_install_stage "post-install verification" "Review the failed verification in /tmp/slsmassnotifyserver-install.log, correct that PBX-specific prerequisite, and rerun the installer or Repair Installation."
+  verification_operation runtime_script_failed "Check the executable permissions and shell syntax of the promoted SLL scripts."
+  verify_runtime_shell_syntax
+  verification_operation worker_health_failed "Check the announcement worker PHP runtime, permitted service account and health record."
+  verify_announcement_worker_health /usr/local/bin/sls_mass_notify observe
+  verification_operation voice_verification_failed "Verify the required speech model files, checksums and synthesis runtime."
   verify_piper_voices
+  verification_operation served_php_verification_failed "Check the actual PHP handler, local API identity and reported web SAPI requirements."
   verify_served_php_runtime
+  verification_operation pbx_web_verification_failed "Check that FreePBX serves its expected administrative page on a qualified local listener."
+  preflight_local_web_authority active || exit 1
   verify_freepbx_web_response
+  verification_operation module_integration_failed "Review the specific FreePBX integration check in the protected installer log."
   verify_install
+  verification_operation timezone_verification_failed "Compare the confirmed IANA timezone with the effective system timezone."
   verify_confirmed_system_timezone
+  verification_operation active_config_integrity_failed "Preserve the live and pre-install active settings for comparison."
   verify_config_unchanged
+  verification_operation pending_config_integrity_failed "Preserve staged settings and compare them with the protected snapshot."
   verify_pending_config_unchanged
+  verification_operation retained_history_verification_failed "Review active notification work and retained phone history against the transaction baseline."
   verify_install_idle_history
+  # The EXIT guard rechecks protected settings and publishes the sole commit.
   INSTALL_COMMITTED=1
-  persist_install_transaction committed || { INSTALL_COMMITTED=0; exit 1; }
-  clear_install_failure
-  log "SLL Mass Notify Server install finished."
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

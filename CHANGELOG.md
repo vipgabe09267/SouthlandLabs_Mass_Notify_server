@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1-beta
+
+- Fixed an installer check that rejected Sangoma’s standard form-size rule on custom FreePBX admin ports. The installer now checks the admin route before activating SLL and verifies the running PHP site afterward.
+- Upgrades can recover an interrupted 0.2.0-beta Dashboard or Framework signing operation. A failed install records the step that stopped it.
+- Fixed backup and restore permissions on systems where FreePBX starts the job without the usual Asterisk service group.
+- Desktop client removal now confirms the name and username. Save and apply the change to revoke that enrollment. The installer also verifies authenticated polling on PHP-FPM sites that use it.
+- Desktop readiness checks now require app **1.0.15-beta** or later. Older clients can still receive alerts and appear as **Update required** in Help.
+
 ## 0.2.0-beta
 
 This release fixes FreePBX 17 installation, recovery and Apply Config issues, repeated delivery-inventory fault emails, and Weather zone saves. [Qualification results](docs/QUALIFICATION_MATRIX.md).

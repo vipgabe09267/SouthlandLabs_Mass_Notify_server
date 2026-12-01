@@ -529,7 +529,7 @@ try:
             progress = output.flush() or progress
         for output in outputs: progress = output.flush() or progress
         if draining and not pipes and not any(output.pending for output in outputs): break
-        if expired is not None and result is not None and not progress: break
+        # A transiently full caller pipe can still drain during the fixed TERM grace.
         if not progress: time.sleep(.01)
     cleanup = status != 0
 except (OSError, ValueError, RuntimeError):

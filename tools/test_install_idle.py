@@ -877,6 +877,26 @@ class Idle(unittest.TestCase):
                 with self.assertRaises(m.IdleError):self.check.inspect()
         self.process(['php','sls_mass_notify_announcement_worker.php','--health-check'])
         self.assertTrue(self.check.inspect()['ok'])
+
+    def test_initial_idle_baseline_waits_for_a_brief_enterprise_process(self):
+        self.process(['php','sls_mass_notify_cluster_worker.php','--status'])
+        def worker_finishes(_seconds):
+            (self.proc/'999999'/'cmdline').write_bytes(b'')
+        with mock.patch.object(m.time,'sleep',side_effect=worker_finishes) as delay:
+            result = self.check.inspect(repair_collector=True)
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['closed_phone_batches'], 1)
+        self.assertEqual(delay.call_count, 1)
+        self.process(['php','sls_mass_notify_cluster_worker.php','--watch'])
+        with mock.patch.object(m,'INITIAL_ENTERPRISE_WAIT',0.025):
+            with self.assertRaisesRegex(m.IdleError,'enterprise worker'):
+                self.check.inspect(repair_collector=True)
+        with mock.patch.object(m.time,'sleep',side_effect=AssertionError('Unexpected delay')):
+            with self.assertRaisesRegex(m.IdleError,'enterprise worker'):
+                self.check.inspect()
+            self.process(['php','sls_mass_notify_live_paging.php'])
+            with self.assertRaisesRegex(m.IdleError,'active'):
+                self.check.inspect(repair_collector=True)
     def test_enterprise_supervisors_and_response_helpers_stop_installation_without_killing_them(self):
         executions = [
             ['php', '/usr/local/bin/sls_mass_notify/sls_mass_notify_cluster_worker.php', mode]

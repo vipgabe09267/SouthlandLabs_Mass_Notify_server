@@ -101,9 +101,8 @@ class ApiStateStorageTests(unittest.TestCase):
         return (result.stdout if raw else json.loads(result.stdout)), result.stderr
 
     def rate(self, kind):
-        # Generic state-storage checks exercise the durable failed-password
-        # registry. Successful authenticated traffic intentionally uses a
-        # separate, non-durable availability shard.
+        # These checks exercise the failed-password registry. Authenticated
+        # traffic uses separate per-client shards with the same disk barriers.
         return ("desktop_auth_attempt_allowed('192.0.2.1','alice',false,1800000000)" if kind == 'desktop'
                 else "control_rate_allowed(['rate_limit_enabled'=>1,'rate_limit_per_minute'=>2],'192.0.2.1')")
 

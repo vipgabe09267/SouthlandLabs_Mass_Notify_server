@@ -163,7 +163,7 @@ PYVOICECACHE
     for ((attempt = 0; attempt < 2; attempt++)); do
       if /usr/bin/timeout --signal=TERM --kill-after=5 95 /usr/bin/curl -fL --proto '=https' --proto-redir '=https' \
         --max-filesize "$expected_bytes" --connect-timeout 20 --max-time 90 \
-        -A "SouthlandLabs-Mass-Notify-Server/0.2.0-beta" \
+        -A "SouthlandLabs-Mass-Notify-Server/0.2.1-beta" \
         -o - "$url" | bounded_voice_stream "$tmp" "$expected_bytes"; then
         downloaded=1
         break
@@ -829,16 +829,19 @@ PY
 }
 
 repair_piper_permissions_only() {
+  # Only the download steps use the operator's proxy settings and custom CA.
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy \
+    SSL_CERT_FILE PIP_CERT REQUESTS_CA_BUNDLE CURL_CA_BUNDLE
   [ -d "$PIPER_DIR" ] && [ ! -L "$PIPER_DIR" ] || return 1
-  secure_piper_runtime_tree
+  secure_piper_runtime_tree || return 1
   [ -x "$PIPER_BIN" ] || return 1
   if [ -d "$VOICE_DIR" ]; then
     [ ! -L /var/lib/asterisk/SLS_Mass_Notifications_Plugin ] \
       && [ ! -L /var/lib/asterisk/SLS_Mass_Notifications_Plugin/piper ] \
       && [ ! -L "$VOICE_DIR" ] || return 1
-    secure_piper_voice_tree
+    secure_piper_voice_tree || return 1
   fi
-  install_piper_wrapper
+  install_piper_wrapper || return 1
   install_piper_compatibility_path
 }
 
@@ -976,14 +979,10 @@ do
   fi
 done
 
-secure_piper_runtime_tree
-secure_piper_voice_tree
-
-install_piper_wrapper
-
-if [ -x "$PIPER_BIN" ]; then
-  install_piper_compatibility_path
-fi
+# The complete installation requires the voice directory even when every file
+# is reused. The standalone permissions action also supports runtime-only state.
+[ -d "$VOICE_DIR" ] || exit 1
+repair_piper_permissions_only || exit 1
 
 if [ "${#failures[@]}" -gt 0 ]; then
   printf 'Failed Piper voice downloads: %s\n' "${failures[*]}" >&2

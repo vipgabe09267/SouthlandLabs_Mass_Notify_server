@@ -124,7 +124,7 @@ stage_module_directory
             listing = Path(directory) / 'listing'
             listing.write_text(ROWS + ENABLED + '| backup | 17.0.1 | Enabled |\n| recordings | 17.0.1 | Enabled |\n'
                                + '| unused | 17.0.1 | Enabled |\n' * 10000)
-            script = 'set -euo pipefail\nmodule_list="$(cat "$1")"\nmodule_enabled(){ return 0; }\nlog(){ printf "%s\\n" "$*"; }\n' + loop
+            script = 'set -euo pipefail\nmodule_list="$(cat "$1")"\nmodule_enabled(){ return 0; }\nverification_operation(){ :; }\nlog(){ printf "%s\\n" "$*"; }\n' + loop
             result = subprocess.run(['/bin/bash','-c',script,'fixture',str(listing)], capture_output=True,text=True,timeout=5)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

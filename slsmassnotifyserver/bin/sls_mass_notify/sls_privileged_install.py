@@ -122,6 +122,20 @@ APACHE = '''# SLL Mass Notify Server
 '''
 
 
+# Exact shipped Apache configuration from the supported tagged releases.
+# A retained branding-only variant uses the same reviewed routing policy.
+PREVIOUS_APACHE_SHA256 = {
+    '43a77b85762961fdbe24ec35dc30f86834411a52465d323da2647698c0441855',
+    'c21cb2809282c668afc8fcba44895262502a0e220e4ae68e07b49b5da6e453da',
+    '5cad4bbc2930296e46eee5ea79e040d1f655c95f6b10563d6271c7dfceff5125',
+    '23dd9491278059e35661c52f01f8b3cb6ac8aeb866245822d619becbbe9e769f',
+}
+
+
+def reviewed_apache_configuration(body):
+    return body == APACHE.encode() or hashlib.sha256(body).hexdigest() in PREVIOUS_APACHE_SHA256
+
+
 class InstallError(RuntimeError):
     pass
 
@@ -253,25 +267,43 @@ class Files:
             if fd >= 0: os.close(fd)
             os.close(parent)
 
-    def write(self, path, body, mode, *, user=False, preserve=False, managed_prefix=None):
+    def write(self, path, body, mode, *, user=False, preserve=False, reviewed=None, expected=None):
         parent = self.directory(str(Path(path).parent), create=True)
         name = Path(path).name; temporary = None; fd = -1
         try:
             try: existing = os.stat(name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError: existing = None
+            if expected is not None:
+                actual=(existing.st_dev,existing.st_ino,existing.st_size,existing.st_mtime_ns,existing.st_ctime_ns,existing.st_nlink,
+                        existing.st_uid,existing.st_gid,stat.S_IMODE(existing.st_mode)) if existing else None
+                if actual!=expected.get('identity'):
+                    raise InstallError('configuration changed after protected preparation: '+path)
             if existing is not None:
+                if reviewed is not None and (existing.st_uid,existing.st_gid,stat.S_IMODE(existing.st_mode))!=(0,0,0o644):
+                    raise InstallError('refusing unexpected managed configuration ownership or permissions: '+path)
                 if not self.regular(existing) or existing.st_uid not in (0, self.account.pw_uid):
                     raise InstallError('refusing unsafe existing destination: ' + path)
                 if preserve: return
-                if managed_prefix is not None and not self.read(path).startswith(managed_prefix):
-                    raise InstallError('refusing unrelated existing configuration: ' + path)
-            temporary = '.sls-install-' + os.urandom(12).hex()
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+                if reviewed is not None and not reviewed(self.read(path)):
+                    raise InstallError('refusing unrelated or independently edited configuration: ' + path)
+            proposed = '.sls-install-' + os.urandom(12).hex()
+            fd = os.open(proposed, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+            temporary = proposed
             with os.fdopen(fd, 'wb') as stream:
                 fd = -1; stream.write(body); stream.flush()
                 os.fchown(stream.fileno(), self.account.pw_uid if user else 0, self.account.pw_gid if user else 0)
                 os.fchmod(stream.fileno(), mode); os.fsync(stream.fileno())
-            os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            if reviewed is not None and existing is None:
+                # Publish without replacing a file created after admission.
+                os.link(temporary,name,src_dir_fd=parent,dst_dir_fd=parent,follow_symlinks=False)
+                os.unlink(temporary,dir_fd=parent)
+            else:
+                if reviewed is not None:
+                    current=os.stat(name,dir_fd=parent,follow_symlinks=False)
+                    if ((existing.st_dev,existing.st_ino,existing.st_ctime_ns) !=
+                            (current.st_dev,current.st_ino,current.st_ctime_ns)):
+                        raise InstallError('configuration changed during installation: ' + path)
+                os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
             temporary = None; os.fsync(parent)
         finally:
             if fd >= 0: os.close(fd)
@@ -513,6 +545,7 @@ class Files:
         root = self.directory(path)
         root_mount = self.mount_id(root)
         visited = 0
+        restore_staging = '.sll-native-restore' if str(path) == DATA and not public else None
         private_roots = ('event-log-recovery', 'sms', 'recovery-archives', 'enterprise-state',
                          'control-idempotency', 'enterprise-operations', 'enterprise-integrations',
                          'enterprise-cluster', 'enterprise-floorplans', 'incidents/archive', 'sounds/voicemail')
@@ -559,6 +592,14 @@ class Files:
                                 raise InstallError('SLL state changed during permission repair: ' + rel)
                             if self.mount_id(child) != root_mount:
                                 raise InstallError('SLL state crosses a managed mount boundary: ' + rel)
+                            if rel == restore_staging:
+                                if not stat.S_ISDIR(opened.st_mode):
+                                    raise InstallError('native restore staging is not a directory')
+                                # FreePBX Backup may drop uid without installing the service groups.
+                                # New restore inodes must inherit the canonical gid. Leave any active
+                                # transaction or retained recovery evidence inside entirely alone.
+                                self.state_metadata(child, 0o2700)
+                                continue
                             if stat.S_ISDIR(opened.st_mode): visit(child, rel)
                             else:
                                 if not self.regular(opened): raise InstallError('unsafe SLL state file: ' + rel)
@@ -577,7 +618,11 @@ class Files:
             if not public and private(relative):
                 mode = 0o700
             self.state_metadata(fd, mode)
-        try: visit(root)
+        try:
+            if restore_staging:
+                try: os.mkdir(restore_staging, 0o700, dir_fd=root)
+                except FileExistsError: pass
+            visit(root)
         finally: os.close(root)
 
     def prune(self, path, expected, *, preserve=()):
@@ -984,8 +1029,7 @@ class PrivilegedInstall:
         self.run(['/usr/bin/timedatectl', 'set-timezone', value], timeout=30)
 
     def rotation(self):
-        days = self.retention()
-        return f'/var/log/sls_mass_notify.log {{\n    daily\n    maxsize 2M\n    rotate {days}\n    maxage {days}\n    missingok\n    notifempty\n    compress\n    delaycompress\n    copytruncate\n    su root asterisk\n}}\n'.encode()
+        return self.recovery.rotation_body(self.retention())
 
     def root_cron(self, *, apply=False):
         recovery=self.recovery
@@ -1018,9 +1062,14 @@ class PrivilegedInstall:
         except recovery.RecoveryError as error:
             raise InstallError('unable to coordinate or classify root crontab: '+str(error)) from error
 
-    def prepare(self):
+    def prepare(self, configuration_snapshot=None):
         # Source authentication completes in __init__ before any mutation.
         self.preflight()
+        days=self.retention()
+        observed={}
+        if configuration_snapshot is not None:
+            recovery=self.recovery.Recovery(configuration_snapshot,prefix=self.files.prefix)
+            observed=recovery.bind_managed_configuration(days)
         self.files.piper_compatibility(apply=True)
         for path in (DATA, DATA + '/sipnotify', DATA + '/sipnotify/history', DATA + '/config-backups', DATA + '/piper', DATA + '/cron-diagnostics'):
             self.files.mkdir(path, 0o750, user=True)
@@ -1048,14 +1097,23 @@ class PrivilegedInstall:
         self.files.cleanup_legacy_links()
         self.files.secure_tree(DATA)
         self.files.secure_tree(WEB + '/sls_mass_notify', public=True)
-        self.files.write(SERVICE_PATH, UNIT.encode(), 0o644, managed_prefix=b'# Managed by SLS Mass Notify Server\n[Unit]\n')
-        self.files.write(APACHE_PATH, APACHE.encode(), 0o644, managed_prefix=(
-            b'# SLL Mass Notify Server\n', b'# Southland Servers Mass Notifications Server\n'))
-        self.files.write(LOGROTATE_PATH, self.rotation(), 0o644, managed_prefix=b'/var/log/sls_mass_notify.log {\n')
+        for path,body,review in self.managed_configuration(days):
+            self.files.write(path,body,0o644,reviewed=review,expected=observed.get(path))
         self.admit()
 
+    def managed_configuration(self, days):
+        return ((SERVICE_PATH,UNIT.encode(),self.recovery.SUPPORTED_UNITS.__contains__),
+                (APACHE_PATH,APACHE.encode(),reviewed_apache_configuration),
+                (LOGROTATE_PATH,self.recovery.rotation_body(days),self.recovery.reviewed_rotation))
+
     def preflight(self):
-        self.retention()
+        for path,_,review in self.managed_configuration(self.retention()):
+            try: body=self.files.read(path,128*1024)
+            except FileNotFoundError: continue
+            info=self.files.metadata(path)
+            if (info is None or (info.st_uid,info.st_gid,stat.S_IMODE(info.st_mode))!=(0,0,0o644)
+                    or not review(body)):
+                raise InstallError('refusing unrelated or independently edited native configuration: '+path)
         # Unknown actual SLL execution must be reviewed before replacing any
         # static runtime or integration. This inspection never changes cron.
         self.root_cron()
@@ -1110,7 +1168,6 @@ class PrivilegedInstall:
         online = offline_assets is None
         self.run(['/bin/bash', script, '--runtime-only', '--workers-paused',*assets], timeout=930, network=online)
         self.run(['/bin/bash', script, '--workers-paused',*assets], timeout=1830, network=online)
-        self.run(['/bin/bash', script, '--repair-permissions-only'], timeout=130)
 
     def activate(self):
         self.admit()
@@ -1164,6 +1221,7 @@ class PrivilegedInstall:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--configuration-snapshot',type=Path,help='Original protected static snapshot for transactional preparation.')
     parser.add_argument('--trust-root', type=Path, default=Path('/var/lib/sls-mass-notify-trust'))
     parser.add_argument('phase', choices=('plan', 'preflight', 'prepare', 'admit', 'dependencies', 'activate', 'verify', 'timezone'))
     parser.add_argument('--apply', action='store_true', help='required for prepare/dependencies/activate')
@@ -1174,6 +1232,7 @@ def main():
     protect_entrypoint()
     trust = load_trust()
     action = PrivilegedInstall(trust, args.trust_root)
+    if args.configuration_snapshot is not None and args.phase != 'prepare': raise InstallError('--configuration-snapshot is only valid during prepare')
     if args.offline_assets is not None and args.phase != 'dependencies': raise InstallError('--offline-assets is only supported by the dependencies phase')
     if args.resource_profile is not None and args.phase != 'dependencies':
         raise InstallError('--resource-profile is only supported by the dependencies phase')
@@ -1181,6 +1240,9 @@ def main():
         raise InstallError('mutating phase requires --apply; use plan to review fixed operations')
     if args.phase == 'plan':
         print(json.dumps(action.plan(), indent=2))
+    elif args.phase == 'prepare':
+        action.prepare(configuration_snapshot=args.configuration_snapshot)
+        print(json.dumps({'ok':True,'phase':args.phase,'generation':action.source.parent.name}))
     elif args.phase == 'dependencies':
         action.dependencies(args.offline_assets, resource_profile=args.resource_profile)
         print(json.dumps({'ok':True,'phase':args.phase,'generation':action.source.parent.name}))

@@ -60,6 +60,7 @@ foreach ([
 }
 
 // Run the authentic unmodified vendor renderer with module.xml's own navigation data.
+class_alias(\FreePBX\modules\SlsFrameworkMenuDataException::class, 'SlsFrameworkMenuDataException');
 class FreePBX {
     static function create() { return (object)['astman' => new class { function connected() { return true; } }]; }
     static function Config() { return new class { function get($name) { return 'database'; } }; }
@@ -82,12 +83,22 @@ check_menu(strpos($html, '>Mass Notify</a>') !== false, 'Mass Notify native cate
 foreach ($fpbx_menu as $item) {
     check_menu(strpos($html, 'href="' . ($item['href'] ?? ('config.php?display=' . $item['display'])) . '"') !== false, 'Native route missing: ' . $item['display']);
 }
-$module->verifyFrameworkMenuRegistration();
+// FreePBX converts PHP 8.2 deprecations to exceptions during native module registration.
+set_error_handler(static function ($severity, $message, $file, $line) {
+    throw new ErrorException($message, 0, $severity, $file, $line);
+}, E_DEPRECATED);
+try {
+    $registered = new \FreePBX\modules\Slsmassnotifyserver(FreePBX::create());
+    $registered->verifyFrameworkMenuRegistration();
+} finally {
+    restore_error_handler();
+}
 unset($fpbx_menu['slsmassnotifyserver_operations']);
 try {
-    $module->verifyFrameworkMenuRegistration();
+    $registered->verifyFrameworkMenuRegistration();
     throw new LogicException('Missing operator portal registration was accepted');
 } catch (RuntimeException $expected) {
-    check_menu(strpos($expected->getMessage(), 'navigation') !== false, 'Unexpected registration failure');
+    check_menu($expected instanceof \FreePBX\modules\SlsFrameworkMenuDataException
+        && strpos($expected->getMessage(), 'navigation') !== false, 'Menu metadata mismatch needs a distinct classification');
 }
 echo "Authenticated legacy migration, stock menu rendering and repair without Framework writes passed.\n";

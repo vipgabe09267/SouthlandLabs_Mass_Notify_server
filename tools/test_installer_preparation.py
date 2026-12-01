@@ -23,6 +23,24 @@ SOURCE = (ROOT/'tools/install_release.sh').read_text()
 
 
 class Preparation(unittest.TestCase):
+    def test_failed_staged_script_enumeration_aborts_qualification(self):
+        script=r'''source "$1"
+INSTALL_TEMP_ROOT="$2"; TGZ="$2/module.tgz"; bad_pattern="*.$3"
+find(){ if [ "$5" = "$bad_pattern" ]; then return 42; fi; command find "$@"; }
+if stage_module_directory --source-only; then exit 0; else exit 1; fi
+'''
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            module=root/'slsmassnotifyserver'
+            module.mkdir()
+            (module/'module.xml').write_text('<module/>')
+            subprocess.run(['tar','-czf',str(root/'module.tgz'),'-C',str(root),module.name],check=True)
+            for suffix in ('php','sh','py'):
+                with self.subTest(suffix=suffix):
+                    result=subprocess.run(['bash','-c',script,'fixture',str(ROOT/'tools/install_release.sh'),name,suffix],
+                                          capture_output=True,text=True,timeout=10)
+                    self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_resource_relationship_proof_requires_authenticated_known_native_absence(self):
         with tempfile.TemporaryDirectory(dir='/run') as name:
             root = Path(name)
@@ -307,11 +325,14 @@ main
         self.assertNotIn('initialize_configuration_keyring',bootstrap)
 
     def test_preparation_failures_report_the_actual_stage(self):
-        cases=[('prepare_authenticated_installer','publisher and stock approval','install_command_failed'),
+        cases=[('preflight_hardware_requirements','hardware admission','resource_admission_failed'),
+               ('prepare_authenticated_installer','publisher and stock approval','install_command_failed'),
                ('repair_authenticated_legacy_permissions','legacy configuration and runtime permissions','legacy_permission_recovery_failed'),
                ('restore_previous_phone_collector','previous phone collector recovery','previous_collector_recovery_failed'),
                ('acquire_worker_coordination','notification worker coordination','worker_coordination_failed'),
-               ('acquire_settings_coordination','configuration coordination','protected_config_validation_failed')]
+               ('acquire_settings_coordination','configuration coordination','protected_config_validation_failed'),
+               ('verify_staged_hardware_requirements','hardware admission','resource_admission_failed'),
+               ('retain_configuration_snapshots','configuration coordination','protected_config_validation_failed')]
         for operation,stage,category in cases:
             with self.subTest(operation=operation), tempfile.TemporaryDirectory() as name:
                 root=Path(name)
@@ -319,13 +340,13 @@ main
 source "$1"
 fixture="$2"; failure="$3"
 while read -r unused unused function; do
-  case "$function" in main|set_install_stage) continue;; esac
+  case "$function" in main|set_install_stage|verification_operation) continue;; esac
   eval "$function() { :; }"
 done < <(declare -F)
 LOG_FILE="$fixture/log"
 open_root_owned_file() { exec {INSTALL_LOG_FD}>>"$LOG_FILE"; }
 guard_config_on_exit() {
-  printf '%s\n%s\n%s\n' "$INSTALL_STAGE" "$INSTALL_ERROR_CATEGORY" "$INSTALL_EXIT_CODE" >"$fixture/failure"
+  printf '%s\n%s\n%s\n%s\n' "$INSTALL_STAGE" "$INSTALL_ERROR_CATEGORY" "$INSTALL_EXIT_CODE" "$INSTALL_SOLUTION" >"$fixture/failure"
 }
 eval "$failure() { return 17; }"
 main
@@ -335,6 +356,32 @@ main
                 self.assertEqual(result.returncode,17,result.stdout+result.stderr)
                 lines=(root/'failure').read_text().splitlines()
                 self.assertEqual(lines[:2],[stage,category])
+                if operation == 'verify_staged_hardware_requirements':
+                    self.assertIn('filesystem', lines[3].lower())
+
+    def test_staged_capacity_outputs_actionable_errors_and_keeps_inventory_in_the_protected_log(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            helper = root / 'stage/slsmassnotifyserver/bin/sls_mass_notify/sls_resource_capacity.py'
+            helper.parent.mkdir(parents=True)
+            data = {
+                'schema': 1,
+                'hardware': {'private_fixture_inventory': 'test-volume-identifier'},
+                'errors': [{'code': 'free_space_insufficient', 'message': 'The filesystem containing /var requires 1400 MiB.'}],
+            }
+            helper.write_text('print(' + repr(json.dumps(data)) + ')\nraise SystemExit(2)\n')
+            program = r'''source "$1"
+STAGING_DIR="$2/stage"; CONFIG_FILE="$2/settings"; LOG_FILE="$2/protected.log"
+UPGRADE_TRUST_DIR="$2/review"; INSTALL_TEMP_ROOT="$2"
+verify_staged_hardware_requirements
+'''
+            result = subprocess.run(
+                ['/bin/bash', '-c', program, 'fixture', str(ROOT / 'tools/install_release.sh'), str(root)],
+                capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('[free_space_insufficient] The filesystem containing /var requires 1400 MiB.', result.stdout)
+            self.assertNotIn('test-volume-identifier', result.stdout + result.stderr)
+            self.assertIn('test-volume-identifier', (root / 'protected.log').read_text())
 
     def php_profile(self, root, handler, user='asterisk', extra_pool='', custom_include=False,
                     listen='/run/php/php8.2-fpm.sock', extra_pools=None, binary_version='8.2', warning='', pool_mode=0o644,

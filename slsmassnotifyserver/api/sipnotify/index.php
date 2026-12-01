@@ -254,7 +254,7 @@ function api_state_lock($handle, float $deadline, int $operation = LOCK_EX): boo
     return false;
 }
 
-function api_state_transaction(string $path, int $maximum, callable $update, int $waitMilliseconds = 250, bool $sharedRead = false, bool $durable = true): bool
+function api_state_transaction(string $path, int $maximum, callable $update, int $waitMilliseconds = 250, bool $sharedRead = false, ?callable $emptyStateExpired = null): bool
 {
     $GLOBALS['sls_api_state_error'] = '';
     $directory = dirname($path);
@@ -310,10 +310,15 @@ function api_state_transaction(string $path, int $maximum, callable $update, int
             if ($original['size'] > $maximum) { throw new RuntimeException('state_oversized'); }
             $raw = stream_get_contents($legacy, $maximum + 1);
             if (!is_string($raw) || strlen($raw) > $maximum) { throw new RuntimeException('state_oversized'); }
-            try { $data = \SLS\MassNotify\ApiSecurity::jsonObject($raw, true); }
-            catch (Throwable $error) { throw new RuntimeException('state_invalid'); }
-            if (!is_array($data) || ($data !== [] && array_is_list($data))) {
-                throw new RuntimeException('state_invalid');
+            // Check any expiry policy on the exact inode under both leases.
+            $expiredEmptyState = $raw === '' && $original['size'] === 0 && $emptyStateExpired !== null
+                && $emptyStateExpired($path, $original);
+            if (!$expiredEmptyState) {
+                try { $data = \SLS\MassNotify\ApiSecurity::jsonObject($raw, true); }
+                catch (Throwable $error) { throw new RuntimeException('state_invalid'); }
+                if (!is_array($data) || ($data !== [] && array_is_list($data))) {
+                    throw new RuntimeException('state_invalid');
+                }
             }
         }
         $result = $update($data);
@@ -337,7 +342,7 @@ function api_state_transaction(string $path, int $maximum, callable $update, int
                 if ($amount === false || $amount === 0) { throw new RuntimeException('state_write_failed'); }
                 $written += $amount;
             }
-            if (!fflush($temporaryHandle) || ($durable && (!function_exists('fsync') || !@fsync($temporaryHandle)))) {
+            if (!fflush($temporaryHandle) || !function_exists('fsync') || !@fsync($temporaryHandle)) {
                 throw new RuntimeException('state_sync_failed');
             }
             clearstatcache(true, $path);
@@ -345,14 +350,15 @@ function api_state_transaction(string $path, int $maximum, callable $update, int
             clearstatcache(true, $temporary);
             $temporaryNow = @lstat($temporary);
             if (($original === null ? $current !== false : (!is_array($current)
-                    || !api_state_metadata_matches($original, $current) || $current['size'] !== $original['size']))
+                    || !api_state_metadata_matches($original, $current) || $current['size'] !== $original['size']
+                    || $current['mtime'] !== $original['mtime'] || $current['ctime'] !== $original['ctime']))
                 || !is_array($temporaryNow) || !api_state_metadata_matches(fstat($temporaryHandle), $temporaryNow)
                 || !api_state_parent_matches($directory, $parent)) {
                 throw new RuntimeException('state_changed_or_unsafe');
             }
             if (!@rename($temporary, $path)) { throw new RuntimeException('state_replace_failed'); }
             $temporary = '';
-            if ($durable && !@fsync($parent)) { throw new RuntimeException('state_directory_sync_failed'); }
+            if (!@fsync($parent)) { throw new RuntimeException('state_directory_sync_failed'); }
             return !empty($result['allowed']);
         }
     } catch (Throwable $exception) {
@@ -375,7 +381,7 @@ function api_state_transaction(string $path, int $maximum, callable $update, int
     }
     // Release both shared leases, then reread under exclusive locks. Never
     // commit a decision made against a snapshot that another writer can change.
-    return $upgradeRequired && api_state_transaction($path, $maximum, $update, $waitMilliseconds, false, $durable);
+    return $upgradeRequired && api_state_transaction($path, $maximum, $update, $waitMilliseconds, false, $emptyStateExpired);
 }
 
 function api_rate_entries_valid(array $data, int $maximum, bool $desktop): bool
@@ -415,17 +421,20 @@ function desktop_rate_retry_after(?int $now = null): int
 
 function desktop_auth_attempt_allowed(string $ip, string $username, bool $authenticated = false, ?int $now = null, bool $checkOnly = false, int $authenticatedCapacity = 1000): bool
 {
-    $bucket = gmdate('YmdHi', $now ?? time());
+    $now = $now ?? time();
+    $bucket = gmdate('YmdHi', $now);
     if ($authenticated) {
+        $bucketStart = $now - ($now % 60);
         $identity=hash('sha256','authenticated:'.$username);
         $key='ok:'.$identity;
         $path=DESKTOP_AUTH_RATE_FILE.'.ok-'.substr($identity,0,2).'.json';
         $capacity=min(1000,max(1,$authenticatedCapacity));
         $seen=false;
-        // This availability throttle is reached only after successful Basic
-        // authentication. Atomic replacement and strict locking are retained,
-        // but it does not force two disk barriers per poll. Failed-password
-        // budgets below remain durable because they defend authentication.
+        // A power cut on older releases can leave a zero-byte success shard.
+        // Every counter it could have held expires at the minute boundary.
+        // A verified login must still import any current legacy counter below.
+        $expiredShard = static fn(string $candidate, array $inode): bool =>
+            $candidate === $path && max($inode['mtime'], $inode['ctime']) < $bucketStart;
         $allowed=api_state_transaction($path,131072,static function(array $data)use($key,$bucket,$checkOnly,&$seen):array{
             if(!api_rate_entries_valid($data,1000,true)){throw new RuntimeException('state_invalid');}
             $data=array_filter($data,static fn(array $entry):bool=>$entry['bucket']===$bucket);
@@ -434,7 +443,7 @@ function desktop_auth_attempt_allowed(string $ip, string $username, bool $authen
             if($checkOnly){return ['allowed'=>$entry['count']<120,'write'=>false,'data'=>$data];}
             $entry['count']=min(120,$entry['count'])+1;$data[$key]=$entry;
             return ['allowed'=>$entry['count']<=120,'write'=>true,'data'=>$data];
-        },250,true,false);
+        },250,true,$expiredShard);
         if($seen||!$allowed||!empty($GLOBALS['sls_api_state_error'])){return $allowed;}
 
         // Carry a current-minute counter forward from pre-shard releases. The
@@ -469,7 +478,7 @@ function desktop_auth_attempt_allowed(string $ip, string $username, bool $authen
             if($checkOnly){return ['allowed'=>max($seedCount,$entry['count'])<120,'write'=>false,'data'=>$data];}
             $entry['count']=min(120,max($seedCount,$entry['count']))+1;$data[$key]=$entry;
             return ['allowed'=>$entry['count']<=120,'write'=>true,'data'=>$data];
-        },250,false,false);
+        },250,false,$expiredShard);
     }
 
     $allowed=api_state_transaction(DESKTOP_AUTH_RATE_FILE, 524288, static function (array $data) use ($ip, $username, $checkOnly, $bucket): array {

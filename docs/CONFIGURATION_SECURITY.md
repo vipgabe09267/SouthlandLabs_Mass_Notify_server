@@ -16,6 +16,8 @@ Encryption protects stored configuration against disclosure without its key. It 
 
 The root-controlled keyring is `/etc/sls-mass-notify/config-keys.json`. Its directory is owned by `root:asterisk` with mode `0750`; the file is owned by `root:asterisk` with mode `0640`. PHP and worker processes can read keys but cannot replace them. The keyring is outside `/etc/asterisk`, whose permissions vary between FreePBX installations.
 
+On filesystems with POSIX access lists, initialization and key rotation also grant the named Asterisk service account the same read access as its group. FreePBX Backup 17.0.13 can switch the user of a root-started job without initializing its groups. The named entry gives that process access to the key. Only root can change the key or its directory. If the filesystem supports only conventional owner and group permissions, run the native backup as the Asterisk account with its primary group.
+
 SLL validates ownership, file type, permissions, inode identity and path components before reading key material. Key maintenance runs through the existing root maintenance path. It opens no listening port and has no web endpoint that creates or rotates keys.
 
 Keys rotate after 365 days. Routine checks use a protected success marker to avoid scanning configuration backups more than once per day; a due key bypasses that cache. A busy announcement or settings operation defers maintenance until the next run. Rotation keeps retired keys so older encrypted files remain readable. Keyring changes are synchronized before new configuration files are activated. If a later file write fails, both old and new ciphertext remain readable and the next maintenance run completes migration.

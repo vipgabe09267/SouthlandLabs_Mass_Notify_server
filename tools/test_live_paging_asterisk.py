@@ -19,6 +19,8 @@ import tempfile
 import time
 import wave
 
+from fixtures.paging_caller_audio import FRAME_BYTES, classify, receive_cue
+
 repo = Path(__file__).resolve().parents[1]
 isolated = all(os.environ.get('SLS_TEST_NAMESPACE') == 'entered' and
                os.environ.get('SLS_TEST_PARENT_' + label + '_NS') not in
@@ -27,6 +29,56 @@ isolated = all(os.environ.get('SLS_TEST_NAMESPACE') == 'entered' and
 asterisk = shutil.which('asterisk')
 if not isolated or not asterisk:
     raise SystemExit('This fixture requires Asterisk and tools/run_isolated_tests.sh; no PBX was started.')
+
+def caller_tone_runs(audio):
+    """Locate the 880 Hz ready cue in the caller's actual receive recording."""
+    runs = []
+    for offset in range(0, len(audio)-FRAME_BYTES+1, FRAME_BYTES):
+        if classify(audio[offset:offset+FRAME_BYTES]) != 'cue':
+            continue
+        start = offset // 16  # PCM bytes to milliseconds
+        if runs and runs[-1][1] == start:
+            runs[-1][1] = start + 20
+        else:
+            runs.append([start, start + 20])
+    return runs
+
+def recorded_cue_covers(runs, expected_ms):
+    """Match the commanded interval, allowing for partial frames at its edges."""
+    last_end = None
+    heard_ms = 0
+    for start, end in runs:
+        if last_end is None or start-last_end > 20:
+            heard_ms = 0
+        heard_ms += end-start
+        if heard_ms >= expected_ms-60:
+            return True
+        last_end = end
+    return False
+
+def check_listener_frame_gap():
+    """A delay without samples cannot prove the caller heard the ready cue end."""
+    frame = struct.pack('<160h', *(round(10000*math.sin(2*math.pi*880*i/8000)) for i in range(160)))
+    read_fd, write_fd = os.pipe()
+    result = []
+    receiver = threading.Thread(target=lambda: result.append(receive_cue(read_fd, 2)))
+    try:
+        receiver.start()
+        os.write(write_fd, frame*5)
+        receiver.join(.1)
+        assert receiver.is_alive(), 'No PCM arrived during this gap'
+        os.write(write_fd, frame*3 + bytes(2*FRAME_BYTES))
+        receiver.join(2)
+        assert result == [{'outcome':'cue_then_quiet','cue_frames':8,'quiet_frames':2}], result
+    finally:
+        os.close(write_fd)
+        receiver.join(2)
+        os.close(read_fd)
+    assert recorded_cue_covers([[0,700],[720,1440]],1440)
+    assert not recorded_cue_covers([[0,420]],1440)
+    assert not recorded_cue_covers([[0,700],[820,1540]],1440)
+
+check_listener_frame_gap()
 
 with tempfile.TemporaryDirectory(prefix='sls-paging-agi-') as folder:
     root = Path(folder)
@@ -48,7 +100,7 @@ with tempfile.TemporaryDirectory(prefix='sls-paging-agi-') as folder:
         'app_page','app_confbridge','app_stack','app_exec','bridge_softmix','bridge_simple',
         'bridge_builtin_features','func_pjsip_aor','func_pjsip_contact','func_db',
         'pbx_config','pbx_spool','func_channel','func_callerid','func_dialplan','func_timeout','func_module','format_wav','codec_ulaw','codec_alaw']))
-    (root/'etc/logger.conf').write_text('[general]\n[logfiles]\nevidence => notice,warning,error,verbose\n')
+    (root/'etc/logger.conf').write_text('[general]\ndateformat=%s.%3q\n[logfiles]\nevidence => notice,warning,error,verbose\n')
     (root/'etc/confbridge.conf').write_text('[general]\n[default_bridge]\ntype=bridge\ninternal_sample_rate=8000\n[default_user]\ntype=user\nquiet=yes\n')
     (root/'etc/pjsip_notify.conf').write_text('[fixture-unused]\nEvent=sls-private-fixture\n')
     library = repo/'slsmassnotifyserver/bin/sls_mass_notify/sls_live_paging.php'
@@ -159,8 +211,15 @@ if (!$agi->hasReturnedToIvr() && !in_array($case,['visual_connected','no_text_co
     script = script.replace('require LIBRARY;', 'require '+json.dumps(str(library))+';').replace('DISPATCHER', json.dumps(str(repo/'slsmassnotifyserver/bin/sls_mass_notify_live_paging.php'))).replace('ROOT', json.dumps(str(root)))
     agi = root/'agi/paging.php'; agi.write_text(script); agi.chmod(0o755)
     speech_marker=root/'agi/speech-start.php'
-    speech_marker.write_text('#!/usr/bin/php\n<?php\nwhile (($line=fgets(STDIN))!==false && trim($line)!==\'\') {}\nfile_put_contents('+json.dumps(str(root/'speech-start.json'))+',json_encode(microtime(true)));\n')
+    speech_marker.write_text('''#!/usr/bin/php
+<?php
+while (($line=fgets(STDIN))!==false && trim($line)!=='') {}
+file_put_contents('''+json.dumps(str(root/'speech-start.json'))+''',json_encode(['at'=>microtime(true)]));
+''')
     speech_marker.chmod(0o755)
+    cue_listener = root/'agi/listen-ready.py'
+    shutil.copyfile(repo/'tools/fixtures/paging_caller_audio.py', cue_listener)
+    cue_listener.chmod(0o755)
     (root/'prompts.json').write_text(json.dumps(prompts))
     settings = json.loads((root/'settings.json').read_text())
     settings.update(phone_device_limit=25, sipnotify={'format_overrides':{'1001':'yealink'}}, ami={'host':'127.0.0.1','port':5038,'username':'fixture','password':'fixture-isolated-only'})
@@ -213,9 +272,8 @@ exten => s,1,Answer()
  same => n,Wait(0.3)
  same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?Wait(0.1):SendDTMF(${SLS_FIXTURE_PIN}#,100,100))
  same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?SendDTMF(A,100,100))
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="immediate_speech"]?WaitForNoise(100,1,8))
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="immediate_speech"]?WaitForSilence(40,1,5))
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?AGI('''+str(speech_marker)+'''))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="immediate_speech"]?EAGI('''+str(cue_listener)+''','''+str(root/'speech-start.json')+'''))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected"]?AGI('''+str(speech_marker)+'''))
  same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?Playback(fixture-speech):Wait(8))
  same => n,SendDTMF(D,100,100)
  same => n,Wait(1)
@@ -501,13 +559,6 @@ raise SystemExit(module.main())
                     assert len(played)==len(opened)==1 and opened[0]>=played[0]+.3 and played[0]>=max(row['joined_at'] for row in contacts), (cue_events,contacts)
                     active=[item for item in rtp_evidence[rtp_start:] if item['peak']>1000]
                     assert active and min(item['at'] for item in active)>=opened[0], (cue_events,rtp_evidence[rtp_start:])
-                    speech_started=json.loads((root/'speech-start.json').read_text())
-                    if case=='immediate_speech':
-                        marker_packets=sum(item['leading_marker'] for item in rtp_evidence[rtp_start:])
-                        print('Immediate post-tone speech: '+json.dumps({'leading_150ms_marker_packets':marker_packets,'protected_check_delay_ms':1000,'speech_to_first_rtp_ms':round(1000*(min(item['at'] for item in active)-speech_started),3)}),flush=True)
-                        assert marker_packets>=6 and speech_started>=opened[0] and opened[0]-played[0]>=1.2, (marker_packets,speech_started,cue_events)
-                    else:
-                        assert speech_started<min(row['joined_at'] for row in contacts), (speech_started,contacts)
                     for _ in range(40):
                         try:
                             with wave.open(str(root/'caller-read.wav'),'rb') as recorded:audio=recorded.readframes(recorded.getnframes())
@@ -515,6 +566,28 @@ raise SystemExit(module.main())
                         except (OSError,wave.Error,EOFError):pass
                         time.sleep(.05)
                     else:raise AssertionError('Caller capture was not finalized')
+                    listener=json.loads((root/'speech-start.json').read_text())
+                    speech_started=listener['at']
+                    if case=='immediate_speech':
+                        marker_packets=sum(item['leading_marker'] for item in rtp_evidence[rtp_start:])
+                        stopped=[float(stamp) for stamp in re.findall(
+                            r'^\[([0-9]+\.[0-9]+)\].*Executing \[s@sls-live-paging-ready:2\] StopPlayTones\(',
+                            (root/'log/evidence').read_text(), re.MULTILINE) if float(stamp)>=played[0]]
+                        measurement={'leading_150ms_marker_packets':marker_packets,'protected_check_delay_ms':1000,
+                            'speech_to_first_rtp_ms':round(1000*(min(item['at'] for item in active)-speech_started),3),
+                            'listener':{k:v for k,v in listener.items() if k!='at'},
+                            'played_to_open_ms':round(1000*(opened[0]-played[0]),3),
+                            'played_to_speech_ms':round(1000*(speech_started-played[0]),3),
+                            'played_to_dialplan_stop_ms':[round(1000*(stamp-played[0]),3) for stamp in stopped],
+                            'caller_880hz_runs_ms':caller_tone_runs(audio)}
+                        print('Immediate post-tone speech: '+json.dumps(measurement),flush=True)
+                        assert listener['outcome']=='cue_then_quiet', measurement
+                        assert len(stopped)==1 and stopped[0]>=opened[0]-.001, measurement
+                        assert 0 <= speech_started-stopped[0] <= .15, measurement
+                        assert recorded_cue_covers(measurement['caller_880hz_runs_ms'],1000*(stopped[0]-played[0])), measurement
+                        assert marker_packets>=6 and speech_started>=opened[0] and opened[0]-played[0]>=1.2, measurement
+                    else:
+                        assert speech_started<min(row['joined_at'] for row in contacts), (speech_started,contacts)
                     assert sum(abs(value[0])>500 for value in struct.iter_unpack('<h',audio))/8000>(1 if case=='immediate_speech' else .25), 'Caller cue did not persist until input was ready'
                     assert 'SLS_CALLER_STACK_RETURNED_'+case in (root/'log/evidence').read_text(), 'Caller IVR/Gosub stack was not preserved'
                     origins=[row for batch in selected for uid,row in batch['channels'].items()

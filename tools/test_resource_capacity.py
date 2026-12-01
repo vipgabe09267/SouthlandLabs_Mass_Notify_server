@@ -37,6 +37,16 @@ def simulated_voice_storage(mode, payloads, *, verify_voice_content=False, **opt
         pending_voice_files=[] if verify_voice_content else None, **options)
 
 
+@contextlib.contextmanager
+def fixture_mounts(second_type='ext4'):
+    def observation(path):
+        device = path.stat().st_dev
+        return contextlib.nullcontext((device, device, os.statvfs(path)))
+    with patch.object(RESOURCE,'filesystem_types',return_value={1:('ext4',set()),2:(second_type,set())}), \
+         patch.object(RESOURCE,'mounted_filesystem',side_effect=observation):
+        yield
+
+
 class ResourceCapacityTests(unittest.TestCase):
     CPU_V2_FLAGS = 'sse sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm'
 
@@ -207,7 +217,7 @@ preflight_python
             self.assertEqual((report['eligible_limit'], report['eligible_phone_limit']), (0, 0))
 
     def test_mount_probe_applies_read_only_and_inode_checks_only_to_write_destinations(self):
-        with patch.object(RESOURCE, 'filesystem_types', return_value=[('/', 'ext4')]), \
+        with fixture_mounts(), \
              patch.object(RESOURCE.Path, 'exists', return_value=True), \
              patch.object(RESOURCE.Path, 'resolve', lambda path: path), \
              patch.object(RESOURCE.Path, 'stat', lambda path: SimpleNamespace(st_dev=2 if str(path) == '/tmp' else 1)), \
@@ -260,7 +270,7 @@ preflight_python
     def test_dedicated_mounts_do_not_require_unused_parent_volume_headroom(self):
         budgets = {RESOURCE.MANAGED_TREES['runtime']: 250 * RESOURCE.MIB,
                    RESOURCE.MANAGED_TREES['data']: 600 * RESOURCE.MIB, '/tmp': 800 * RESOURCE.MIB}
-        with patch.object(RESOURCE, 'filesystem_types', return_value=[('/', 'ext4')]), \
+        with fixture_mounts(), \
              patch.object(RESOURCE.Path, 'exists', return_value=True), \
              patch.object(RESOURCE.Path, 'resolve', lambda path: path), \
              patch.object(RESOURCE.Path, 'stat', lambda path: SimpleNamespace(st_dev=2 if str(path) in budgets else 1)), \
@@ -490,7 +500,7 @@ preflight_python
     def test_actual_managed_mounts_get_independent_headroom(self):
         voices = RESOURCE.MANAGED_TREES['voices']
         budgets = {voices: 100, '/tmp': 200}
-        with patch.object(RESOURCE, 'filesystem_types', return_value=[(voices, 'ext4'), ('/', 'ext4')]), \
+        with fixture_mounts(), \
              patch.object(RESOURCE.Path, 'exists', return_value=True), \
              patch.object(RESOURCE.Path, 'resolve', lambda path: path), \
              patch.object(RESOURCE.Path, 'stat', lambda path: SimpleNamespace(st_dev=2 if str(path) == voices else 1)), \
@@ -791,7 +801,7 @@ preflight_python
 
     def test_same_filesystem_is_not_double_counted(self):
         usage = SimpleNamespace(f_blocks=80, f_bavail=13, f_frsize=GIB)
-        with patch.object(RESOURCE, 'filesystem_types', return_value=[('/', 'ext4')]), \
+        with fixture_mounts(), \
              patch.object(RESOURCE.Path, 'exists', return_value=True), \
              patch.object(RESOURCE.Path, 'resolve', lambda path: path), \
              patch.object(RESOURCE.Path, 'stat', return_value=SimpleNamespace(st_dev=1)), \
@@ -801,8 +811,38 @@ preflight_python
         self.assertEqual(filesystems[0]['total_bytes'], 80 * GIB)
         self.assertEqual(filesystems[0]['required_free_bytes'], sum(RESOURCE.FREE_BUDGETS.values()))
 
+    def test_visible_bind_mount_supplies_type_even_when_a_hidden_mount_has_the_same_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                mount_id = int(next(line.split()[1] for line in Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+                                    if line.startswith('mnt_id:')))
+                dev = os.fstat(fd).st_dev
+            finally:
+                os.close(fd)
+            visible = f'{mount_id} 1 {os.major(dev)}:{os.minor(dev)} / {path} rw - ext4 /dev/fixture rw\n'
+            hidden = f'{mount_id+1} 1 0:99 / {path} rw - tmpfs tmpfs rw\n'
+            original = Path.read_text
+            for inventory in (hidden+visible,visible+hidden):
+                def read(current, *args, **kwargs):
+                    return inventory if str(current)=='/proc/self/mountinfo' else original(current,*args,**kwargs)
+                with self.subTest(inventory=inventory),patch.object(Path,'read_text',read),patch.object(RESOURCE,'PERSISTENT_PATHS',()):
+                    row,=RESOURCE.probe_filesystems({str(path):1})
+                self.assertEqual(row['filesystem_type'],'ext4')
+                self.assertTrue(row['persistent'])
+                self.assertEqual(row['volatile_targets'],[])
+
+    def test_missing_visible_mount_rejects_stale_inventory(self):
+        with tempfile.TemporaryDirectory() as root:
+            original=Path.read_text
+            def stale(path,*args,**kwargs):
+                return f'0 1 0:99 / {root} rw - ext4 /dev/fixture rw\n' if str(path)=='/proc/self/mountinfo' else original(path,*args,**kwargs)
+            with patch.object(Path,'read_text',stale),patch.object(RESOURCE,'PERSISTENT_PATHS',()),self.assertRaises(RESOURCE.ResourceProbeError):
+                RESOURCE.probe_filesystems({root:1})
+
     def test_tmpfs_is_not_counted_as_persistent_storage(self):
-        with patch.object(RESOURCE, 'filesystem_types', return_value=[('/tmp', 'tmpfs'), ('/', 'ext4')]), \
+        with fixture_mounts('tmpfs'), \
              patch.object(RESOURCE.Path, 'exists', return_value=True), \
              patch.object(RESOURCE.Path, 'resolve', lambda path: path), \
              patch.object(RESOURCE.Path, 'stat', lambda path: SimpleNamespace(st_dev=2 if str(path) == '/tmp' else 1)), \
@@ -816,7 +856,9 @@ preflight_python
             for option, persistent in (('volatile',False),('index=off',True),('xvolatile',True)):
                 with self.subTest(option=option):
                     mountinfo='42 1 0:41 / / rw,relatime - overlay overlay rw,lowerdir=/lower,upperdir=/upper,workdir=/work,'+option+'\n'
+                    usage=SimpleNamespace(f_blocks=80,f_bavail=30,f_frsize=GIB)
                     with patch.object(module.Path,'read_text',return_value=mountinfo), \
+                         patch.object(module,'mounted_filesystem',side_effect=lambda path:contextlib.nullcontext((42,41,usage))), \
                          patch.object(module.Path,'exists',return_value=True), \
                          patch.object(module.Path,'resolve',lambda path:path), \
                          patch.object(module.Path,'stat',return_value=SimpleNamespace(st_dev=41)), \
@@ -1231,7 +1273,7 @@ class InstallerSpoolWorkspaceTests(unittest.TestCase):
 
     def test_private_scratch_shares_actual_device_byte_and_inode_budgets(self):
         for separate in (False,True):
-            with self.subTest(separate=separate),patch.object(RESOURCE,'filesystem_types',return_value=[('/','ext4')]),patch.object(RESOURCE.Path,'exists',return_value=True),patch.object(RESOURCE.Path,'resolve',lambda p:p),patch.object(RESOURCE.Path,'stat',lambda p:SimpleNamespace(st_dev=2 if separate and str(p)==self.PRIVATE else 1)),patch.object(RESOURCE.os,'statvfs',return_value=SimpleNamespace(f_blocks=100000,f_bavail=90000,f_frsize=4096,f_flag=0,f_files=10000,f_favail=9000)):
+            with self.subTest(separate=separate),fixture_mounts(),patch.object(RESOURCE.Path,'exists',return_value=True),patch.object(RESOURCE.Path,'resolve',lambda p:p),patch.object(RESOURCE.Path,'stat',lambda p:SimpleNamespace(st_dev=2 if separate and str(p)==self.PRIVATE else 1)),patch.object(RESOURCE.os,'statvfs',return_value=SimpleNamespace(f_blocks=100000,f_bavail=90000,f_frsize=4096,f_flag=0,f_files=10000,f_favail=9000)):
                 rows=RESOURCE.probe_filesystems({self.PRIVATE:200,'/var/lib/asterisk':100},{self.PRIVATE:9,'/var/lib/asterisk':4})
             selected=next(row for row in rows if self.PRIVATE in row['paths'])
             self.assertEqual(selected['required_free_bytes'],200 if separate else 300)
@@ -1399,17 +1441,22 @@ class FreshReleaseStorageProofTests(unittest.TestCase):
 
     def test_current_abandoned_preparation_locks_and_diagnostic_are_preserved(self):
         capture, reader = self.api()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)/'root'
-            review, candidate, put = self.fixture(root, after_abandon=True)
-            diagnostic = root/self.DATA.lstrip('/')/'install-failure.json'
-            original = diagnostic.read_bytes()
-            proof = capture(review, candidate, 'known_absent', prefix=root)
-            self.assertIsInstance(proof, dict)
-            moved = self.retain(root, review, proof, put)
-            self.assertIsInstance(reader(moved, candidate, prefix=root), dict)
-            self.assertEqual(diagnostic.read_bytes(), original)
-            self.assertEqual(len(list((root/self.DATA.lstrip('/')).rglob('*.lock'))), 31)
+        for stage, category in [('configuration coordination', 'install_command_failed'),
+                                ('hardware admission', 'resource_admission_failed')]:
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)/'root'
+                review, candidate, put = self.fixture(root, after_abandon=True)
+                diagnostic = root/self.DATA.lstrip('/')/'install-failure.json'
+                marker = json.loads(diagnostic.read_bytes())
+                marker.update(stage=stage, error_category=category)
+                diagnostic.write_text(json.dumps(marker))
+                original = diagnostic.read_bytes()
+                proof = capture(review, candidate, 'known_absent', prefix=root)
+                self.assertIsInstance(proof, dict)
+                moved = self.retain(root, review, proof, put)
+                self.assertIsInstance(reader(moved, candidate, prefix=root), dict)
+                self.assertEqual(diagnostic.read_bytes(), original)
+                self.assertEqual(len(list((root/self.DATA.lstrip('/')).rglob('*.lock'))), 31)
 
     def test_established_unknown_and_nonterminal_states_keep_full_reservation(self):
         capture, reader = self.api()
@@ -1755,6 +1802,34 @@ class PreparedInstallStorageProofTests(unittest.TestCase):
                          67129344)
         self.assertEqual(old['free_budgets_bytes'][journal] - retained['free_budgets_bytes'][journal],
                          122936064)
+
+    def test_terminal_fresh_retry_accepts_only_typed_incidents_from_the_durable_writer(self):
+        spec=importlib.util.spec_from_file_location('resource_journal_fixture',SOURCE.with_name('sls_install_transaction.py'))
+        writer=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(writer)
+        capture,_=self.api()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'root'
+            review,candidate,put,_=self.relationship_fixture(root)
+            old=root/self.JOURNAL.lstrip('/')/('transaction-'+'b'*24)
+            journal = old / 'transaction.json'
+            baseline = journal.read_bytes()
+            for category in ('resource_admission_failed', 'apache_probe_runtime_failed', 'freepbx_vendor_loader_unavailable',
+                             'freepbx_web_response_not_identified', 'freepbx_web_response_oversized',
+                             'freepbx_web_probe_timeout', 'freepbx_web_probe_unavailable'):
+                with self.subTest(category=category):
+                    put(journal, baseline)
+                    writer.record_incident(old, category, 1)
+                    writer.record_incident(old, 'install_rollback_failed', 4, recovery=True)
+                    clean = json.loads(journal.read_bytes())
+                    self.assertEqual(clean['incident']['category'], category)
+                    self.assertIsInstance(capture(review, candidate, 'known_absent', prefix=root), dict)
+            self.assertEqual(RESOURCE._JOURNAL_INCIDENT_CATEGORIES,writer.INCIDENT_CATEGORIES)
+            self.assertEqual(RESOURCE._JOURNAL_STAGES,writer.STAGES)
+            for key,val in [('category','unreviewed'),('stage','private-stage'),('exit_code',True),('extra','secret')]:
+                invalid={**clean,'incident':{**clean['incident'],key:val}}
+                put(old/'transaction.json',invalid)
+                self.assertIsNone(capture(review,candidate,'known_absent',prefix=root))
 
     def test_capacity_only_relationship_allows_retained_state_but_needs_prepared_verification(self):
         capture, reader = self.api()
@@ -2339,7 +2414,7 @@ class RetainedVoiceCapacity(unittest.TestCase):
     def test_retained_voices_still_require_a_writable_persistent_mount_for_metadata(self):
         voice = RESOURCE.MANAGED_TREES['voices']
         usage = SimpleNamespace(f_blocks=100, f_bavail=50, f_frsize=4096, f_flag=os.ST_RDONLY)
-        with patch.object(RESOURCE, 'filesystem_types', return_value=[(voice,'tmpfs',frozenset()),('/','ext4',frozenset())]), \
+        with fixture_mounts('tmpfs'), \
                 patch.object(RESOURCE.Path, 'exists', return_value=True), \
                 patch.object(RESOURCE.Path, 'resolve', lambda path:path), \
                 patch.object(RESOURCE.Path, 'stat', lambda path:SimpleNamespace(st_dev=2 if str(path)==voice else 1)), \

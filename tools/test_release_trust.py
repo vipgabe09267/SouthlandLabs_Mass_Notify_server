@@ -107,7 +107,7 @@ class PublisherTrustTests(unittest.TestCase):
         public=self.root/'signer-public.pem';public.write_bytes(self.keys[0][1])
         verify=signer.verifier.verify
         def private_verify(*args):return verify(*args,public_key=public,trust_directory=self.root/'signer-trust')
-        with mock.patch.object(signer.verifier,'verify',side_effect=private_verify),mock.patch('sys.argv',['sign_release.py','--key',str(self.keys[0][0])]):signer.main()
+        with mock.patch.object(signer.identity,'verify_package'),mock.patch.object(signer.verifier,'verify',side_effect=private_verify),mock.patch('sys.argv',['sign_release.py','--key',str(self.keys[0][0])]):signer.main()
         self.assertEqual((signer.ROOT/'dist/release-manifest.sig').stat().st_size,64)
 
     def test_actual_policy_signer_uses_disposable_validated_key_material(self):
@@ -273,7 +273,7 @@ class PublisherTrustTests(unittest.TestCase):
             (assets/'release-manifest.json').write_bytes(body)
             (assets/'release-manifest.sig').write_bytes(self.signed(body, number))
             return subprocess.run(['/usr/bin/python3','-I','-c',source], capture_output=True,
-                env={'SLS_RELEASE_URL':'','SLS_RELEASE_DIRECTORY':str(assets),
+                env={'SLS_RELEASE_URL':'','SLS_EXPECTED_VERSION':version,'SLS_RELEASE_DIRECTORY':str(assets),
                      'SLS_RELEASE_INSTALLER':str(installer),'SLS_RELEASE_TGZ':str(package)}, timeout=15)
         self.assertEqual(execute().returncode, 0)
         self.assertNotEqual(execute(expired=True).returncode, 0)

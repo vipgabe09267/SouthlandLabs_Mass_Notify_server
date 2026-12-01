@@ -62,7 +62,7 @@ refresh_served_php_workers() { printf "refresh-served-php\n" >>"$LOG_FILE"; }
 fwconsole() { printf 'FORBIDDEN fwconsole %s\n' "$*" >>"$LOG_FILE"; return 99; }
 php() { printf 'FORBIDDEN PHP hook\n' >>"$LOG_FILE"; return 99; }
 refresh_module_install() { printf 'FORBIDDEN old install\n' >>"$LOG_FILE"; return 99; }
-sign_and_verify_touched_modules() { printf 'FORBIDDEN signer\n' >>"$LOG_FILE"; return 99; }
+sign_touched_modules() { printf 'FORBIDDEN signer\n' >>"$LOG_FILE"; return 99; }
 restore_module_registration() {
   printf 'restore-module-registration\n' >>"$LOG_FILE"
   [[ "$scenario" != registration-failure ]] || return 8

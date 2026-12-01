@@ -126,7 +126,7 @@ sls_runtime_account() {
 }
 fixture_runtime_command() {
   [[ "${fixture_runtime_account_entered:-0}" = 1 ]] || return 96
-  if [[ "$#" -eq 9 && "$1 $2 $3 $4 $5 $6" == '/usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/bin/php -r' ]]; then
+  if [[ "$#" -eq 11 && "${10}" == api && "${11}" == "" && "$1 $2 $3 $4 $5 $6" == '/usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/bin/php -r' ]]; then
     printf 'http:%s\n' "$8" >>"$FIXTURE_ROOT/trace"
     if [[ "${FAKE_FRAME:-}" == oversized ]]; then
       /usr/bin/python3 -I -c 'import sys;sys.stdout.buffer.write(b"200\n"+b"x"*262145)'
@@ -164,7 +164,7 @@ fixture_runtime_command() {
         self.assertTrue(all((self.base / name).is_symlink() for name in LEGACY_NAMES))
         return result
 
-    def desktop_probe(self, stream, poll=None, enabled=True, corrupt_password=False):
+    def desktop_probe(self, stream, poll=None, enabled=True, corrupt_password=False, legacy=False, corrupt_config=False):
         fixture = self.base / 'desktop-responses.json'
         fixture.write_text(json.dumps({'stream': stream, 'poll': poll or []}))
         probe = self.base / 'LocalWebProbe.php'
@@ -186,36 +186,53 @@ final class SlsLocalWebProbe {
             throw new \\RuntimeException("Unexpected fixture transport.");
         }
         $fixture = json_decode(file_get_contents(getenv("DESKTOP_PROBE_RESPONSES")), true, 32, JSON_THROW_ON_ERROR);
-        return $fixture[$stream ? "stream" : "poll"];
+        $observations = $fixture[$stream ? "stream" : "poll"];
+        if (is_string($observations)) { throw new \\RuntimeException($observations); }
+        return $observations;
     }
 }
 ''')
         block = SOURCE.split('verify_desktop_transport() {', 1)[1].split('\nverify_media_access() {', 1)[0]
-        program = block.split("php -r '\n", 1)[1].split("\n' >>", 1)[0]
+        program = block.split("php -r '\n", 1)[1].split("\n' ", 1)[0]
         config = self.base / 'desktop-config.json'
         program = program.replace('/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config', str(config))
         program = program.replace('/usr/local/bin/sls_mass_notify/sls_config_crypto.php',
                                   str(ROOT / 'slsmassnotifyserver/bin/sls_mass_notify/sls_config_crypto.php'))
         program = program.replace('/var/www/html/admin/modules/slsmassnotifyserver/LocalWebProbe.php', str(probe))
+        program = program.replace('/var/www/html/admin/modules/slsmassnotifyserver/DesktopTransportProbe.php',
+                                  str(ROOT / 'slsmassnotifyserver/DesktopTransportProbe.php'))
+        program = program.replace('/var/www/html/admin/modules/slsmassnotifyserver/DesktopTransportProbe.php',
+                                  str(ROOT / 'slsmassnotifyserver/DesktopTransportProbe.php'))
         program = program.replace('/var/www/html/admin/modules/slsmassnotifyserver/api/sls-mass-notify/security.php',
                                   str(ROOT / 'slsmassnotifyserver/api/sls-mass-notify/security.php'))
         setup = r'''
         $key = str_repeat("K", 32); $iv = str_repeat("I", 12); $tag = "";
         $cipher = openssl_encrypt("fixture-password", "aes-256-gcm", $key, OPENSSL_RAW_DATA, $iv, $tag);
         $settings = ["public_pbx_host"=>"pbx.example.test", "desktop_auth_key"=>base64_encode($key),
-            "desktop_clients"=>[["client_id"=>"device-a", "username"=>"fixture-client",
+            "desktop_clients"=>[["client_id"=>"device-a", "name"=>"Fixture desktop", "username"=>"fixture-client",
                 "enabled"=>$argv[2] === "1", "password_enc"=>$argv[3] === "1" ? "corrupt" : "v1:" . base64_encode($iv . $tag . $cipher)]]];
-        file_put_contents($argv[1], json_encode($settings, JSON_THROW_ON_ERROR)); chmod($argv[1], 0600);
+        if ($argv[4] === "1") { unset($settings["desktop_clients"][0]["client_id"]); }
+        $bytes = $argv[5] === "1" ? "private-corrupt-config" : json_encode($settings, JSON_THROW_ON_ERROR);
+        file_put_contents($argv[1], $bytes); chmod($argv[1], 0600);
         '''
         self.trace.write_text('')
         result = subprocess.run(['php', '-r', setup + program, str(config), '1' if enabled else '0',
-                                 '1' if corrupt_password else '0'],
+                                 '1' if corrupt_password else '0', '1' if legacy else '0', '1' if corrupt_config else '0'],
                                 env={**os.environ, 'DESKTOP_PROBE_RESPONSES': str(fixture),
                                      'DESKTOP_PROBE_TRACE': str(self.trace)},
                                 capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.stdout, '')
+        self.desktop_diagnostic = result.stdout
+        if result.returncode in (0, 3, 4):
+            self.assertEqual(result.stdout, '')
         self.assertEqual(result.stderr, '')
         return result.returncode, self.trace.read_text().splitlines()
+
+    @staticmethod
+    def sse_handshake(client='device-a'):
+        return {'status': 200, 'headers': ['Content-Type: text/event-stream; charset=utf-8'],
+                'body': 'event: authenticated\ndata: ' + json.dumps({
+                    'ok': True, 'transport': 'live_sse', 'protocol_version': 2,
+                    'client_id': client, 'name': 'Fixture desktop', 'ack_path': '/api/sipnotify/desktop/ack'}) + '\n\n'}
 
     @staticmethod
     def stream_fallback():
@@ -234,11 +251,152 @@ final class SlsLocalWebProbe {
                     'cursor_parameter': 'last_event_id', 'poll_interval_seconds': 5})}
 
     def test_desktop_stream_handshake_still_requires_authenticated_sse(self):
-        response = {'status': 200, 'headers': ['Content-Type: text/event-stream; charset=utf-8'],
-                    'body': 'event: authenticated\ndata: {"ok":true,"transport":"live_sse"}\n\n'}
-        status, calls = self.desktop_probe([response])
+        status, calls = self.desktop_probe([self.sse_handshake()])
         self.assertEqual(status, 0)
         self.assertEqual(calls, ['/api/sipnotify/desktop/stream?stream_seconds=1'])
+
+    def test_capacity_and_polling_require_the_actual_json_content_type_header(self):
+        for value, accepted in (('content-type:application/json', True),
+                                ('CoNtEnT-TyPe:\tAPPLICATION/JSON ; charset=UTF-8', True),
+                                ('X-Content-Type: application/json', False),
+                                ('X-Debug: Content-Type: application/json', False),
+                                ('Content-Type: application/jsonp', False),
+                                ('Content-Type: application/json+other', False)):
+            for changed in ('stream', 'poll'):
+                with self.subTest(header=value, phase=changed):
+                    stream = self.stream_fallback()
+                    poll = self.polling_baseline()
+                    (stream if changed == 'stream' else poll)['headers'][0] = value
+                    status, calls = self.desktop_probe([stream], [poll])
+                    self.assertEqual(status, 4 if accepted else 1)
+                    self.assertEqual(len(calls), 2 if accepted or changed == 'poll' else 1)
+
+    def test_desktop_failure_reports_only_fixed_phase_cause_and_numbers(self):
+        bad_identity = self.sse_handshake('private-account-must-never-appear')
+        bad_poll = self.polling_baseline()
+        bad_poll['body'] = bad_poll['body'].replace('"count": 0', '"count": 9')
+        def observed(status, kind='', body='private-response-body', error=''):
+            return dict(status=status, headers=['Content-Type: ' + kind], body=body,
+                        port=50121, transport_error=error)
+        for stream, poll, report in (
+                ([], [], 'stream no_qualified_route 0 0 0'),
+                ('apache_inventory_changed', [], 'stream authority_changed 0 0 0'),
+                ('private-token-from-exception', [], 'stream transport_unavailable 0 0 0'),
+                ([observed(0, error='unreachable')], [], 'stream connect_failed 50121 0 1'),
+                ([observed(0, error='timeout')], [], 'stream timeout 50121 0 1'),
+                ([observed(0, error='response_limit')], [], 'stream response_limit 50121 0 1'),
+                ([self.sse_handshake(), observed(0, error='budget_exhausted')], [], 'stream budget_exhausted 50121 0 2'),
+                ([observed(301)], [], 'stream redirected 50121 301 1'),
+                ([observed(401)], [], 'stream unauthorized 50121 401 1'),
+                ([observed(403)], [], 'stream forbidden 50121 403 1'),
+                ([observed(404)], [], 'stream not_found 50121 404 1'),
+                ([observed(500)], [], 'stream http_error 50121 500 1'),
+                ([observed(200, 'text/html')], [], 'stream content_type_mismatch 50121 200 1'),
+                ([observed(200, 'text/event-stream', ': connected\n\n')], [], 'stream handshake_missing 50121 200 1'),
+                ([observed(200, 'text/event-stream', 'event: authenticated\ndata: {broken}\n\n')], [], 'stream handshake_malformed 50121 200 1'),
+                ([dict(bad_identity, port=50121)], [], 'stream identity_mismatch 50121 200 1'),
+                ([self.stream_fallback()], [], 'poll no_qualified_route 0 0 1'),
+                ([self.stream_fallback()], [observed(200, 'application/json')], 'poll cache_policy_mismatch 50121 200 2'),
+                ([self.stream_fallback()], [dict(bad_poll, port=50121, body='private-json')], 'poll invalid_json 50121 200 2'),
+                ([self.stream_fallback()], [dict(bad_poll, port=50121)], 'poll polling_mismatch 50121 200 2')):
+            with self.subTest(report=report):
+                self.assertEqual(self.desktop_probe(stream, poll)[0], 1)
+                self.assertEqual(self.desktop_diagnostic, report + '\n')
+        self.assertEqual(self.desktop_probe([], corrupt_password=True)[0], 1)
+        self.assertEqual(self.desktop_diagnostic, 'credentials credential_unavailable 0 0 0\n')
+        self.assertEqual(self.desktop_probe([], corrupt_config=True), (1, []))
+        self.assertEqual(self.desktop_diagnostic, 'config config_unavailable 0 0 0\n')
+
+    def test_desktop_diagnostic_filters_untrusted_output_before_protected_logging(self):
+        for payload, expected in (
+                ('stream forbidden 50121 403 1\n', 'phase=stream cause=forbidden port=50121 http=403 attempts=1'),
+                ('stream private-token 50121 403 1\n', 'cause=probe_process_failed'),
+                ('stream forbidden 99999 403 1\n', 'cause=probe_process_failed'),
+                ('stream forbidden 80 999 1\n', 'cause=probe_process_failed'),
+                ('stream forbidden 80 403 9999\n', 'cause=probe_process_failed'),
+                ('stream forbidden 80 403 1\nprivate-token\n', 'cause=probe_process_failed'),
+                ('private-token' * 4000, 'cause=probe_process_failed')):
+            with self.subTest(expected=expected, length=len(payload)):
+                self.log.write_text('')
+                result = self.run_helper('''exec {INSTALL_LOG_FD}>>"$LOG_FILE"
+fixture_runtime_command() { printf '%s' "$DIAGNOSTIC_FIXTURE"; printf 'private-token stderr\\n' >&2; return 1; }
+verify_desktop_transport
+''', DIAGNOSTIC_FIXTURE=payload)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, self.log.read_text())
+                self.assertNotIn('private-token', self.log.read_text() + result.stdout + result.stderr)
+
+    def test_desktop_process_deadline_and_authority_failure_report_the_failed_stage(self):
+        for failure, phase in (
+                ('fixture_runtime_command() { return 124; }', 'phase=process cause=outer_deadline'),
+                ('capture_local_web_probe_authority() { return 1; }', 'phase=authority cause=inventory_unavailable')):
+            with self.subTest(phase=phase):
+                result = self.run_helper(failure + '\nverify_desktop_transport')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(phase, result.stdout)
+
+    def test_desktop_storage_failure_is_classified_across_all_listeners(self):
+        failure={'status':503, 'headers':['Content-Type: application/json'],
+                 'body':json.dumps({'ok':False,'error':'rate_limit_storage_unavailable',
+                                    'reason':'state_invalid','retryable':True})}
+        valid=self.sse_handshake()
+        for group in ([failure],[valid,failure],[failure,valid],[self.stream_fallback(),failure]):
+            with self.subTest(group=group):
+                self.assertEqual(self.desktop_probe(group)[0], 6)
+        self.assertEqual(self.desktop_probe([self.stream_fallback()], [self.polling_baseline(),failure])[0],6)
+        unrelated=dict(failure,body='<html>Unavailable</html>')
+        self.assertEqual(self.desktop_probe([unrelated,valid])[0],0)
+
+    def test_sse_payload_binds_the_authenticated_event_to_the_selected_device(self):
+        self.assertEqual(self.desktop_probe([self.sse_handshake('unrelated-device')])[0],1)
+        valid=self.sse_handshake()
+        split=dict(valid,body='event: authenticated\ndata: {}\n\nevent: sibling\ndata: '+valid['body'].split('data: ',1)[1])
+        self.assertEqual(self.desktop_probe([split])[0],1)
+        wrong=dict(valid,body=valid['body'].replace('"ok": true','"ok": false'))
+        self.assertEqual(self.desktop_probe([wrong])[0],1)
+        exhausted={'status':0,'body':'','headers':[],'transport_error':'budget_exhausted'}
+        self.assertEqual(self.desktop_probe([valid,exhausted])[0],1)
+
+    def test_signed_desktop_event_with_cursor_and_retry_in_same_frame(self):
+        from_body=self.sse_handshake()
+        actual='retry: 1000\nid: @sls:empty\n'+from_body['body']
+        for separator in ('\n','\r\n','\r'):
+            with self.subTest(separator=separator):
+                row=dict(from_body,body=actual.replace('\n',separator))
+                self.assertEqual(self.desktop_probe([row])[0],0)
+
+    def test_eventsource_data_stays_in_its_first_complete_dispatched_event(self):
+        row=self.sse_handshake()
+        body=row['body']
+        metadata=': heartbeat\n\nretry: 1000\nid: @sls:empty\n'
+        multi=body.replace(' "transport"', '\ndata: "transport"', 1)
+        self.assertEqual(self.desktop_probe([dict(row,body=metadata+multi)])[0],0)
+        for invalid in (body.rstrip('\n')+'\n','event: other\ndata: {}\n\n'+body,
+                        'event: authenticated\ndata: {}\n\n'+body,
+                        body.replace('data: ', 'event: other\ndata: ', 1),
+                        body.replace('data: ', 'data: {"ok":true}\ndata: ', 1)):
+            with self.subTest(case=invalid[:40]):
+                self.assertEqual(self.desktop_probe([dict(row,body=invalid)])[0],1)
+
+    def test_legacy_account_without_client_id_binds_to_its_saved_name(self):
+        hello=self.sse_handshake('')
+        self.assertEqual(self.desktop_probe([hello],legacy=True)[0],0)
+        other=dict(hello,body=hello['body'].replace('Fixture desktop','Other desktop'))
+        self.assertEqual(self.desktop_probe([other],legacy=True)[0],1)
+        unknown=self.polling_baseline()
+        body=json.loads(unknown['body'])
+        body['client']={'client_id':'','name':'Fixture desktop'}
+        unknown['body']=json.dumps(body)
+        self.assertEqual(self.desktop_probe([self.stream_fallback()],[unknown],legacy=True)[0],4)
+
+    def test_storage_response_produces_a_protected_category_and_fixed_remediation(self):
+        result=self.run_helper('''fixture_runtime_command() { return 6; }
+if verify_desktop_transport; then exit 80; fi
+printf '%s\n' "$INSTALL_ERROR_CATEGORY"
+''')
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('desktop_rate_storage_unavailable',result.stdout)
+        self.assertIn('HTTP 503',result.stdout)
 
     def test_desktop_fpm_and_full_stream_capacity_verify_authenticated_cursor_polling(self):
         for reason in ('php_fpm_worker_pool', None):
@@ -288,6 +446,12 @@ final class SlsLocalWebProbe {
             poll = self.polling_baseline(); poll['body'] = raw
             status, calls = self.desktop_probe([self.stream_fallback()], [poll])
             self.assertEqual((status, len(calls)), (1, 2))
+
+    def test_polling_does_not_hide_an_identified_peer_returning_another_client(self):
+        other=self.polling_baseline()
+        other['body']=other['body'].replace('device-a','device-b')
+        for responses in ([other,self.polling_baseline()],[self.polling_baseline(),other]):
+            self.assertEqual(self.desktop_probe([self.stream_fallback()],responses)[0],1)
 
     def test_desktop_polling_requires_success_json_and_uncached_response(self):
         for code, headers in ((401, ['Content-Type: application/json', 'Cache-Control: no-store']),
@@ -406,6 +570,25 @@ verify_ami_with_repair
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("live-paging authorization", self.log.read_text())
 
+    def test_media_snapshot_reads_only_bounded_regular_input(self):
+        script='source "$1"; sls_supervised_as_asterisk(){ /usr/bin/env "$@"; }; snapshot_install_media "$2"'
+        good=self.base/'generated-media'
+        good.write_bytes(b'bounded generated fixture')
+        for name in ('regular','empty','oversize','directory','symlink','fifo'):
+            with self.subTest(name=name):
+                sample=good
+                if name!='regular':
+                    sample=self.base/name
+                    if name=='empty':sample.touch()
+                    elif name=='oversize':sample.write_bytes(b'x'*262145)
+                    elif name=='directory':sample.mkdir()
+                    elif name=='symlink':sample.symlink_to(good)
+                    else:os.mkfifo(sample)
+                proc=subprocess.run(['/bin/bash','-c',script,'fixture',str(ROOT/'tools/install_release.sh'),str(sample)],
+                    capture_output=True,timeout=4)
+                self.assertEqual(proc.returncode==0,name=='regular',proc.stderr)
+                self.assertEqual(proc.stdout,good.read_bytes() if name=='regular' else b'')
+
     def test_render_probe_accepts_only_exact_bytes_or_explicit_policy_denial(self):
         block = SOURCE.split('  verify_media_access || { rm -f "$media_probe" "$media_fetch"; exit 1; }', 1)[1]
         block = block.split('  log "Verifying Asterisk PJSIP contact inventory', 1)[0]
@@ -417,8 +600,8 @@ verify_ami_with_repair
         )
         for code, body, restricted, expected in (
             ('200', 'fixture-image', False, 0), ('200', 'wrong-image', False, 1),
-            ('403', '{"error":"media_network_denied"}', True, 0),
-            ('403', '{"error":"media_network_denied"}', False, 1),
+            ('403', '{"ok":false,"error":"media_network_denied"}', True, 0),
+            ('403', '{"ok":false,"error":"media_network_denied"}', False, 1),
             ('403', 'Apache denied this path', True, 1), ('404', 'missing', False, 1),
         ):
             with self.subTest(code=code, restricted=restricted, body=body):
@@ -431,7 +614,13 @@ verify_ami_with_repair
 media_probe="$FIXTURE_ROOT/media.png"
 media_fetch="$FIXTURE_ROOT/fetch"
 local_web_probe() { cat "$FIXTURE_ROOT/http-body" >"$2"; printf '%s' "$FAKE_HTTP"; }
-identify() { printf '480 272 8 sRGB None'; }
+sls_supervised_as_asterisk() {
+  case "$5" in
+    /usr/bin/python3) command /usr/bin/env "$@" ;;
+    /usr/bin/identify) printf '480 272 8 sRGB None' ;;
+    *) return 96 ;;
+  esac
+}
 '''
                 result = self.run_helper(script + block, FAKE_HTTP=code)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -467,6 +656,22 @@ class NativeWeatherProbeStorage(unittest.TestCase):
         self.spool.chmod(0o710)
         self.log = self.base/'installer.log'
         self.log.touch(mode=0o600)
+
+    def test_generated_image_snapshot_and_identity_run_under_the_producing_account(self):
+        target=self.spool/'generated.png'
+        os.chown(self.spool,self.account.pw_uid,self.account.pw_gid)
+        script=r'''source "$1"
+sls_supervised_as_asterisk(){ /usr/sbin/runuser -u asterisk -- "$@"; }
+/usr/sbin/runuser -u asterisk -- /usr/bin/convert -size 480x272 'xc:#991b1b' -font DejaVu-Sans-Bold -fill white -gravity center -pointsize 24 -annotate +0+0 'SLL render test' -colorspace sRGB -depth 8 -interlace none -strip "PNG24:$2"
+snapshot_install_media "$2" > "$3"
+sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 5 /usr/bin/identify -limit memory 16MiB -limit map 32MiB -limit disk 0 -format '%w %h %[bit-depth] %[colorspace] %[interlace]' png:- <"$3"
+'''
+        snapshot=self.base/'snapshot'
+        p=subprocess.run(['bash','-c',script,'fixture',str(INSTALLER),str(target),str(snapshot)],
+                         capture_output=True,text=True,timeout=10)
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertIn(p.stdout,['480 272 8 sRGB None','480 272 8 RGB None'])
+        self.assertEqual(snapshot.read_bytes(),target.read_bytes())
 
     def native_shell(self, body):
         harness = r'''

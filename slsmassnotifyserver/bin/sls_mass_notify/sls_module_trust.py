@@ -8,7 +8,10 @@ This module never bootstraps PHP or executes a FreePBX module.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
+import errno
+import fcntl
 import hashlib
 import types
 import io
@@ -31,6 +34,8 @@ PUBLIC_KEY = b'-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAFMDOgOaBGcaI8d+v0w/NX
 MAX_MANIFEST = 8 * 1024 * 1024
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_FILES = 20000
+FRAMEWORK_COMPOSER = 'admin/libraries/Composer/'
+COMPOSER_ANCHORS = frozenset({'composer.json', 'composer.lock', 'vendor/autoload.php'})
 DIGEST = re.compile(r'[a-f0-9]{64}\Z')
 MODULE = re.compile(r'[a-z][a-z0-9_]{0,63}\Z')
 
@@ -200,6 +205,11 @@ def parse_manifest(body: bytes) -> dict:
                 or entry['target'] != 'admin/images/spinner.gif'
                 or entry['link_target'] != 'admin/modules/core/images/spinner.gif'):
             raise TrustError('only the exact reviewed Framework/Core spinner asset link is supported')
+    if 'complete_framework_composer_tree' in source:
+        if (source['complete_framework_composer_tree'] is not True or data['module'] != 'framework'
+                or source['kind'] != 'reviewed-upstream-and-overlays'
+                or not all(FRAMEWORK_COMPOSER + name in targets for name in COMPOSER_ANCHORS)):
+            raise TrustError('complete Framework Composer authority requires a reviewed Framework inventory with Composer metadata and autoload')
     uninstall = data.get('uninstall')
     if uninstall is not None:
         allowed_remove = {'sections/SlsMassNotifyAnnouncement.class.php', 'views/sections/sls-mass-notify-announcement.php'} if data['module'] == 'dashboard' else set()
@@ -299,13 +309,15 @@ def ignored_generated(module: str, path: str) -> bool:
     return module == 'dashboard' and bool(re.fullmatch(r'assets/less/cache/lessphp_[a-zA-Z0-9]+\.(?:css|list|lesscache)', path))
 
 
-def inventory_tree(root: Path, module: str) -> set[str]:
+def inventory_tree(root: Path, module: str, *, complete=False) -> set[str]:
     found = set()
     visited = 0
     fd = directory(root)
     def visit(parent, prefix=''):
         nonlocal visited
-        for name in os.listdir(parent):
+        directory_stamp = os.fstat(parent).st_ctime_ns if complete else None
+        names = os.listdir(parent)
+        for name in names:
             visited += 1
             if visited > MAX_FILES * 2:
                 raise TrustError('module tree exceeds inspection limit')
@@ -320,17 +332,42 @@ def inventory_tree(root: Path, module: str) -> set[str]:
                 finally:
                     os.close(child)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                if not ignored_generated(module, rel):
+                if complete or not ignored_generated(module, rel):
                     found.add(rel)
                     if len(found) > MAX_FILES:
                         raise TrustError('module tree exceeds inventory limit')
             else:
                 raise TrustError('unsafe link or special module file: ' + rel)
+        if complete:
+            # A native update can add a file within the same filesystem clock tick.
+            if set(os.listdir(parent)) != set(names) or os.fstat(parent).st_ctime_ns != directory_stamp:
+                raise TrustError('directory changed during complete inventory')
     try:
         visit(fd)
+        if complete:
+            current = directory(root)
+            try:
+                if not os.path.samestat(os.fstat(fd), os.fstat(current)):
+                    raise TrustError('root directory changed during complete inventory')
+            finally:
+                os.close(current)
     finally:
         os.close(fd)
     return found
+
+
+def check_framework_composer_tree(data, webroot):
+    """Compare the dedicated dependency directory only for an explicitly complete site review."""
+    if data['source'].get('complete_framework_composer_tree') is not True:
+        return
+    expected = {entry['target'][len(FRAMEWORK_COMPOSER):] for entry in data['files'].values()
+                if entry['target'].startswith(FRAMEWORK_COMPOSER)}
+    if data['module'] != 'framework' or not COMPOSER_ANCHORS <= expected:
+        raise TrustError('approved Framework Composer layout has changed and needs independent review')
+    actual = inventory_tree(webroot / FRAMEWORK_COMPOSER, 'framework', complete=True)
+    if actual != expected:
+        raise TrustError('Framework Composer inventory differs: unexpected=' + repr(sorted(actual - expected)[:8])
+                         + ', missing=' + repr(sorted(expected - actual)[:8]))
 
 
 def check_reviewed_omissions(data, webroot):
@@ -383,6 +420,11 @@ def check(root: Path, module: str, webroot: Path, *, uninstalled=False, uninstal
     if actual != expected:
         extra, missing = sorted(actual - expected), sorted(expected - actual)
         raise TrustError('approved module inventory mismatch; unexpected=' + repr(extra[:8]) + ', missing=' + repr(missing[:8]))
+    check_file_contents(data, webroot, uninstalling=uninstalling)
+    return data
+
+
+def check_file_contents(data, webroot, *, uninstalling=False):
     total = 0
     for name, entry in data['files'].items():
         if 'link_target' in entry:
@@ -412,7 +454,7 @@ def check(root: Path, module: str, webroot: Path, *, uninstalled=False, uninstal
             allowed.add(data['uninstall']['replace'][name])
         if digest(body) not in allowed:
             raise TrustError('file differs from approved inventory: ' + name)
-    return data
+    check_framework_composer_tree(data, webroot)
 
 
 def emit_hashes(root: Path, module: str, webroot: Path, *, uninstalled=False) -> str:
@@ -472,6 +514,233 @@ def matching_signature(parent, name, expected, *, moved=False):
     return current
 
 
+STAGED_SIGNATURE = re.compile(r'(\.module\.sig\.sls-([a-f0-9]{24}))/next\Z')
+SITE_SIGNING_HOME = Path('/root/.gnupg-sls-mass-notify')
+SIGNING_LOCK = Path('/run/lock/sls-mass-notify-signing.lock')
+
+
+def verified_site_signature(body, files, *, home=SITE_SIGNING_HOME):
+    """Verify the local signer and its entire hash table using only the public keyring."""
+    if (len(body)>MAX_MANIFEST or not body.startswith(b'-----BEGIN PGP SIGNED MESSAGE-----\n')
+            or body.count(b'-----BEGIN PGP SIGNED MESSAGE-----')!=1
+            or body.count(b'-----BEGIN PGP SIGNATURE-----')!=1
+            or not body.endswith(b'-----END PGP SIGNATURE-----\n')
+            or body.count(b'-----END PGP SIGNATURE-----')!=1 or not body.isascii()):
+        return False
+    fingerprint = read(home/'sls-signing-fingerprint', 128, protected=True).strip()
+    if not re.fullmatch(rb'[0-9A-F]{40}', fingerprint):
+        return False
+    keyring = read(home/'pubring.kbx', MAX_MANIFEST, protected=True)
+    account = pwd.getpwnam('nobody')
+    if account.pw_uid == 0 or not keyring:
+        raise TrustError('Isolated verification of the local signing key is unavailable')
+    # The verifier receives public material on one sealed descriptor. It has
+    # no access to the PBX's private keyring or any writable scratch directory.
+    descriptor=os.memfd_create('sll-public-keyring.kbx',os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)
+    with os.fdopen(descriptor,'w+b') as public:
+        public.write(keyring)
+        public.flush()
+        os.fchmod(descriptor,0o444)
+        fcntl.fcntl(descriptor,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
+        public.seek(0)
+        verification = subprocess.run(
+            ['/usr/bin/gpgv','--homedir','/','--keyring','/proc/self/fd/'+str(descriptor),'--status-fd','2','--output','-'],
+            input=body, capture_output=True, timeout=12, pass_fds=(descriptor,), user=account.pw_uid, group=account.pw_gid,
+            extra_groups=(), cwd='/', env={'PATH':'/usr/bin:/bin','HOME':'/','LC_ALL':'C'})
+    signatures = [line.split()[2:3] for line in verification.stderr.splitlines()
+                  if line.startswith(b'[GNUPG:] VALIDSIG ')]
+    if verification.returncode or signatures != [[fingerprint]]:
+        return False
+    config, marker, table = verification.stdout.partition(b'[hashes]\n')
+    header = (rb'\[config\]\nversion=1\nhash=sha256\nsignedwith='+fingerprint[-16:]
+              +rb"\nsignedby='SLL Mass Notify Servers Local Signing <root@[A-Za-z0-9.-]{1,253}>'"
+              +rb'\nrepo=local\ntimestamp=[0-9]{1,16}\.[0-9]{4}\n\Z')
+    if not marker or not re.search(header, config):
+        return False
+    expected = ''.join(name+' = '+files[name]['sha256']+'\n' for name in sorted(files)).encode()
+    return table == expected
+
+
+def staged_signature_identity(parent, name):
+    """Read the sole pending regular file without following a web-controlled name."""
+    fd = os.open(name, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC, dir_fd=parent)
+    try:
+        before = os.fstat(fd)
+        if before.st_mode & 0o7002 or before.st_dev != os.fstat(parent).st_dev:
+            raise TrustError('Unsafe interrupted signing directory or mount')
+        # Testing for a second entry bounds the read even in a changing directory.
+        with os.scandir(fd) as entries:
+            first = next(entries,None)
+            if first is None or first.name != 'next' or next(entries,None) is not None:
+                raise TrustError('Interrupted signing directory contains other evidence')
+        body, info = read_entry(fd, 'next', MAX_MANIFEST)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (not os.path.samestat(before,current) or os.fstat(fd).st_ctime_ns != before.st_ctime_ns
+                or info.st_mode & 0o7002 or info.st_dev != before.st_dev
+                or before.st_uid not in (0,info.st_uid) or before.st_gid not in (0,info.st_gid)):
+            raise TrustError('Interrupted signing evidence changed during inspection')
+        return body, {'directory':[before.st_dev,before.st_ino], 'pending':signature_identity(info,body)}
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def recovery_signer_lock(path):
+    parent = directory(path.parent, protected=True)
+    try:
+        fd = os.open(path.name, os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,
+                     0o600, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size
+                    or info.st_uid or info.st_gid or info.st_mode & 0o7022):
+                raise TrustError('Unsafe local signing lease')
+            deadline = time.monotonic()+30
+            while True:
+                try:
+                    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TrustError('Local module signing is active. Retry when it finishes.')
+                    time.sleep(.2)
+            if not os.path.samestat(info,os.stat(path.name,dir_fd=parent,follow_symlinks=False)):
+                raise TrustError('Local signing lease changed')
+            yield
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def signature_quarantine(root, webroot, device):
+    # Moving the whole directory with RENAME_NOREPLACE preserves open file identities
+    # and every byte. Never copy-and-delete across a filesystem boundary.
+    for parent, name in ((root,'signature-quarantine'),(webroot.parent,'.sll-signature-quarantine')):
+        try:
+            fd=directory(parent,protected=True)
+        except (OSError,TrustError):
+            continue
+        try:
+            if os.fstat(fd).st_dev == device:
+                return parent/name
+        finally:
+            os.close(fd)
+    raise TrustError('Preserve the signing residue. Recovery needs a protected directory on the web filesystem.')
+
+
+def signature_receipt_identity(record):
+    # fwconsole chown can run after a reboot. Both signatures and their present
+    # permissions were freshly validated; keep the original receipt for audit.
+    def file_identity(entry):
+        return {key:value for key,value in entry.items() if key not in ('uid','gid','mode','ctime_ns')}
+    return {**record,'live':file_identity(record['live']),
+            'staged':{**record['staged'],'pending':file_identity(record['staged']['pending'])}}
+
+
+def preserve_signature_stage(root, webroot, module, parent, stage, evidence):
+    quarantine=signature_quarantine(root,webroot,os.fstat(parent).st_dev)
+    prepare_root(quarantine)
+    case=quarantine/(module+'-'+stage.rsplit('-',1)[1])
+    with os.scandir(quarantine) as cases:
+        for count,_ in enumerate(cases,1):
+            if count>=32 and not case.exists():
+                raise TrustError('Local signing recovery evidence reached its retention bound. Preserve it for review.')
+            if count>32:
+                raise TrustError('Unexpected local signing evidence inventory')
+    prepare_root(case)
+    record=case/'receipt.json'
+    saved={'schema':1,'module':module,'stage':stage,**evidence}
+    try:
+        existing=json.loads(read(record,16384,protected=True))
+    except FileNotFoundError:
+        atomic(record,json.dumps(saved,sort_keys=True).encode())
+    else:
+        if signature_receipt_identity(existing) != signature_receipt_identity(saved):
+            raise TrustError('A different signature recovery receipt already uses this name')
+    # Persist the directory chain before the original directory can move.
+    for path in (case,quarantine,quarantine.parent):
+        fd=directory(path,protected=True)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+    dest=directory(case,protected=True)
+    try:
+        matching_signature(parent,'module.sig',evidence['live'])
+        if staged_signature_identity(parent,stage)[1] != evidence['staged']:
+            raise TrustError('Pending signature identity changed. Preserve the original directory.')
+        rename_signature(parent,stage,dest,'original')
+        os.fsync(parent)
+        os.fsync(dest)
+        try:
+            if staged_signature_identity(dest,'original')[1] != evidence['staged']:
+                raise TrustError('Another writer changed the pending signature during recovery')
+            matching_signature(parent,'module.sig',evidence['live'])
+        except (OSError,TrustError):
+            rename_signature(dest,'original',parent,stage)
+            os.fsync(parent)
+            os.fsync(dest)
+            raise
+    finally:
+        os.close(dest)
+
+
+def recover_staged_signatures(root, webroot, report, *, apply=False, lock=SIGNING_LOCK):
+    """Preserve a proven interrupted local publication and retain strict stock approval."""
+    review=json.loads(read(report,65536,protected=True))
+    if (not isinstance(review,dict) or set(review)!={'schema','approved','differences'}
+            or type(review['schema']) is not int or review['schema']!=1 or review['approved'] is not False
+            or not isinstance(review.get('differences'),list) or not 1<=len(review['differences'])<=4):
+        raise TrustError('A bounded independent stock comparison is required')
+    requested={}
+    for row in review['differences']:
+        if (not isinstance(row,dict) or set(row)!={'module','path','reason'}
+                or row['module'] not in ('dashboard','framework') or row['reason']!='unexpected file'
+                or not isinstance(row['path'],str) or not STAGED_SIGNATURE.fullmatch(row['path'])):
+            raise TrustError('The stock review includes a difference outside interrupted local signing')
+        paths=requested.setdefault(row['module'],set())
+        if row['path'] in paths:
+            raise TrustError('Duplicate interrupted signing entry')
+        paths.add(row['path'])
+    with contextlib.ExitStack() as stack:
+        if apply:
+            stack.enter_context(recovery_signer_lock(lock))
+        plans=[]
+        for module,paths in requested.items():
+            data,_=load(root,module)
+            files=data['files']
+            module_path=webroot/'admin/modules'/module
+            parent=directory(module_path)
+            stack.callback(os.close,parent)
+            actual=inventory_tree(module_path,module)
+            expected={name for name,entry in files.items() if entry['target'].startswith('admin/modules/'+module+'/')}
+            if paths & expected or expected-actual or actual-expected-paths:
+                raise TrustError('Other module inventory differences require independent review')
+            check_reviewed_omissions(data,webroot)
+            check_file_contents(data,webroot)
+            present=actual-expected
+            if not present:  # A concurrent signer already completed. Repeat ordinary strict preflight.
+                continue
+            live,info=read_entry(parent,'module.sig',MAX_MANIFEST)
+            if info.st_mode & 0o7002 or not verified_site_signature(live,files):
+                raise TrustError('Current signature does not prove this entire approved local inventory')
+            for name in sorted(present):
+                stage=name.split('/')[0]
+                body,identity=staged_signature_identity(parent,stage)
+                pending=identity['pending']
+                if (pending['uid']!=info.st_uid or pending['gid']!=info.st_gid
+                        or not verified_site_signature(body,files)):
+                    raise TrustError('Pending signature does not prove this entire approved local inventory')
+                signature_quarantine(root,webroot,os.fstat(parent).st_dev)
+                plans.append((module,parent,stage,{'staged':identity,'live':signature_identity(info,live),
+                             'approved_files_sha256':file_table_digest(files)}))
+        if apply:
+            for module,parent,stage,evidence in plans:
+                preserve_signature_stage(root,webroot,module,parent,stage,evidence)
+            for module in requested:
+                check(root,module,webroot)
+        return len(plans)
+
+
 def guarded_signature(module, module_path, action, path, account, receipt, previous):
     parent = directory(module_path)
     try:
@@ -525,14 +794,35 @@ def change_guarded_signature(parent, module_path, receipt, journal, expected, su
     placed = False
     private_stage = False
     pinned = -1
+    workspace = -1
+    anonymous = -1
+    next_parent, next_name = stage, 'next'
     try:
         stage_info = os.fstat(stage)
         if stage_info.st_uid != 0 or stage_info.st_mode & 0o077 or os.listdir(stage):
             raise TrustError('private signature staging directory changed')
         private_stage = True
         if successor is not None:
-            fd = os.open('next', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=stage)
-            prepared = True
+            # Keep an unplaced successor out of the signed web inventory. A
+            # hard interruption discards an unnamed inode on split filesystems.
+            # The original, potentially independently written 'held' file
+            # retains the guarded publication and recovery semantics below.
+            workspace = directory(receipt.parent, protected=True)
+            work_info = os.fstat(workspace)
+            if work_info.st_dev == stage_info.st_dev and not work_info.st_mode & 0o077:
+                next_parent, next_name = workspace, 'pending-' + stage_name[-24:]
+            elif hasattr(os,'O_TMPFILE'):
+                try:
+                    anonymous = os.open('.', os.O_TMPFILE|os.O_RDWR|os.O_CLOEXEC, 0o600, dir_fd=stage)
+                except OSError as error:
+                    if error.errno not in (errno.EOPNOTSUPP,errno.EINVAL,errno.EISDIR,errno.ENOSYS):
+                        raise
+            if anonymous >= 0:
+                fd=os.dup(anonymous)
+            else:
+                fd=os.open(next_name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,
+                           0o600,dir_fd=next_parent)
+                prepared=True
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(successor)
                 stream.flush()
@@ -540,6 +830,8 @@ def change_guarded_signature(parent, module_path, receipt, journal, expected, su
                 os.fchmod(stream.fileno(), 0o644)
                 os.fsync(stream.fileno())
                 next_identity = signature_identity(os.fstat(stream.fileno()), successor)
+            if prepared and next_parent != stage:
+                os.fsync(next_parent)
         os.fsync(stage)
         os.fsync(parent)
         publishing = journal['phase'] == 'backup'
@@ -554,7 +846,10 @@ def change_guarded_signature(parent, module_path, receipt, journal, expected, su
             held = True
             matching_signature(stage, 'held', expected, moved=True)
         if successor is not None:
-            rename_signature(stage, 'next', parent, 'module.sig')
+            if anonymous >= 0:
+                os.link('/proc/self/fd/'+str(anonymous),'module.sig',dst_dir_fd=parent,follow_symlinks=True)
+            else:
+                rename_signature(next_parent,next_name,parent,'module.sig')
             prepared = False
             placed = True
             journal['published'] = matching_signature(parent, 'module.sig', next_identity, moved=True)
@@ -593,11 +888,13 @@ def change_guarded_signature(parent, module_path, receipt, journal, expected, su
                 os.close(pinned)
             try:
                 if prepared:
-                    os.unlink('next', dir_fd=stage)
+                    os.unlink(next_name, dir_fd=next_parent)
                 if private_stage and not os.listdir(stage) and os.path.samestat(
                         stage_info, os.stat(stage_name, dir_fd=parent, follow_symlinks=False)):
                     os.rmdir(stage_name, dir_fd=parent)
             finally:
+                if workspace >= 0:os.close(workspace)
+                if anonymous >= 0:os.close(anonymous)
                 os.close(stage)
 
 
@@ -823,6 +1120,10 @@ def main() -> int:
     parser.add_argument('--root', type=Path, default=ROOT)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('storage')
+    staged = commands.add_parser('recover-staged-signatures')
+    staged.add_argument('--web-root', type=Path, required=True)
+    staged.add_argument('--review', type=Path, required=True)
+    staged.add_argument('--apply', action='store_true')
     vendor_signature = commands.add_parser('framework-vendor-signature')
     vendor_signature.add_argument('--web-root', type=Path, required=True)
     vendor_signature.add_argument('--digest', action='store_true')
@@ -856,6 +1157,12 @@ def main() -> int:
         raise TrustError('module trust operations require root')
     if args.command == 'storage':
         print(json.dumps(storage_report(args.root), separators=(',', ':')))
+    elif args.command == 'recover-staged-signatures':
+        count=recover_staged_signatures(args.root,args.web_root,args.review,apply=args.apply)
+        if args.apply:
+            print(f'Preserved {count} independently verified interrupted signing directories. Rechecking full stock approval.')
+        else:
+            print(f'Found {count} verified interrupted signing directories. The authenticated installer can preserve them during upgrade.')
     elif args.command == 'framework-vendor-signature':
         value = framework_vendor_signature_digest(args.root, args.web_root)
         if value is None:

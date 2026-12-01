@@ -20,10 +20,12 @@ $check($audience['webhooks'] === [] && !str_contains(json_encode($audience), 'ht
 $settings['desktop_clients'][0]['client_id'] = 'replacement';
 $changed = ControlContract::audiences($principal, $settings);
 $check($changed['announcement_groups'] === [] && $changed['desktop_clients'] === [] && $changed['phone_targets'] === [], 'A stale desktop binding authorized discovery of a changed saved audience.');
-$fleetReport=['schema'=>1,'private_configuration'=>'SECRET','clients'=>[['client_id'=>'desktop_a','username'=>'alice','password_enc'=>'SECRET'],['client_id'=>'outsider','username'=>'other']]];
+$fleetReport=['schema'=>1,'minimum_version'=>'1.0.15-beta','private_configuration'=>'SECRET','clients'=>[['client_id'=>'desktop_a','username'=>'alice','password_enc'=>'SECRET','compatibility'=>'stale_report','upgrade_required'=>true],['client_id'=>'outsider','username'=>'other']]];
 $settings['desktop_clients'][0]['client_id']='desktop_a';
 $projected=ControlContract::fleet($principal,$settings,$fleetReport);
 $check(count($projected['clients'])===1&&$projected['clients'][0]['client_id']==='desktop_a'&&!str_contains(json_encode($projected),'SECRET'),'Saved-group fleet permission leaked a secret or excluded its reviewed desktop.');
+$check($projected['minimum_version'] === '1.0.15-beta' && ($projected['clients'][0]['upgrade_required'] ?? null) === true,
+    'Fleet API omitted the effective minimum or the update flag for an authorized stale client.');
 $settings['desktop_clients'][0]['client_id']='replacement';
 $check(ControlContract::fleet($principal,$settings,$fleetReport)['clients']===[],'A reassigned desktop username inherited fleet access.');
 $restricted = ControlContract::capabilities($principal);

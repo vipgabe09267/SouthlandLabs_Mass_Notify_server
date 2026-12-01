@@ -88,26 +88,38 @@ check_served_packages() {
             result=subprocess.run(['/usr/bin/python3','-I','-c',CODE],
                 capture_output=True,text=True,timeout=15,env=env)
             if observe_local:
-                discovery=subprocess.run(['/usr/sbin/apache2ctl','-t','-D','DUMP_VHOSTS','-D','DUMP_CONFIG',
-                    '-C','LoadModule info_module /usr/lib/apache2/modules/mod_info.so'],
-                    capture_output=True,text=True,timeout=10,env=env)
-                self.assertEqual(discovery.returncode,0,discovery.stderr)
-                before,marker,effective=discovery.stdout.partition('# In file:')
-                self.assertTrue(marker,'The native route observation requires effective DUMP_CONFIG')
                 probe=r'''namespace FreePBX\modules {
 require dirname($argv[1],2).'/tools/fixtures/local_web_curl.php';
 $GLOBALS['localWebCurlObserver']=static function($url,$options){$GLOBALS['requests'][]=$url;return '{}';};
 }
 namespace {require $argv[1];$GLOBALS['requests']=[];
 try { iterator_to_array(\FreePBX\modules\SlsLocalWebProbe::responses('pbx.audit.invalid',
-$argv[4],['Authorization: Bearer inert-scope-fixture'],1,$argv[2],$argv[3])); }
-catch (\RuntimeException $error) {}
-echo json_encode($GLOBALS['requests']);}
+$argv[2],['Authorization: Bearer inert-scope-fixture'],1,null,null,$diagnostics)); }
+catch (\RuntimeException $error) {
+    if (($diagnostics['category'] ?? null)!=='apache_no_qualified_route' || $GLOBALS['requests']) { throw $error; }
+}
+echo json_encode(['requests'=>$GLOBALS['requests'],'category'=>$diagnostics['category']]);}
 '''
-                observed=subprocess.run(['/usr/bin/php','-r',probe,str(ROOT/'slsmassnotifyserver/LocalWebProbe.php'),before,effective,request_path],
-                    capture_output=True,text=True,timeout=5)
-                self.assertEqual(observed.returncode,0,observed.stderr)
-                result.local_requests=json.loads(observed.stdout)
+                php=['/usr/bin/php','-r',probe,str(ROOT/'slsmassnotifyserver/LocalWebProbe.php'),request_path]
+                # Exercise the two production inventory paths. Removing only the
+                # "# In file:" prefix from a combined dump invents an Apache
+                # directive consisting of a bare filename.
+                root_capture=r'''source "$1"
+LOG_FILE="$2/log"; capture_local_web_probe_authority || exit 1
+export SLS_LOCAL_WEB_CONFIG_DUMP SLS_LOCAL_WEB_VHOST_DUMP
+shift 2
+exec "$@"
+'''
+                direct_env={k:v for k,v in env.items() if k not in ('SLS_LOCAL_WEB_CONFIG_DUMP','SLS_LOCAL_WEB_VHOST_DUMP')}
+                raw=subprocess.run(php,capture_output=True,text=True,timeout=12,env=direct_env)
+                filtered=subprocess.run(['/bin/bash','-c',root_capture,'fixture',str(ROOT/'tools/install_release.sh'),
+                    str(base),*php],capture_output=True,text=True,timeout=12,env=direct_env)
+                self.assertEqual(raw.returncode,0,raw.stderr)
+                self.assertEqual(filtered.returncode,0,filtered.stderr)
+                observed=json.loads(raw.stdout)
+                self.assertEqual(observed,json.loads(filtered.stdout),'Native and root-filtered route evidence disagree')
+                self.assertEqual(observed['category'],'qualified' if observed['requests'] else 'apache_no_qualified_route')
+                result.local_requests=observed['requests']
             self.assertFalse((base/'pid').exists())
             return result
 
@@ -197,6 +209,8 @@ echo json_encode($GLOBALS['requests']);}
             (handler,pool.replace('user=asterisk','user=www-data'),'must run as asterisk'),
             (handler,pool.replace('group=asterisk','group=www-data'),'asterisk primary group'),
             (handler,pool+'php_admin_value[disable_functions]=proc_open\n','disables required functions'),
+            (handler,pool+'php_admin_value[disable_functions]=fsync\n','fsync'),
+            (handler,pool+'php_value[disable_functions]=sodium_crypto_pwhash\n','sodium_crypto_pwhash'),
             (handler.replace('unix:/run/php/desktop.sock|fcgi://localhost','fcgi://192.0.2.1:9000'),pool,'unidentified or remote'),
         ]
         for apache,pool_text,error in cases:

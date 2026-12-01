@@ -53,8 +53,8 @@ NATIVE_FRAMEWORK_VERSIONS = frozenset((
 NATIVE_FRAMEWORK_INIT = 'amp_conf/etc/init.d/freepbx.init'
 NATIVE_FRAMEWORK_INIT_SHA256 = '8d6af9b7278b78ce4d10faf142a6e62ae0d72e746d0f303cce429f6ca768cbe0'
 NATIVE_FRAMEWORK_INIT_BYTES = 1619
-NATIVE_FRAMEWORK_TOOLING = frozenset((
-    '.gitattributes', '.langignore', '.vscode/settings.json',
+NATIVE_FRAMEWORK_PACKAGING_METADATA = frozenset(('.gitattributes', '.langignore', '.vscode/settings.json'))
+NATIVE_FRAMEWORK_TOOLING = NATIVE_FRAMEWORK_PACKAGING_METADATA | frozenset((
     'utests/API/GQL/ModuleAdminGqlApiTest.php', 'utests/API/GQL/SystemAdminGglApiTest.php',
     'utests/AstmanTest.php', 'utests/CronTest.php', 'utests/DBHelperTest.php',
     'utests/DoctrineTest.php', 'utests/FwconsoleTest.php', 'utests/GPGTest.php',
@@ -1131,6 +1131,7 @@ def restored_web_inventory(data, old, web):
         if observed not in allowed:
             raise UpgradeError('Stock file changed after approved preflight: ' + name)
         entry['sha256'] = observed
+    TRUST.check_framework_composer_tree(result, web)
     result.pop('uninstall', None)
     return result
 
@@ -1353,6 +1354,10 @@ def compare_stock(data, prior, web, candidate, *, transitioning_from=None):
     for name in widgets:
         if data['files'].get(name, {}).get('sha256') != TRUST.digest(candidate['dashboard/' + name]):
             raise UpgradeError('Candidate Dashboard overlay does not match its approval')
+    try:
+        TRUST.check_framework_composer_tree(data, web)
+    except (OSError, TRUST.TrustError) as error:
+        difference(TRUST.FRAMEWORK_COMPOSER.rstrip('/'), str(error))
     return issues
 
 
@@ -1463,8 +1468,24 @@ def prepare(args):
         issues += compare_stock(data, old, WEB, candidate)
     if issues:
         report = workspace / 'review-required.json'
-        write_json(report, {'schema': 1, 'approved': False, 'differences': issues})
-        raise UpgradeError('Unreviewed PBX differences: ' + str(len(issues)) + '. Review ' + str(report) + ' and supply independently reviewed inventories; local files and maintenance were preserved. See docs/privileged-trust.md.')
+        review = {'schema': 1, 'approved': False, 'differences': issues}
+        write_json(report, review)
+        recoverable = False
+        if previous_data and len(issues) <= 4 and all(
+                row['reason'] == 'unexpected file' and TRUST.STAGED_SIGNATURE.fullmatch(row['path'])
+                for row in issues):
+            try:
+                count = TRUST.recover_staged_signatures(args.trust_root, WEB, report)
+            except (OSError, ValueError, KeyError, TRUST.TrustError, subprocess.SubprocessError):
+                print('Interrupted local signing could not be independently verified. Preserve the original signing evidence.', file=sys.stderr)
+            else:
+                # This records a projection. An installation must recheck the plan
+                # inside its durable transaction and then verify the ordinary tree.
+                write_json(workspace / 'staged-signature-review.json', review)
+                print('Verified interrupted local signing directories for preservation during installation: '+str(count))
+                recoverable = True
+        if not recoverable:
+            raise UpgradeError('Unreviewed PBX differences: ' + str(len(issues)) + '. Review ' + str(report) + ' and supply independently reviewed inventories; local files and maintenance were preserved. See docs/privileged-trust.md.')
     write_json(workspace / 'approvals.json', {'prior': prior, 'approved': approved})
     write_json(workspace / 'previous-web-approval.json',
                {'slsmassnotifyserver': previous_data,
@@ -1801,6 +1822,8 @@ def carry_reviewed_overlays(previous, previous_base, candidate):
             candidate['files'][name]=copy.deepcopy(entry)
         else:
             raise UpgradeError('A reviewed local overlay intersects changed upstream source: '+name+'. Preserve it and review the merge independently.')
+    if previous.get('source', {}).get('complete_framework_composer_tree') is True:
+        candidate['source']['complete_framework_composer_tree'] = True
 
 
 def carry_from_signed_base(previous, candidate, contents, web, workspace, root, packages, online):
@@ -1810,6 +1833,16 @@ def carry_from_signed_base(previous, candidate, contents, web, workspace, root, 
     if previous['source'].get('archive_sha256') != source['archive_sha256']:
         raise UpgradeError('The previous reviewed ' + module + ' inventory does not identify this signed upstream base; independent review is required')
     base, _ = upstream_inventory(stock, source, module, version, contents, contents, web)
+    if (module == 'framework' and version != candidate['version']
+            and _authenticated_native_framework(source, version)
+            and _authenticated_native_framework(candidate['source'], candidate['version'])
+            and candidate['source'].get('installed_projection')):
+        # Module Admin can omit these three archive files on upgrade. The old
+        # projection observes today's tree, so reconstruct its original vendor
+        # entries before comparing the previously approved site's overlays.
+        omitted = base['source'].get('installed_projection', {}).get('omitted_paths', ())
+        for name in NATIVE_FRAMEWORK_PACKAGING_METADATA.intersection(omitted, previous['files']):
+            base['files'][name] = {'sha256': TRUST.digest(stock[name]), 'target': 'admin/modules/framework/' + name}
     carry_reviewed_overlays(previous, base, candidate)
 
 

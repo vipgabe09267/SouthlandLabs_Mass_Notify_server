@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import shlex
 import json
 import os
 from pathlib import Path
@@ -64,17 +65,18 @@ class Doctor(unittest.TestCase):
 
     def test_security_policy_has_matching_php_python_and_installer_floors(self):
         policy = load('php_security_fixture', ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_php_security.py')
-        versions = ['8.2.34','8.2.35','8.2.35-1~deb12u1','8.3.36','8.4.26','8.5.12','8.2.35RC1','8.2.35-dev','8.6.0','invalid']
+        versions = ['8.2.35','8.2.35-99~deb12u99','8.2.36','8.2.36-1~deb12u1','8.2.37','8.3.36','8.3.37','8.4.28','8.5.13','8.2.36RC1','8.2.36-dev','8.6.0','invalid']
         php = ROOT/'slsmassnotifyserver/api/sls-mass-notify/runtime-security.php'
         result = subprocess.run(['php','-r','require $argv[1]; echo json_encode(array_map(static fn($v)=>\\SLS\\MassNotify\\PhpSecurityPolicy::evaluate($v),json_decode($argv[2],true)));',str(php),json.dumps(versions)],capture_output=True,text=True,check=True)
         self.assertEqual(json.loads(result.stdout), [policy.evaluate(version) for version in versions])
         catalog = json.loads((ROOT/'slsmassnotifyserver/bin/sls_mass_notify/php-security-policy.json').read_text())
         source = (ROOT/'tools/install_release.sh').read_text()
-        literal = re.search(r'\$securityFloors=(\[[^\n]+\]);',source).group(1)
-        self.assertEqual(dict(re.findall(r'"([0-9.]+)"=>"([0-9.]+)"',literal)),catalog['branches'])
-        self.assertFalse(policy.evaluate('8.2.34')['ok'])
-        self.assertFalse(policy.evaluate('8.2.35RC1')['ok'])
-        self.assertTrue(policy.evaluate('8.2.35-1~deb12u1')['ok'])
+        simulated = source.split('verify_served_php_configuration() {',1)[1].split('\n}',1)[0]
+        self.assertIn('php-security-policy.json',simulated)
+        self.assertNotIn('8.2.36',simulated)
+        self.assertEqual(catalog['distribution_fixes'][0]['source_version'],'8.2.36-1~deb12u1')
+        self.assertEqual([v for v in versions if policy.evaluate(v)['ok']],
+                         ['8.2.36','8.2.36-1~deb12u1','8.2.37','8.3.37','8.4.28','8.5.13'])
 
     def test_stale_served_php_cannot_pass_a_patched_cli_policy(self):
         payload=self.php_payload();payload['php_version']='8.2.34';payload['ok']=False;payload['missing']=['php_security_floor']
@@ -87,7 +89,7 @@ class Doctor(unittest.TestCase):
         emitted=set(re.findall(r"""^\s*set_install_stage ['"]([^'"$]+)['"]""", (ROOT/'tools/install_release.sh').read_text(), re.M))
         self.assertLessEqual(emitted,DOCTOR.STAGES)
     def php_payload(self):
-        return {'probe':'sls_served_php_v1','ok':True,'missing':[],'php_version':'8.2.35','php_sapi':'fpm-fcgi',
+        return {'probe':'sls_served_php_v1','ok':True,'missing':[],'module_version':'1.0.0-beta','php_version':'8.2.36','php_sapi':'fpm-fcgi',
                 'runtime_account_ok':True,'extensions':dict.fromkeys(DOCTOR.PHP_EXTENSIONS,True),
                 'functions':dict.fromkeys(DOCTOR.PHP_FUNCTIONS,True),'api_key':'must-not-appear','uid':999}
     def php_server(self,payload,status=200,slow=False):
@@ -131,6 +133,20 @@ class Doctor(unittest.TestCase):
         self.assertEqual(value['failure_code'],'freepbx_vendor_loader_unavailable')
         valid=self.php_server(b'<!doctype html><html><form id="loginform"></form></html>')
         self.assertTrue(DOCTOR.freepbx_gui_probe(unrelated+valid)['ok'])
+    def test_native_gui_loader_failure_survives_a_qualified_login_on_either_listener(self):
+        login=self.php_server(b'<html><form id="loginform"></form></html>')
+        unrelated=self.php_server(b'<html>unrelated fixture text</html>')
+        for status in (200,500,503):
+            loader=self.php_server(b'<html>Script error: the ionCube Loader for PHP needs to be installed. private-fixture</html>',status)
+            for order in (login+loader,loader+login,loader+unrelated+login):
+                result=DOCTOR.freepbx_gui_probe(order)
+                self.assertFalse(result['ok'])
+                self.assertTrue(result['conflicting'])
+                self.assertEqual(result['failure_code'],'freepbx_vendor_loader_unavailable')
+                self.assertEqual(result['http_status'],status)
+                self.assertNotIn('private-fixture',json.dumps(result))
+        self.assertTrue(DOCTOR.freepbx_gui_probe(unrelated+login)['ok'])
+
     def test_freepbx_gui_probe_has_an_absolute_slow_header_deadline(self):
         started=time.monotonic();value=DOCTOR.freepbx_gui_probe(self.php_server({},slow=True),.15)
         self.assertFalse(value['ok']);self.assertLess(time.monotonic()-started,.6)
@@ -244,7 +260,7 @@ class Doctor(unittest.TestCase):
                  patch.object(DOCTOR,'report',return_value={'ok':False}) as report, \
                  patch('builtins.print'):
                 self.assertEqual(DOCTOR.main(),1)
-                report.assert_called_once_with(25,25,None,budget=budget)
+                report.assert_called_once_with(25,25,None,budget=budget,public_host='')
 
     def test_report_api_defaults_to_quick_and_nonroot_cannot_start_deep_probes(self):
         for arguments,budget in (({},'quick'),({'budget':'deep'},'deep')):
@@ -319,11 +335,66 @@ class Doctor(unittest.TestCase):
              patch.object(DOCTOR,'command',return_value=(0,json.dumps(payload))) as command:
             self.assertTrue(DOCTOR.resource_probe(25,25,'lite')['ok'])
         self.assertEqual(command.call_args.args[0][:2],['/usr/bin/python3','-I'])
+    def test_doctor_reconciles_all_served_runtime_observations(self):
+        bad=self.php_payload();bad.update(ok=False,runtime_account_ok=False,missing=['web_runtime_must_run_as_asterisk'])
+        first=self.php_server(self.php_payload())
+        second=self.php_server(bad,503)
+        for order in (first+second,second+first):
+            self.assertFalse(DOCTOR.served_php_probe(order)['ok'])
+    def test_identified_malformed_runtime_cannot_be_masked_by_a_healthy_listener(self):
+        healthy=self.php_server(self.php_payload())
+        malformed=self.php_payload()
+        malformed['functions']['exec']='invalid type'
+        damaged=self.php_server(malformed,503)
+        for order in (healthy+damaged,damaged+healthy):
+            result=DOCTOR.served_php_probe(order)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['failure_code'],'apache_probe_invalid_schema')
+            self.assertTrue(result['conflicting'])
+            self.assertNotIn('must-not-appear',json.dumps(result))
+
+    def test_doctor_uses_the_supplied_public_host_only_on_qualified_local_bindings(self):
+        native='*:50121 canonical.example.test (/fixture/sangoma.conf:1)'
+        authority={'vhosts':native,'config':'Listen 50121\n<VirtualHost *:50121>\nServerName canonical.example.test\nDocumentRoot /var/www/html\n</VirtualHost>','digest':'a'*64}
+        with patch.object(DOCTOR,'PROBE_PROGRAM',ROOT/'slsmassnotifyserver/LocalWebProbe.php'):
+            routes=DOCTOR.qualified_apache_routes(authority,'/api/sls-mass-notify/','canonical.example.test')
+            self.assertEqual({row[3] for row in routes},{'canonical.example.test'})
+            self.assertEqual({row[1] for row in routes},{'127.0.0.1','::1'})
+            with self.assertRaisesRegex(ValueError,'apache_hostname_mismatch'):
+                DOCTOR.qualified_apache_routes(authority,'/api/sls-mass-notify/','other.example.test')
+        with patch.object(DOCTOR.sys,'argv',['doctor','--json','--public-host','canonical.example.test']), \
+             patch.object(DOCTOR,'report',return_value={'ok':True}) as report,patch('builtins.print'):
+            self.assertEqual(DOCTOR.main(),0)
+            self.assertEqual(report.call_args.kwargs['public_host'],'canonical.example.test')
+        php=(ROOT/'slsmassnotifyserver/Slsmassnotifyserver.class.php').read_text()
+        ui=php.split('public function getInstallationProfile()',1)[1].split('public function',1)[0]
+        self.assertIn("$settings['public_pbx_host']",ui);self.assertIn("'--public-host'",ui)
+        self.assertNotIn('HTTP_HOST',ui)
+
+    def test_doctor_enforces_reviewed_floor_when_runtime_claims_success(self):
+        payload=self.php_payload();payload['php_version']='8.2.34'
+        result=DOCTOR.served_php_probe(self.php_server(payload)+self.php_server(self.php_payload()))
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['failure_code'],'apache_probe_invalid_schema')
+
+    def test_doctor_refuses_unavailable_or_changed_route_authority(self):
+        authority={'vhosts':'fixture','config':'fixture','digest':'a'*64}
+        for wrapper,observer in ((DOCTOR.served_php_local,'served_php_probe'),(DOCTOR.freepbx_gui_local,'freepbx_gui_probe')):
+            with patch.object(DOCTOR,'capture_apache_authority',return_value=None), \
+                 patch.object(DOCTOR,observer) as probe:
+                self.assertEqual(wrapper()['failure_code'],'apache_inventory_unavailable')
+                probe.assert_not_called()
+            with patch.object(DOCTOR,'capture_apache_authority',side_effect=[authority,dict(authority,digest='b'*64)]), \
+                 patch.object(DOCTOR,'qualified_apache_routes',return_value=[['http','127.0.0.1',50121,'pbx']]), \
+                 patch.object(DOCTOR,observer,return_value={'ok':True}):
+                self.assertEqual(wrapper()['failure_code'],'apache_inventory_changed')
+
+
     def test_served_runtime_uses_local_wire_evidence_and_redacts_extra_fields(self):
         value=DOCTOR.served_php_probe(self.php_server(self.php_payload()))
-        self.assertTrue(value['ok']);self.assertEqual(value['php_version'],'8.2.35');self.assertEqual(value['php_sapi'],'fpm-fcgi')
+        self.assertTrue(value['ok']);self.assertEqual(value['php_version'],'8.2.36');self.assertEqual(value['php_sapi'],'fpm-fcgi')
         self.assertNotIn('must-not-appear',json.dumps(value));self.assertNotIn('uid',value)
-        payload=self.php_payload();payload['ok']=False;payload['runtime_account_ok']=False;payload['functions']['exec']=False
+        payload=self.php_payload();payload['ok']=False;payload['runtime_account_ok']=False;payload['functions']['exec']=False;payload['missing']=['web_runtime_must_run_as_asterisk','exec_enabled']
         value=DOCTOR.served_php_probe(self.php_server(payload,503));self.assertTrue(value['available']);self.assertFalse(value['ok'])
         self.assertFalse(value['functions']['exec']);self.assertFalse(value['runtime_account_ok'])
     def test_php_redirects_external_targets_and_invalid_payloads_are_not_accepted(self):
@@ -334,6 +405,24 @@ class Doctor(unittest.TestCase):
         self.assertFalse(DOCTOR.served_php_probe(self.php_server(payload))['available'])
         payload=self.php_payload();payload['ok']=False
         self.assertFalse(DOCTOR.served_php_probe(self.php_server(payload,503))['available'])
+    def test_live_storage_and_password_functions_and_previous_published_probe_shapes(self):
+        current=self.php_payload()
+        for key in ('fsync','sodium_crypto_pwhash'):
+            self.assertIn(key,current['functions'])
+            failing={**current,'ok':False,'missing':[key+'_enabled'],'functions':{**current['functions'],key:False}}
+            observed=DOCTOR.served_php_probe(self.php_server(failing,503))
+            self.assertFalse(observed['ok'])
+            self.assertFalse(observed['functions'][key])
+            self.assertEqual(observed['failure_code'],'apache_probe_runtime_failed')
+        added={'fsync','sodium_crypto_pwhash'}
+        for version,omit in [('0.2.0-beta',added),('0.1.9-beta',added|{'sem_get','sem_acquire','sem_remove'})]:
+            old={k:v for k,v in current['functions'].items() if k not in omit}
+            report={**current,'module_version':version,'functions':old}
+            result=DOCTOR.served_php_probe(self.php_server(report))
+            self.assertEqual(result['module_version'],version)
+            latest=DOCTOR.served_php_probe(self.php_server({**report,'module_version':'0.2.1-beta'}))
+            self.assertEqual(latest['failure_code'],'apache_probe_invalid_schema')
+
     def test_slow_headers_obey_absolute_probe_deadline(self):
         started=time.monotonic();value=DOCTOR.served_php_probe(self.php_server({},slow=True),.15)
         self.assertFalse(value['available']);self.assertLess(time.monotonic()-started,.6)
@@ -372,11 +461,34 @@ class Doctor(unittest.TestCase):
         Timer.instances[0].callback()
         self.assertEqual((connections[0].sock.shutdowns,connections[0].sock.closes),(before[0][0]+1,before[0][1]+1))
         self.assertEqual((connections[1].sock.shutdowns,connections[1].sock.closes),before[1])
-    def test_parsed_vhosts_change_headers_and_ports_without_public_resolution(self):
-        targets=DOCTOR.served_php_targets('*:8443 pbx.example.test (/etc/apache2/pbx.conf:1)\n port 9443 namevhost secondary.example.test (/etc/apache2/secondary:1)\n[::]:8080 ipv6.example.test (/etc/apache2/ipv6:1)')
-        self.assertEqual(targets[0],('https','127.0.0.1',8443,'pbx.example.test'))
-        self.assertTrue(any(row[1]=='::1' and row[2]==8080 for row in targets))
-        self.assertTrue(all(row[1] in ('127.0.0.1','::1') for row in targets))
+    def test_doctor_classifies_only_the_sangoma_admin_route_for_each_actual_path(self):
+        fixture=json.loads((ROOT/'tools/fixtures/freepbx17-sangoma-custom-acp-route.json').read_text())
+        private=tempfile.TemporaryDirectory(dir='/run');self.addCleanup(private.cleanup)
+        web=Path(private.name);web.chmod(0o755)
+        (web/'admin').mkdir();(web/'admin').chmod(0o755)
+        access=web/'admin/.htaccess'
+        source=(ROOT/'tools/fixtures/freepbx17-framework-admin.htaccess').read_bytes()
+        signed=json.loads((ROOT/'tools/fixtures/framework-17.0.33.2-module-sig-excerpt.json').read_bytes())
+        self.assertIn('amp_conf/htdocs/admin/.htaccess = '+hashlib.sha256(source).hexdigest(),signed['hash_records'])
+        access.write_bytes(source);access.chmod(0o644)
+        subprocess.run(['mount','--bind',str(web),'/var/www/html'],check=True)
+        self.addCleanup(subprocess.run,['umount','/var/www/html'],check=True)
+        native=fixture['vhosts']+'\n# In file: /fixture/sangoma.conf\n'+fixture['config']
+        helper=ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_apache_probe_inventory.py'
+        captured=subprocess.run(['/usr/bin/python3','-I',str(helper)],input=native,capture_output=True,text=True,check=True)
+        authority=json.loads(captured.stdout)
+        with patch.object(DOCTOR,'PROBE_PROGRAM',ROOT/'slsmassnotifyserver/LocalWebProbe.php'):
+            for path in ('/api/sls-mass-notify/','/admin/config.php'):
+                rows=DOCTOR.qualified_apache_routes(authority,path)
+                self.assertEqual({tuple(row) for row in rows},{
+                    ('http','127.0.0.1',50121,'192.0.2.24'),('http','::1',50121,'192.0.2.24')})
+            access.write_bytes(source+b'# unclassified local change\n')
+            with self.assertRaisesRegex(ValueError,'apache_no_qualified_route'):
+                DOCTOR.qualified_apache_routes(authority,'/admin/config.php')
+            self.assertTrue(DOCTOR.qualified_apache_routes(authority,'/api/sls-mass-notify/'))
+            # Native bindings alone cannot establish route ownership.
+            with self.assertRaises(ValueError):
+                DOCTOR.qualified_apache_routes(dict(authority,config='MissingConfiguration UNKNOWN'),'/api/sls-mass-notify/')
     def test_process_output_and_deadline_bounds_apply_before_capture_completes(self):
         status,output=DOCTOR.command(['/usr/bin/python3','-I','-c','import os\nwhile True:os.write(1,b"x"*65536)'],.5)
         self.assertEqual((status,output),(125,''))
@@ -458,7 +570,7 @@ class Doctor(unittest.TestCase):
              patch.object(DOCTOR,'bounded',return_value=b'ID=debian\nVERSION_ID=12\n'), \
              patch.object(DOCTOR,'module_version',side_effect=lambda path,name:versions[name]), \
              patch.object(DOCTOR,'REQUIRED_PATHS',()),patch.object(DOCTOR,'command',side_effect=command), \
-             patch.object(DOCTOR,'served_php_local',return_value={'ok':True}), \
+             patch.object(DOCTOR,'served_php_local',return_value={'ok':True,'module_version':versions['slsmassnotifyserver']}), \
              patch.object(DOCTOR,'freepbx_gui_local',return_value={'ok':True}), \
              patch.object(DOCTOR,'collector_probe',side_effect=collector), \
              patch.object(DOCTOR,'release_probe',return_value={'ok':True}), \
@@ -619,7 +731,7 @@ class Doctor(unittest.TestCase):
                 row=json.loads(path.read_text());row['stage']='must-not-appear';path.write_text(json.dumps(row))
                 self.assertTrue(DOCTOR.installation_state()['unsafe_evidence'])
     def test_vm_requires_explicit_disposable_opt_in_before_loading_any_image(self):
-        for baseline in ('fresh', '0.1.8-beta'):
+        for baseline in ('fresh', '0.1.8-beta', '0.2.0-beta'):
             with self.subTest(baseline=baseline):
                 result=subprocess.run(['python3','-I',str(ROOT/'tools/qualify_installer_vm.py'),'--image','/nonexistent','--image-sha256','a'*64,'--bundle','/nonexistent','--baseline',baseline,'--report','/nonexistent'],capture_output=True,text=True,timeout=5)
                 self.assertEqual(result.returncode,2)
@@ -638,23 +750,205 @@ class Doctor(unittest.TestCase):
 
 
 class DisposableVmScenarios(unittest.TestCase):
+    def test_report_checks_typed_live_health_results(self):
+        sample={'ok':True,'checks':[{'code':'fixture','ok':True}]}
+        self.assertEqual(VM.checked_doctor(json.dumps(sample)),sample)
+        for data in ({},[],{'ok':True,'checks':[]},{'ok':False,'checks':sample['checks']},
+                     {'ok':True,'checks':[{'code':'fixture','ok':False}]},
+                     {'ok':True,'checks':[{'code':'fixture','ok':1}]}, {'ok':True,'checks':[None]}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                VM.checked_doctor(json.dumps(data))
+
+    @staticmethod
+    def candidate_report():
+        release={'version':'0.2.1-beta','package_sha256':'a'*64,'installer_sha256':'b'*64}
+        report={'ok':True,'checks':[{'code':'release_trust','ok':True},{'code':'served_php_runtime','ok':True}],
+                'installed_sls_version':release['version'],
+                'release_identity':{**release,'ok':True,'publisher_authenticated':True,'installed_inventory_matches':True},
+                'detected_runtime':{'served_php':{'available':True,'ok':True,'module_version':release['version']}}}
+        return release,report
+
+    def test_self_healthy_previous_or_different_same_version_build_cannot_qualify(self):
+        release,report=self.candidate_report()
+        self.assertEqual(VM.checked_doctor(json.dumps(report),release),report)
+        for section,key,new_value in (
+                ('release_identity','package_sha256','f'*64),
+                ('release_identity','installer_sha256','f'*64),
+                ('release_identity','version','0.2.0-beta'),
+                ('release_identity','publisher_authenticated',False),
+                ('release_identity','installed_inventory_matches',False),
+                ('served','module_version','0.2.0-beta'),('served','ok',False),
+                ('root','installed_sls_version','0.2.0-beta'),
+                ('root','checks',[{'code':'unrelated','ok':True}])):
+            with self.subTest(section=section,key=key),self.assertRaises(ValueError):
+                _,changed=self.candidate_report()
+                target=changed['detected_runtime']['served_php'] if section=='served' else changed if section=='root' else changed[section]
+                target[key]=new_value
+                VM.checked_doctor(json.dumps(changed),release)
+
+    def test_final_install_requires_its_own_new_committed_journal_after_recovery(self):
+        first='transaction-'+'a'*24
+        second='transaction-'+'b'*24
+        before={first:['preparing','stage']}
+        with self.assertRaises(ValueError):
+            VM.new_committed_transaction(before,{first:['committed','stage']})
+        with self.assertRaises(ValueError):
+            VM.new_committed_transaction(before,{first:['abandoned','stage'],second:['rolled_back','stage']})
+        self.assertEqual(VM.new_committed_transaction(before,{first:['abandoned','stage'],second:['committed','finish']}),second)
+
+    def test_performance_records_actual_exclusive_lease_and_guest_cpu_deltas(self):
+        meter=load('performance_fixture',ROOT/'tools/measure_installer_vm.py')
+        key=(8,2,145)
+        rows='1: FLOCK ADVISORY WRITE 23 08:02:145 0 EOF\n2: -> FLOCK ADVISORY WRITE 24 08:02:191 0 EOF\n3: FLOCK ADVISORY READ 25 08:02:192 0 EOF'
+        self.assertEqual(meter.held_leases(rows),{key})
+        self.assertAlmostEqual(meter.busy_percent((950,500),(1050,540)),60.0)
+        self.assertIsNone(meter.busy_percent((950,500),(950,500)))
+        self.assertIsNone(meter.busy_percent((950,500),(950,490)))
+
+    def test_guest_exposes_the_speech_runtime_cpu_baseline(self):
+        guest=VM.Guest.__new__(VM.Guest)
+        guest.ram=4096
+        guest.scratch=Path('/unused')
+        guest.disk=guest.scratch/'guest.qcow2'
+        guest.port=2222
+        for kvm,model in ((True,'host'),(False,'Nehalem')):
+            with self.subTest(kvm=kvm), patch.object(VM.os,'access',return_value=kvm), patch.object(VM.subprocess,'Popen') as launch:
+                launch.return_value.poll.return_value=0
+                with self.assertRaises(RuntimeError):
+                    guest.start()
+                command=launch.call_args.args[0]
+                self.assertIn('-cpu',command)
+                self.assertEqual(command[command.index('-cpu')+1],model)
+
+    def test_public_vm_evidence_contains_only_known_journal_fields(self):
+        row = {'phase': 'rolled_back', 'stage': 'module activation',
+               'incident': {'stage': 'module activation', 'category': 'install_command_failed',
+                            'exit_code': 42, 'body': 'secret response'},
+               'settings': {'password': 'secret'}, 'recovery_incident': {'stage': 'secret'}}
+        self.assertEqual(VM.public_journal_evidence([row]), [{
+            'phase': 'rolled_back', 'stage': 'module activation',
+            'incident': {'stage': 'module activation', 'category': 'install_command_failed', 'exit_code': 42}}])
+        for field in ('stage', 'category', 'exit_code'):
+            row['incident'][field] = 'secret'
+            self.assertNotIn('secret', json.dumps(VM.public_journal_evidence([row])))
+        self.assertEqual(VM.public_journal_evidence([{'phase': 'secret'}, 'secret']), [])
+        source = (ROOT/'tools/qualify_installer_vm.py').read_text()
+        self.assertNotIn("target.write_text(output.stdout)", source)
+        self.assertNotIn("target.write_bytes(source.read(1048576))", source)
+
+    def test_crash_cases_bind_to_a_single_new_journal(self):
+        self.assertEqual(VM.new_transaction({'old':'committed'},{'old':'committed','new':'mutating'}),'new')
+        for after in ({'old':'committed'},{'old':'committed','a':'mutating','b':'committed'}):
+            with self.assertRaises(ValueError):VM.new_transaction({'old':'committed'},after)
+        self.assertIn('source /root/sls-qualification-environment',VM.installation_command('--recover /example'))
+        self.assertIn('final-verification-power-loss',VM.SCENARIOS)
+        self.assertIn('recovery-power-loss',VM.SCENARIOS)
+        self.assertIn('package-staging-power-loss',VM.SCENARIOS)
+        self.assertIn('cron-power-loss',VM.SCENARIOS)
+        production=ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_privileged_install.py'
+        self.assertIn('maintenance >/dev/null',production.read_text())
+        workflow=(ROOT/'.github/workflows/installer-vm-qualification.yml').read_text()
+        for scenario in VM.SCENARIOS:
+            self.assertIn(scenario, workflow)
+
+    def test_boundary_observer_handles_early_exit_pid_reuse_and_final_journal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+
+            class LocalGuest:
+                def ssh(self, command, **options):
+                    argv=shlex.split(command)
+                    program=argv.index('-c')+1
+                    argv[program]=argv[program].replace('/var/lib/sls-mass-notify-installer',str(root))
+                    argv[program]=argv[program].replace('/root/sls-test-install',str(root/'test-install'))
+                    return subprocess.run(argv,check=True,capture_output=True,text=True,timeout=3)
+
+            guest=LocalGuest()
+            with patch.object(VM,'installation_command',return_value='exit 7'):
+                identity=VM.start_installer(guest)
+            self.assertIsInstance(identity,list)
+            self.assertEqual(len(identity),2)
+            self.assertTrue(all(type(value) is int and value>0 for value in identity))
+            self.assertEqual(int((root/'test-install.pid').read_text()),identity[0])
+            for installer in (identity,[os.getpid(),1]):
+                with self.subTest(installer=installer),self.assertRaises(subprocess.CalledProcessError) as early:
+                    VM.wait_boundary(guest,{},'mutating','module activation',installer=installer)
+                self.assertEqual(early.exception.stderr.strip(),'Installer exited before the requested boundary')
+            with subprocess.Popen(['/bin/true']) as child:
+                os.waitid(os.P_PID,child.pid,os.WEXITED|os.WNOWAIT)
+                fields=Path('/proc',str(child.pid),'stat').read_bytes().rsplit(b')',1)[1].split()
+                self.assertEqual(fields[0],b'Z')
+                with self.assertRaises(subprocess.CalledProcessError) as zombie:
+                    VM.wait_boundary(guest,{},'mutating','module activation',installer=[child.pid,int(fields[19])])
+                self.assertEqual(zombie.exception.stderr.strip(),'Installer exited before the requested boundary')
+            name='transaction-'+'a'*24
+            (root/name).mkdir()
+            journal=root/name/'transaction.json'
+            journal.write_text(json.dumps({'phase':'mutating','stage':'module activation'}))
+            self.assertEqual(VM.wait_boundary(guest,{},'mutating','module activation',installer=identity),name)
+            journal.write_text(json.dumps({'phase':'rolled_back','stage':'module activation'}))
+            with self.assertRaises(subprocess.CalledProcessError) as missed:
+                VM.wait_boundary(guest,{},'mutating','module activation',installer=identity)
+            self.assertEqual(missed.exception.stderr.strip(),'Missed target boundary')
+
+    def test_signal_qualification_requires_rollback_of_the_observed_journal(self):
+        guest = unittest.mock.Mock()
+        for phase in ('rolled_back', 'committed', 'recovery_failed'):
+            with self.subTest(phase=phase), patch.object(VM, 'start_installer',return_value=[99,123]), \
+                    patch.object(VM, 'wait_boundary', return_value='new'), \
+                    patch.object(VM, 'journal_state', side_effect=[{}, {'new':[phase,'module activation']}]):
+                if phase == 'rolled_back':
+                    self.assertEqual(VM.exercise_interruption(guest,'term'), 'new')
+                else:
+                    with self.assertRaises(RuntimeError):
+                        VM.exercise_interruption(guest,'term')
+
+
     def test_purge_scenario_uses_the_documented_uninstaller_environment(self):
+        release,report=self.candidate_report()
         class Guest:
-            def __init__(self): self.commands=[]
+            def __init__(self): self.commands=[];self.journal_reads=0
             def start(self): pass
             def copy(self, bundle): pass
             def ssh(self, command, **options):
                 self.commands.append(command)
-                output='fresh\n' if 'xml.etree.ElementTree' in command else '{}'
+                if VM.PROFILE_SCRIPT in shlex.split(command):
+                    output=json.dumps({'os':'debian','os_version':'12','modules':{'framework':'17.0.34'}})
+                elif command=='cat /root/sls-qualification-metrics.json':
+                    output=json.dumps({'elapsed_seconds':20,'samples':19,'peak_guest_cpu_percent':74,
+                            'peak_guest_used_kib':1024,'peak_root_free_space_decrease_bytes':0,
+                            'installer_workspace_samples':0,'peak_sampled_workspace_bytes':None,
+                            'sampled_exclusive_lease_seconds':{'maintenance':10,'schedule_worker':5,'weather_dispatch_worker':5},
+                            'untrusted_text':'private'})
+                elif 'print(json.dumps(scan()))' in command:
+                    self.journal_reads+=1
+                    output=json.dumps({} if self.journal_reads==1 else {'transaction-'+'c'*24:['committed','finish']})
+                elif 'sls_install_doctor.py --json' in command:
+                    output=json.dumps(report)
+                elif 'xml.etree.ElementTree' in command:
+                    output='fresh\n'
+                else:
+                    output=json.dumps({'ok':True,'checks':[{'code':'fixture','ok':True}]})
                 return subprocess.CompletedProcess(command,0,stdout=output,stderr='')
         with tempfile.TemporaryDirectory() as temporary:
             bundle=Path(temporary)
             (bundle/'slsmassnotifyserver-0.1.9-beta.tgz').touch()
-            for name in ('uninstall','purge'):
+            for name in ('uninstall','purge','repair'):
                 with self.subTest(scenario=name):
                     guest=Guest()
-                    result=VM.scenario(guest,bundle,name,'fresh',{})
+                    result=VM.scenario(guest,bundle,name,'fresh',{},release)
                     self.assertTrue(result['ok'])
+                    self.assertNotIn('untrusted_text',result['installer_resources'])
+                    if name == 'repair':
+                        requests = [row for row in guest.commands if '->repairInstallation()' in row]
+                        self.assertEqual(len(requests), 1)
+                        self.assertIn('runuser -u asterisk --', requests[0])
+                        self.assertIn('getMaintenanceProgress()', requests[0])
+                        self.assertIn('complete', requests[0])
+                        self.assertEqual(result['repair'], 'maintenance_queue_completed')
+                        self.assertLess(guest.commands.index(requests[0]),
+                            next(i for i, row in enumerate(guest.commands) if 'sls_install_doctor.py --json' in row))
+                        continue
                     commands=[row for row in guest.commands if 'sls_mass_notify_uninstall.sh' in row]
                     expected='bash /usr/local/bin/sls_mass_notify/sls_mass_notify_uninstall.sh'
                     if name=='purge': expected='SLS_MASS_NOTIFY_PURGE_CONFIG=1 '+expected

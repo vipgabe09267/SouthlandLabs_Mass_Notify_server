@@ -385,27 +385,42 @@ main
             self.assertEqual(result.returncode, 23, result.stderr)
             self.assertIn("activation was not started", result.stdout)
 
-    def test_apache_configtest_failure_block_is_fatal(self):
+    def run_apache_configtests(self, native_status, diagnostic):
         source = (ROOT / "tools" / "install_release.sh").read_text()
-        block = re.search(r'  /usr/sbin/apache2ctl configtest >>"\$\{INSTALL_LOG_OUTPUT:-\$LOG_FILE\}" 2>&1 \|\| \{.*?\n  \}', source, re.S)
-        self.assertIsNotNone(block)
-        command = 'log() { printf "%s\\n" "$*"; }; LOG_FILE=/dev/null;\n'
-        command += block.group().replace("/usr/sbin/apache2ctl configtest", "false")
-        command += '\nprintf "install finished\\n"\n'
-        result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=5)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertNotIn("install finished", result.stdout)
+        pattern = r'^  /usr/bin/timeout [^\n]+ /usr/sbin/apache2ctl configtest [^\n]+ \|\| \{.*?^  \}'
+        blocks = re.findall(pattern, source, re.M | re.S)
+        self.assertEqual(len(blocks), 2, "Both platform admission and final integration must validate Apache")
+        with tempfile.TemporaryDirectory(prefix="sls-configtest-") as fixture:
+            base = Path(fixture)
+            apache = base / "apache2ctl"
+            apache.write_text('#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = configtest ] || exit 72\n'
+                              'printf "%s\\n" "$FIXTURE_DIAGNOSTIC" >&2\nexit "$FIXTURE_NATIVE_STATUS"\n')
+            apache.chmod(0o700)
+            for index, block in enumerate(blocks):
+                log_file = base / ("installer-" + str(index) + ".log")
+                command = ('set -euo pipefail\nLOG_FILE="$1"; fixture_apache="$2"\n'
+                           'unset INSTALL_LOG_OUTPUT\nmedia_probe="$3/media"; media_fetch="$3/fetch"\n'
+                           'log() { printf "%s\\n" "$*"; }\n'
+                           + block.replace("/usr/sbin/apache2ctl", '"$fixture_apache"')
+                           + '\nprintf "install finished\\n"\n')
+                result = subprocess.run(["/bin/bash", "-c", command, "fixture", str(log_file),
+                                         str(apache), str(base)], capture_output=True, text=True, timeout=5,
+                                        env={**os.environ, "FIXTURE_NATIVE_STATUS": str(native_status),
+                                             "FIXTURE_DIAGNOSTIC": diagnostic})
+                self.assertEqual(log_file.read_text(), diagnostic + "\n")
+                yield result
+
+    def test_apache_configtest_failure_block_is_fatal(self):
+        for result in self.run_apache_configtests(1, "Syntax error in disposable configuration"):
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("Apache configuration validation failed", result.stdout)
+            self.assertNotIn("install finished", result.stdout)
 
     def test_missing_documentroot_warning_does_not_fail_valid_syntax(self):
-        source = (ROOT / "tools" / "install_release.sh").read_text()
-        block = re.search(r'  /usr/sbin/apache2ctl configtest >>"\$\{INSTALL_LOG_OUTPUT:-\$LOG_FILE\}" 2>&1 \|\| \{.*?\n  \}', source, re.S).group()
-        command = 'log() { printf "%s\\n" "$*"; }; LOG_FILE=/dev/null;\n'
-        command += 'apache_fixture() { printf "AH00112: Warning: DocumentRoot [/invalid/folder/name] does not exist\\nSyntax OK\\n" >&2; return 0; }\n'
-        command += block.replace('/usr/sbin/apache2ctl configtest','apache_fixture')
-        command += '\nprintf "accepted\\n"\n'
-        result = subprocess.run(['bash','-c',command],capture_output=True,text=True,timeout=5)
-        self.assertEqual(result.returncode,0,result.stderr)
-        self.assertIn('accepted',result.stdout)
+        diagnostic = "AH00112: Warning: DocumentRoot [/invalid/folder/name] does not exist\nSyntax OK"
+        for result in self.run_apache_configtests(0, diagnostic):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("install finished", result.stdout)
 
 
 if __name__ == "__main__":

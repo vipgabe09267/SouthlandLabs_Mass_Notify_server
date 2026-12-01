@@ -11,12 +11,14 @@ import re
 import subprocess
 import tarfile
 import unittest
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 from unittest.mock import patch
 
 if os.environ.get('SLS_TEST_NAMESPACE') != 'entered':
     raise SystemExit('Use the private isolated test runner; no installer was executed.')
 ROOT = Path(__file__).resolve().parents[1]
+VERSION = ET.parse(ROOT / 'slsmassnotifyserver/module.xml').findtext('version')
 BIN = ROOT / 'slsmassnotifyserver/bin/sls_mass_notify'
 spec = importlib.util.spec_from_file_location('retained_entry_fixtures', ROOT / 'tools/test_publisher_authority_continuity.py')
 fixture_module = importlib.util.module_from_spec(spec)
@@ -73,7 +75,7 @@ fetch_release_asset() {
   case "$1" in
     */release-manifest.json) cp "$SLS_FIXTURE_ASSETS/release-manifest.json" "$2" ;;
     */release-manifest.sig) cp "$SLS_FIXTURE_ASSETS/release-manifest.sig" "$2" ;;
-    */slsmassnotifyserver-0.2.0-beta.tgz) cp "$SLS_FIXTURE_ASSETS/slsmassnotifyserver-0.2.0-beta.tgz" "$2" ;;
+    */slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz) cp "$SLS_FIXTURE_ASSETS/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz" "$2" ;;
     *) return 98 ;;
   esac
 }
@@ -91,8 +93,8 @@ acquire_maintenance_coordination() { fixture_unexpected acquire_maintenance_coor
         self.assertEqual(source.count(marker), 1)
         source = source.replace(marker, adapters + '\n' + marker)
         self.installer.write_text(source)
-        self.archive = self.assets / 'slsmassnotifyserver-0.2.0-beta.tgz'
-        files = {'module.xml': b'<module><rawname>slsmassnotifyserver</rawname><version>0.2.0-beta</version></module>'}
+        self.archive = self.assets / f'slsmassnotifyserver-{VERSION}.tgz'
+        files = {'module.xml': f'<module><rawname>slsmassnotifyserver</rawname><version>{VERSION}</version></module>'.encode()}
         for name in HELPERS:
             path = f.helpers / (name + '.py')
             body = path.read_bytes() if path.exists() else (BIN / (name + '.py')).read_bytes()
@@ -107,7 +109,7 @@ acquire_maintenance_coordination() { fixture_unexpected acquire_maintenance_coor
                 entry = tarfile.TarInfo('slsmassnotifyserver/' + name)
                 entry.size = len(body); entry.mode = 0o644
                 stream.addfile(entry, io.BytesIO(body))
-        self.manifest = {'schema': 1, 'version': '0.2.0-beta', 'tag': 'v0.2.0-beta',
+        self.manifest = {'schema': 1, 'version': VERSION, 'tag': 'v'+VERSION,
             'package': self.archive.name, 'package_sha256': hashlib.sha256(self.archive.read_bytes()).hexdigest(),
             'installer_sha256': hashlib.sha256(self.installer.read_bytes()).hexdigest(),
             'signing': {'key_id': f.publisher.key_entry(f.keys[0][1])['id'],
@@ -141,7 +143,7 @@ bootstrap_download() { cp "$SLS_FIXTURE_ASSETS/install_release.sh" "$SLS_FIXTURE
 shift
 bootstrap_main "$@"
 '''
-            argv = ['/bin/bash', '-c', command, 'fixture', str(self.bootstrap), '0.2.0-beta', *arguments]
+            argv = ['/bin/bash', '-c', command, 'fixture', str(self.bootstrap), VERSION, *arguments]
         else:
             argv = ['/bin/bash', str(self.installer), *arguments]
         return subprocess.run(argv, env=environment, text=True, capture_output=True, timeout=25)

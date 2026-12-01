@@ -286,6 +286,51 @@ class PrivilegedInstall(unittest.TestCase):
         with mock.patch.object(INSTALL.os, 'listdir', side_effect=disappeared):
             with self.assertRaises(FileNotFoundError): self.fs.secure_tree(target, public=True)
 
+    def test_native_restore_staging_inherits_service_group_after_root_fwconsole_drops_uid(self):
+        self.action.prepare()
+        data = self.fs.path(INSTALL.DATA)
+        stage = data / '.sll-native-restore'
+        account = self.fs.account
+        self.assertTrue(stage.is_dir(), 'missing protected staging for the native FreePBX restore principal')
+        def check_mode_and_owner():
+            metadata = stage.lstat()
+            self.assertEqual((stat.S_IMODE(metadata.st_mode), metadata.st_uid, metadata.st_gid),
+                             (0o2700, account.pw_uid, account.pw_gid))
+            self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o750)
+        check_mode_and_owner()
+        # Use a directory fd so the fixture's private ancestors need not be exposed.
+        stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            alternate_group = 0 if account.pw_gid != 0 else 65534
+            command = [sys.executable, '-I', '-c',
+                       'import os,sys; fd=int(sys.argv[1]); os.mkdir("transaction",0o700,dir_fd=fd); '
+                       'tx=os.open("transaction",os.O_RDONLY|os.O_DIRECTORY,dir_fd=fd); '
+                       'f=os.open("marker",os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=tx); '
+                       'os.write(f,b"private restore evidence"); os.close(f)', str(stage_fd)]
+            subprocess.run(command, user=account.pw_uid, group=alternate_group, extra_groups=[],
+                           pass_fds=[stage_fd], check=True)
+        finally:
+            os.close(stage_fd)
+        marker = stage / 'transaction' / 'marker'
+        self.assertEqual((marker.stat().st_uid, marker.stat().st_gid), (account.pw_uid, account.pw_gid))
+        before = (marker.stat().st_ino, marker.stat().st_ctime_ns, marker.read_bytes())
+        self.action.prepare()
+        check_mode_and_owner()
+        self.assertEqual((marker.stat().st_ino, marker.stat().st_ctime_ns, marker.read_bytes()), before)
+
+    def test_native_restore_staging_rejects_unrelated_mount_before_changing_permissions(self):
+        stage = self.fs.path(INSTALL.DATA) / '.sll-native-restore'
+        stage.mkdir(mode=0o700)
+        outside = self.base / 'independent'
+        outside.mkdir(mode=0o755)
+        before = outside.stat()
+        self.bind_mount(outside, stage)
+        with self.assertRaises(INSTALL.InstallError):
+            self.action.prepare()
+        after = outside.stat()
+        self.assertEqual((before.st_uid, before.st_gid, before.st_mode),
+                         (after.st_uid, after.st_gid, after.st_mode))
+
     def test_event_recovery_evidence_stays_private_during_state_repair(self):
         self.fs.mkdir(INSTALL.DATA + '/event-log-recovery', 0o700, user=True)
         self.fs.write(INSTALL.DATA + '/event-log-recovery/original.backup', b'preserved evidence', 0o600, user=True)
@@ -481,6 +526,58 @@ class PrivilegedInstall(unittest.TestCase):
             with self.assertRaisesRegex(INSTALL.InstallError,'unrelated'): self.action.prepare()
             self.assertEqual(self.fs.read(path),b'administrator unrelated content')
             self.fs.path(path).unlink()
+    def test_preparation_preserves_independent_edit_to_generated_apache_file(self):
+        edited=INSTALL.APACHE.encode()+b'\n# local administrator note\n'
+        self.fs.write(INSTALL.APACHE_PATH,edited,0o644)
+        with self.assertRaisesRegex(INSTALL.InstallError,'configuration'):
+            self.action.prepare()
+        self.assertEqual(self.fs.read(INSTALL.APACHE_PATH),edited)
+
+    def test_prefix_preserving_unit_and_rotation_edits_stop_before_prepare(self):
+        for path,body in ((INSTALL.SERVICE_PATH,INSTALL.UNIT.encode()),
+                          (INSTALL.LOGROTATE_PATH,self.action.rotation())):
+            with self.subTest(path=path):
+                edited=body+b'# administrator-owned change\n'
+                self.fs.write(path,edited,0o644)
+                with self.assertRaisesRegex(INSTALL.InstallError,'independently edited'):
+                    self.action.prepare()
+                self.assertEqual(self.fs.read(path),edited)
+                self.fs.path(path).unlink()
+
+    def test_known_unit_appearing_after_transaction_preparation_is_preserved(self):
+        private=self.base/'configuration-race'
+        private.mkdir(mode=0o700)
+        command=lambda args,check=True:'LoadState=not-found\nUnitFileState=not-found\nActiveState=inactive'
+        helper=self.action.recovery.Recovery(private/'static',self.fs.prefix,cron=lambda body=None:b'',
+                                             user_cron=lambda body=None:b'',command=command,
+                                             cron_lock=lambda accounts:__import__('contextlib').nullcontext())
+        helper.snapshot_create()
+        write=self.fs.write
+        def intervening_write(path,body,mode,**kwargs):
+            if path==INSTALL.SERVICE_PATH:
+                write(path,self.action.recovery.LEGACY_SAFE_UNIT,0o644)
+            return write(path,body,mode,**kwargs)
+        with mock.patch.object(self.fs,'write',side_effect=intervening_write), self.assertRaisesRegex(INSTALL.InstallError,'changed'):
+            self.action.prepare(configuration_snapshot=private/'static')
+        self.assertEqual(self.fs.read(INSTALL.SERVICE_PATH),self.action.recovery.LEGACY_SAFE_UNIT)
+
+    def test_supported_historical_service_and_rotation_forms(self):
+        recovery=self.action.recovery
+        self.assertEqual(INSTALL.UNIT.encode(),recovery.SAFE_UNIT)
+        self.assertEqual(hashlib.sha256(INSTALL.APACHE.encode()).hexdigest(),recovery.PUBLISHED_APACHE_CONFIGURATION_SHA256)
+        for unit in recovery.SUPPORTED_UNITS:
+            self.fs.write(INSTALL.SERVICE_PATH,unit,0o644)
+            self.action.preflight()
+        for days in (1,7,90,365):
+            self.fs.write(INSTALL.LOGROTATE_PATH,recovery.rotation_body(days),0o644)
+            self.action.preflight()
+        for body in (recovery.rotation_body(7).replace(b'maxage 7',b'maxage 8'),
+                     recovery.rotation_body(7).replace(b'rotate 7',b'rotate 007'),
+                     recovery.rotation_body(365).replace(b'365',b'366')):
+            self.fs.write(INSTALL.LOGROTATE_PATH,body,0o644)
+            with self.assertRaisesRegex(INSTALL.InstallError,'independently edited'):
+                self.action.preflight()
+
     def test_rebrand_upgrades_legacy_managed_web_config_and_collector_without_losing_state(self):
         legacy_apache = INSTALL.APACHE.replace('# SLL Mass Notify Server\n', '# Southland Servers Mass Notifications Server\n')
         self.fs.write(INSTALL.APACHE_PATH, legacy_apache.encode(), 0o644)
@@ -506,7 +603,7 @@ class PrivilegedInstall(unittest.TestCase):
         self.action.dependencies(resource_profile='lite')
         for arguments, options in self.services.calls[:2]:
             self.assertEqual(arguments[arguments.index('--resource-profile') + 1], 'lite')
-        self.assertNotIn('--resource-profile', self.services.calls[2][0])
+        self.assertEqual(len(self.services.calls), 2)
     def test_activation_and_root_verification_never_bootstrap_pbx(self):
         self.action.prepare(); self.action.dependencies(); self.action.activate(); self.assertTrue(self.action.verify())
         self.assertTrue(any(args == ['/usr/bin/systemctl','restart',INSTALL.SERVICE] for args,_ in self.services.calls))
@@ -586,6 +683,7 @@ class PrivilegedInstall(unittest.TestCase):
                             if args[0] == '/bin/bash'))
         operations=[args for args,_ in self.services.calls if args and args[0]=='/bin/bash' and '--repair-permissions-only' not in args]
         self.assertEqual(len(operations),2)
+        self.assertFalse(any('--repair-permissions-only' in args for args,_ in self.services.calls))
         for args in operations:
             self.assertEqual(args[-4:],['--wheelhouse',str(assets/'wheels'),'--voice-cache',str(assets/'voices')])
         (assets/'wheels').rmdir();(assets/'wheels').symlink_to(assets/'voices',target_is_directory=True)
@@ -656,15 +754,13 @@ class PrivilegedInstall(unittest.TestCase):
         self.action.run = builder
         with mock.patch.dict(os.environ, network, clear=True):
             self.action.dependencies()
-        self.assertEqual(len(observations), 3)
-        for actual in observations[:2]:
+        self.assertEqual(len(observations), 2)
+        for actual in observations:
             self.assertEqual(actual['HTTPS_PROXY'], network['HTTPS_PROXY'])
             self.assertEqual(actual['NO_PROXY'], network['NO_PROXY'])
             self.assertEqual(actual['PIP_CERT'], str(certificate))
             for name in ('PYTHONPATH', 'BASH_ENV', 'PIP_INDEX_URL', 'GITHUB_TOKEN'):
                 self.assertIsNone(actual[name])
-        self.assertTrue(all(value is None for value in observations[2].values()),
-                        'Permission-only work must not inherit download credentials or trust overrides')
 
     def test_download_environment_canonicalizes_root_certificate_symlinks_without_changing_files(self):
         certificate = self.base / 'root-ca.pem'
@@ -998,7 +1094,7 @@ class PrivilegedInstall(unittest.TestCase):
         helper=recovery.Recovery(private/'static',self.fs.prefix,cron=lambda body=None:b'',user_cron=lambda body=None:b'',command=command,
                                  cron_lock=lambda accounts:__import__('contextlib').nullcontext())
         helper.snapshot_create()
-        self.action.prepare()
+        self.action.prepare(configuration_snapshot=private/'static')
         helper.restore()
         self.assertEqual(directory.stat().st_uid,self.fs.account.pw_uid)
         self.assertEqual((directory/'bin/piper').lstat().st_uid,self.fs.account.pw_uid)

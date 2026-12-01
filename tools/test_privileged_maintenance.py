@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import pwd
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -119,7 +121,7 @@ RECORD
 }
 log() { printf '%s\\n' "$*" >>"$LOG_FILE"; }
 # No disk/signature/status operations are performed by these completion stubs.
-verify_mutation_idle() { return 0; }
+verify_mutation_idle() { if [ "$FAILURE" = "fixture-idle-check" ]; then return 29; fi; }
 clear_install_failure() { echo cleared >>"$LOG_FILE"; }
 write_maintenance_progress() { log "$*"; }
 write_install_failure() { log "$*"; }
@@ -129,6 +131,47 @@ fail_maintenance() { log "$*"; exit "$3"; }
             result=subprocess.run(['/bin/bash',str(path),str(base)],env={**os.environ,'CALLS':str(base/'calls'),'FAILURE':failure},capture_output=True,text=True,timeout=5)
             calls=[json.loads(line) for line in (base/'calls').read_text().splitlines()]
             return result,calls,(base/'log').read_text()
+    def test_maintenance_progress_after_native_fwconsole_chown(self):
+        fixed = '/run/asterisk/sls-mass-notify-maintenance-progress.json'
+        account = pwd.getpwnam('asterisk')
+        with tempfile.TemporaryDirectory(prefix='sls-native-progress-') as folder:
+            root = Path(folder)
+            root.chmod(0o755)
+            runtime = root / 'asterisk'
+            runtime.mkdir()
+            os.chown(runtime, account.pw_uid, account.pw_gid)
+            target = runtime / 'sls-mass-notify-maintenance-progress.json'
+            definitions = SOURCE[SOURCE.index('write_status_json() {'):SOURCE.index('write_update_progress() {')]
+            script = definitions.replace(fixed, str(target)) + '\nwrite_status_json "$1" "$2" repair "$3" "safe progress" "" 0'
+            def publish(path=target, state='running', kind='maintenance'):
+                return subprocess.run(['/bin/bash','-c',script,'fixture',kind,str(path),state],
+                                      capture_output=True,text=True,timeout=5)
+            runtime.chmod(0o775)
+            for state in ('running','complete'):
+                self.assertEqual(publish(state=state).returncode, 0)
+                self.assertEqual(json.loads(target.read_bytes())['state'], state)
+                info = target.lstat()
+                self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+                                 (account.pw_uid, account.pw_gid, 0o640))
+            original = target.read_bytes()
+            self.assertNotEqual(publish(runtime/'other.json').returncode, 0)
+            self.assertNotEqual(publish(kind='update').returncode, 0)
+            runtime.chmod(0o555)  # Prove the progress writer cannot override the service UID's directory permissions.
+            self.assertNotEqual(publish().returncode, 0)
+            for mode, group in ((0o777, account.pw_gid), (0o775, 0)):
+                os.chown(runtime, account.pw_uid, group)
+                runtime.chmod(mode)
+                self.assertNotEqual(publish().returncode, 0)
+            self.assertEqual(target.read_bytes(), original)
+            os.chown(runtime, account.pw_uid, account.pw_gid)
+            runtime.chmod(0o775)
+            target.unlink()
+            victim = root / 'root-owned'
+            victim.write_bytes(b'private')
+            target.symlink_to(victim)
+            self.assertNotEqual(publish().returncode, 0)
+            self.assertEqual(victim.read_bytes(), b'private')
+
     def test_status_writer_refuses_links_and_does_not_change_their_victims(self):
         definitions=SOURCE[:SOURCE.index('[ "${EUID:-$(id -u)}" -eq 0 ] || exit 1')]
         for kind in ('symlink','hardlink','fifo','parent'):
@@ -206,14 +249,32 @@ test "$(cat "$GUARD_SENTINEL")" = release
                                   capture_output=True,text=True,timeout=5)
             self.assertEqual(result.returncode,0,result.stderr)
     def test_every_required_stage_failure_preserves_failure_and_stops_following_stages(self):
-        for stage in ('prepare','dependencies','installUnprivilegedPhase','/usr/sbin/fwconsole','activate','sign_sls_mass_notify_local_sig.sh','verify','verifyUnprivilegedIntegration'):
+        operations = {
+            'prepare': 'protected runtime preparation',
+            'dependencies': 'dependency installation',
+            'installUnprivilegedPhase': 'FreePBX module integration',
+            '/usr/sbin/fwconsole': 'FreePBX configuration reload',
+            'activate': 'protected runtime activation',
+            'sign_sls_mass_notify_local_sig.sh': 'signature verification for slsmassnotifyserver',
+            'verify': 'protected runtime verification',
+            'verifyUnprivilegedIntegration': 'FreePBX integration verification',
+            'finalizeVerifiedUnprivilegedRestore': 'native restore finalization',
+        }
+        for stage, description in operations.items():
             with self.subTest(stage=stage):
                 result,calls,log=self.run_repair(stage)
                 self.assertEqual(result.returncode,29,result.stderr)
                 self.assertNotIn('cleared',log)
                 self.assertNotIn('completed successfully',log)
+                self.assertIn('Repair stopped during ' + description, log)
                 last = next(index for index,args in enumerate(calls) if any(stage in item for item in args))
-                remaining=calls[last+1:]
-                self.assertTrue(not remaining or stage=='sign_sls_mass_notify_local_sig.sh')
+                self.assertEqual(calls[last+1:], [])
+
+    def test_failed_idle_verification_preserves_its_original_status_and_restore_marker(self):
+        result, calls, log = self.run_repair('fixture-idle-check')
+        self.assertEqual(result.returncode, 29, result.stderr)
+        self.assertIn('Repair stopped during notification and history verification (exit 29)', log)
+        self.assertNotIn('cleared', log)
+        self.assertFalse(any('finalizeVerifiedUnprivilegedRestore' in arg for command in calls for arg in command))
 
 if __name__=='__main__': unittest.main()

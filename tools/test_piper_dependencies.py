@@ -28,6 +28,49 @@ REPAIR_PERMISSIONS = 'repair_piper_permissions_only() {' + VOICE_INSTALLER.split
 
 
 class PiperDependencyTests(unittest.TestCase):
+    def test_full_voice_operation_finalizes_permissions_once_for_fresh_and_reused_files(self):
+        function='repair_piper_permissions_only() {'+VOICE_INSTALLER.split('repair_piper_permissions_only() {',1)[1].split('\n}',1)[0]+'\n}'
+        remainder=VOICE_INSTALLER.split('failures=()',1)[1].split('\ndone\n',1)[1]
+        finalization=remainder.split('if [ "${#failures[@]}"',1)[0]
+        for change in ('fresh','reused','missing_bin','missing_voices','link_parent','fail_runtime','fail_voice','fail_wrapper','fail_compat'):
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                runtime=root/'runtime'
+                runtime.mkdir()
+                binary=runtime/'piper'
+                binary.write_text('fixture executable')
+                binary.chmod(0o644 if change=='missing_bin' else 0o755)
+                data=root/'data';data.mkdir()
+                sub=data/'piper';sub.mkdir()
+                voices=sub/'voices'
+                if change!='missing_voices':voices.mkdir()
+                if change=='link_parent':
+                    sub.rename(root/'relocated')
+                    sub.symlink_to(root/'relocated',target_is_directory=True)
+                harness="""set -euo pipefail
+PIPER_DIR="$1"; PIPER_BIN="$2"; VOICE_DIR="$3"; FAULT="$4"
+export HTTP_PROXY=fixture HTTPS_PROXY=fixture ALL_PROXY=fixture http_proxy=fixture https_proxy=fixture all_proxy=fixture
+export NO_PROXY=fixture no_proxy=fixture SSL_CERT_FILE=fixture PIP_CERT=fixture REQUESTS_CA_BUNDLE=fixture CURL_CA_BUNDLE=fixture
+secure_piper_runtime_tree() {
+  local key
+  for key in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy SSL_CERT_FILE PIP_CERT REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do
+    [[ ! -v "$key" ]] || return 2
+  done
+  echo runtime; [[ "$FAULT" != fail_runtime ]]
+}
+secure_piper_voice_tree() { echo voice; [[ "$FAULT" != fail_voice ]]; }
+install_piper_wrapper() { echo wrapper; [[ "$FAULT" != fail_wrapper ]]; }
+install_piper_compatibility_path() { echo compat; [[ "$FAULT" != fail_compat ]]; }
+"""
+                harness+=function.replace('/var/lib/asterisk/SLS_Mass_Notifications_Plugin',str(data))+'\n'+finalization
+                proc=subprocess.run(['bash','-c',harness,'fixture',str(runtime),str(binary),str(voices),change],capture_output=True,text=True)
+                if change in ('fresh','reused'):
+                    self.assertEqual(proc.returncode,0,proc.stderr)
+                    self.assertEqual(proc.stdout.splitlines(),['runtime','voice','wrapper','compat'])
+                else:
+                    self.assertNotEqual(proc.returncode,0,proc.stdout+proc.stderr)
+                    if change!='fail_compat':self.assertNotIn('compat',proc.stdout.splitlines())
+
     def test_direct_wrapper_sets_lifetime_telemetry_opt_out_before_each_exec_branch(self):
         wrapper=VOICE_INSTALLER.split('install_piper_wrapper() {',1)[1].split("<<'EOF'\n",1)[1].split('\nEOF',1)[0]+'\n'
         with tempfile.TemporaryDirectory(prefix='sls-wrapper-privacy-') as directory:

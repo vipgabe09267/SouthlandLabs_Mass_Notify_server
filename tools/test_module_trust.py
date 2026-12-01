@@ -143,6 +143,62 @@ class ModuleTrust(unittest.TestCase):
             candidate = dict(self.data, files={name: {'sha256': 'a' * 64, 'target': target}})
             with self.assertRaises(TRUST.TrustError): TRUST.parse_manifest(json.dumps(candidate).encode())
 
+    def test_reviewed_framework_composer_tree_stays_complete(self):
+        module = self.web / 'admin/modules/framework'
+        module.mkdir()
+        (module / 'module.xml').write_bytes(b'<module/>')
+        mapped = 'admin/libraries/Composer/'
+        data = {
+            'schema': 1, 'module': 'framework', 'version': '17.0.34',
+            'source': {**self.data['source'], 'complete_framework_composer_tree': True},
+            'uninstall': {'remove': [], 'replace': {}},
+            'files': {'module.xml': {'target': 'admin/modules/framework/module.xml', 'sha256': TRUST.digest(b'<module/>')}},
+        }
+        for name in ('composer.json', 'composer.lock', 'vendor/autoload.php'):
+            path = self.web / mapped / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            data['files']['amp_conf/htdocs/' + mapped + name] = {
+                'target': mapped + name, 'sha256': TRUST.digest(name.encode())}
+        self.enroll(data)
+        (self.web / 'admin/libraries/unrelated-library.txt').write_bytes(b'unrelated native module')
+        TRUST.check(self.store, 'framework', self.web)
+        for name in ('vendor/extra-package.txt', 'module.sig'):
+            unexpected = self.web / mapped / name
+            unexpected.write_bytes(b'absent from the approved Composer tree')
+            for args in ({}, {'uninstalled': True}, {'uninstalling': True}):
+                with self.subTest(name=name, args=args), self.assertRaisesRegex(TRUST.TrustError, 'Composer'):
+                    TRUST.check(self.store, 'framework', self.web, **args)
+            unexpected.unlink()
+        listing = os.listdir
+        vendor = self.web / mapped / 'vendor'
+        later = vendor / 'package-added-during-inventory.txt'
+        def list_then_change(fd):
+            names = listing(fd)
+            if os.fstat(fd).st_ino == vendor.stat().st_ino and not later.exists():
+                later.write_bytes(b'concurrent maintenance')
+            return names
+        with mock.patch.object(os, 'listdir', side_effect=list_then_change):
+            with self.assertRaisesRegex(TRUST.TrustError, 'changed'):
+                TRUST.check(self.store, 'framework', self.web)
+        later.unlink()
+        for value in ('true', False, 1, '/arbitrary/path'):
+            invalid = {**data, 'source': {**data['source'], 'complete_framework_composer_tree': value}}
+            with self.subTest(value=value), self.assertRaises(TRUST.TrustError):
+                TRUST.parse_manifest(json.dumps(invalid).encode())
+        for invalid in ({**self.data, 'source': data['source']}, {**data, 'files': {'module.xml': data['files']['module.xml']}}):
+            with self.assertRaises(TRUST.TrustError):
+                TRUST.parse_manifest(json.dumps(invalid).encode())
+
+    def test_complete_inventory_rechecks_entries_when_directory_timestamp_is_unchanged(self):
+        folder = self.base / 'composer'
+        folder.mkdir()
+        (folder / 'composer.json').write_text('{}')
+        views = [['composer.json'], ['composer.json', 'composer.lock']]
+        with mock.patch.object(os, 'listdir', side_effect=views):
+            with self.assertRaisesRegex(TRUST.TrustError, 'directory changed'):
+                TRUST.inventory_tree(folder, 'framework', complete=True)
+
     def test_framework_menu_outside_overlay_must_match_exact_hash(self):
         module = self.web / 'admin/modules/framework'
         module.mkdir()
@@ -203,13 +259,14 @@ class ModuleTrust(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b'private')
         self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
 
-    def guarded_signatures(self, prior):
+    def guarded_signatures(self, prior, *, workspace=None):
         signature = self.module / 'module.sig'
         if prior is not None:
             signature.write_bytes(prior)
-        backup = self.base / 'previous.sig'
-        receipt = self.base / 'publication.json'
-        candidate = self.base / 'candidate.sig'
+        workspace = self.base if workspace is None else workspace
+        backup = workspace / 'previous.sig'
+        receipt = workspace / 'publication.json'
+        candidate = workspace / 'candidate.sig'
         candidate.write_bytes(b'locally signed candidate')
         def run(action):
             return TRUST.signature_file('dashboard', self.web, action,
@@ -265,6 +322,115 @@ class ModuleTrust(unittest.TestCase):
                         if change == 'modified': self.assertEqual(signature.read_bytes(), b'external publisher')
                     signature.unlink(missing_ok=True)
 
+    def test_interrupted_site_signature_recovery_requires_both_approved_envelopes(self):
+        stage=self.module/('.module.sig.sls-'+'a'*24)
+        stage.mkdir(mode=0o700)
+        (stage/'next').write_bytes(b'previous locally signed envelope')
+        live=self.module/'module.sig'
+        live.write_bytes(b'current locally signed envelope')
+        report=self.base/'review-required.json'
+        difference={'module':'dashboard','path':stage.name+'/next','reason':'unexpected file'}
+        report.write_text(json.dumps({'schema':1,'approved':False,'differences':[difference]}))
+        report.chmod(0o600)
+        lock=self.base/'signer.lock'
+        originals=(live.read_bytes(),live.stat().st_ino)
+        with mock.patch.object(TRUST,'verified_site_signature',return_value=False):
+            with self.assertRaises(TRUST.TrustError):
+                TRUST.recover_staged_signatures(self.store,self.web,report,apply=True,lock=lock)
+        self.assertTrue((stage/'next').is_file())
+        with mock.patch.object(TRUST,'verified_site_signature',return_value=True) as verification:
+            with self.assertRaises(TRUST.TrustError):self.check()
+            self.assertEqual(TRUST.recover_staged_signatures(self.store,self.web,report,apply=False,lock=lock),1)
+            self.assertFalse((self.store/'signature-quarantine').exists())
+            self.assertTrue((stage/'next').is_file())
+            self.assertEqual(TRUST.recover_staged_signatures(self.store,self.web,report,apply=True,lock=lock),1)
+            self.assertGreaterEqual(verification.call_count,4)
+        self.assertEqual((live.read_bytes(),live.stat().st_ino),originals)
+        self.assertFalse(stage.exists())
+        saved=self.store/'signature-quarantine'/('dashboard-'+stage.name[-24:])
+        self.assertEqual((saved/'original/next').read_bytes(),b'previous locally signed envelope')
+        self.assertTrue((saved/'receipt.json').is_file())
+        self.check()
+
+    def test_signature_residue_never_approves_an_unrelated_change(self):
+        stage=self.module/('.module.sig.sls-'+'b'*24);stage.mkdir(mode=0o700)
+        (stage/'next').write_bytes(b'pending');(self.module/'module.sig').write_bytes(b'current')
+        report=self.base/'review-required.json'
+        entry={'module':'dashboard','path':stage.name+'/next','reason':'unexpected file'}
+        def review(rows):
+            report.write_text(json.dumps({'schema':1,'approved':False,'differences':rows}));report.chmod(0o600)
+            return TRUST.recover_staged_signatures(self.store,self.web,report,apply=True,lock=self.base/'lock')
+        with mock.patch.object(TRUST,'verified_site_signature',return_value=True):
+            for changes in ([{**entry,'path':'unreviewed.php'}],[{**entry,'path':stage.name+'/held'}],
+                            [entry,{**entry,'reason':'missing file'}]):
+                with self.subTest(changes=changes),self.assertRaises(TRUST.TrustError):review(changes)
+            (self.module/'safe.php').write_bytes(b'changed settings')
+            with self.assertRaises(TRUST.TrustError):review([entry])
+            self.assertTrue((stage/'next').is_file())
+            (self.module/'safe.php').write_bytes(self.files['safe.php'])
+            (stage/'another').touch()
+            with self.assertRaises(TRUST.TrustError):review([entry])
+            self.assertTrue((stage/'next').is_file())
+        self.assertFalse((self.store/'signature-quarantine').exists())
+
+    def test_signature_quarantine_retries_after_native_ownership_maintenance(self):
+        stage=self.module/('.module.sig.sls-'+'d'*24);stage.mkdir(mode=0o700)
+        pending=stage/'next';pending.write_bytes(b'approved old envelope')
+        live=self.module/'module.sig';live.write_bytes(b'approved current envelope')
+        report=self.base/'review-required.json';report.write_text(json.dumps({'schema':1,'approved':False,
+            'differences':[{'module':'dashboard','path':stage.name+'/next','reason':'unexpected file'}]}))
+        report.chmod(0o600)
+        def recover():
+            return TRUST.recover_staged_signatures(self.store,self.web,report,apply=True,lock=self.base/'lock')
+        with mock.patch.object(TRUST,'verified_site_signature',return_value=True):
+            with mock.patch.object(TRUST,'rename_signature',side_effect=OSError('stopped before move')):
+                with self.assertRaises(OSError):recover()
+            self.assertEqual(pending.read_bytes(),b'approved old envelope')
+            stage.chmod(0o775);pending.chmod(0o664);live.chmod(0o664)
+            self.assertEqual(recover(),1)
+            self.assertEqual(recover(),0)
+        self.assertEqual(live.read_bytes(),b'approved current envelope')
+        self.check()
+
+    def test_signer_exit_while_preparing_a_replacement_preserves_the_approved_web_tree(self):
+        signature, candidate, run = self.guarded_signatures(b'previous local signature')
+        real_atomic=TRUST.atomic
+        child=os.fork()
+        if child==0:
+            def stop_after_preparation(path,body):
+                real_atomic(path,body)
+                if path.name=='publication.json' and json.loads(body)['phase']=='changing':
+                    os._exit(79)
+            try:
+                with mock.patch.object(TRUST,'atomic',side_effect=stop_after_preparation):
+                    run('publish-guarded')
+            finally:os._exit(2)
+        _,status=os.waitpid(child,0)
+        self.assertEqual(os.waitstatus_to_exitcode(status),79)
+        self.assertEqual(signature.read_bytes(),b'previous local signature')
+        self.assertEqual(TRUST.inventory_tree(self.module,'dashboard'),set(self.files))
+        self.check()
+
+    def test_cross_filesystem_successor_stays_unnamed_through_guarded_publish_and_rollback(self):
+        with tempfile.TemporaryDirectory(dir='/dev/shm') as scratch:
+            workspace=Path(scratch)
+            self.assertNotEqual(workspace.stat().st_dev,self.module.stat().st_dev)
+            signature,candidate,run=self.guarded_signatures(b'old',workspace=workspace)
+            link=os.link
+            def place(source,dest,**options):
+                self.assertEqual(dest,'module.sig')
+                self.assertRegex(source,r'^/proc/self/fd/[0-9]+$')
+                self.assertFalse(list(self.module.glob('.module.sig.sls-*/next')))
+                self.assertEqual(os.stat(source).st_nlink,0)
+                return link(source,dest,**options)
+            with mock.patch.object(TRUST.os,'link',side_effect=place) as placement:
+                self.assertEqual(run('publish-guarded'),'published')
+                self.assertEqual(run('confirm'),TRUST.digest(candidate.read_bytes()))
+                self.assertEqual(run('rollback-guarded'),'restored')
+            self.assertEqual(placement.call_count,2)
+            self.assertEqual(signature.read_bytes(),b'old')
+            self.check()
+
     def test_signature_rollover_at_claim_and_nonreplacing_install_preserves_newest_writer(self):
         for boundary in ('claim', 'install'):
             with self.subTest(boundary=boundary):
@@ -310,7 +476,7 @@ class ModuleTrust(unittest.TestCase):
         real = TRUST.rename_signature
         def remove_after_install(source_dir, source, dest_dir, dest):
             real(source_dir, source, dest_dir, dest)
-            if source == 'next':
+            if dest == 'module.sig' and source != 'held':
                 signature.unlink()
         with mock.patch.object(TRUST, 'rename_signature', side_effect=remove_after_install):
             with self.assertRaisesRegex(TRUST.TrustError, 'displaced entry'): run('publish-guarded')
@@ -324,7 +490,7 @@ class ModuleTrust(unittest.TestCase):
         with signature.open('r+b', buffering=0) as writer:
             def change_displaced(source_dir, source, dest_dir, dest):
                 real(source_dir, source, dest_dir, dest)
-                if source == 'next':
+                if dest == 'module.sig' and source != 'held':
                     writer.write(b'external write to original open descriptor')
             with mock.patch.object(TRUST, 'rename_signature', side_effect=change_displaced):
                 with self.assertRaisesRegex(TRUST.TrustError, 'displaced entry'): run('publish-guarded')

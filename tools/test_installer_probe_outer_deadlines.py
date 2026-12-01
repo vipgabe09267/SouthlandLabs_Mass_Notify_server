@@ -56,6 +56,7 @@ LOG_FILE="$3/log"
 log() { printf '%s\n' "$*" >>"$LOG_FILE"; }
 capture_local_web_probe_authority() {
   [ "$fixture_authority" = yes ] || return 17
+  SLS_LOCAL_WEB_AUTHORITY_DIGEST='0000000000000000000000000000000000000000000000000000000000000000'
   SLS_LOCAL_WEB_CONFIG_DUMP='DocumentRoot /var/www/html'
   SLS_LOCAL_WEB_VHOST_DUMP='*:8443 pbx.fixture.invalid'
 }

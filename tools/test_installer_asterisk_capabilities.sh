@@ -307,7 +307,7 @@ PY
   wait_for_asterisk_cli() {
     return 0
   }
-  function /usr/bin/systemctl() { [ "$*" = 'is-active --quiet freepbx.service' ]; }
+  systemctl() { [ "$*" = 'is-active --quiet freepbx.service' ]; }
   # Package ownership can survive a source installation over the same paths.
   # Reject that binary before apt refresh/reinstall even when the provider's
   # old package record still exists. The filesystem/image proof has separate
@@ -336,7 +336,7 @@ PY
   # FreePBX commonly owns Asterisk through safe_asterisk while the independent
   # asterisk.service is inactive. Never start that different service manager.
   mock_service_owner=freepbx
-  function /usr/bin/systemctl() {
+  systemctl() {
     case "$*" in
       'is-active --quiet freepbx.service') [ "$mock_service_owner" = freepbx ] ;;
       'is-active --quiet asterisk.service') [ "$mock_service_owner" = asterisk ] ;;
@@ -1249,7 +1249,7 @@ dependency_line="$(grep -nFm1 'install_dependencies' <<<"$main_body" | cut -d: -
 [ "$lock_line" -lt "$dependency_line" ]
 guard_body="$(declare -f guard_config_on_exit)"
 grep -Fq 'record_install_failure' <<<"$guard_body"
-grep -Fq 'clear_install_failure' <<<"$main_body"
+grep -Fq 'clear_install_failure' <<<"$guard_body"
 grep -Fq 'INSTALL_FAILURE_FILE="$DATA_DIR/install-failure.json"' "$installer_source"
 grep -Fq 'add_error(' "$installer_source"
 grep -Fq "const INSTALL_FAILURE_JSON = self::PLUGIN_DATA_DIR . '/install-failure.json';" "$class_dependency_source"

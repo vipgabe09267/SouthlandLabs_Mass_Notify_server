@@ -453,26 +453,42 @@ parts = path.split('/')[1:]
 if not path.startswith('/') or not parts or any(part in ('', '.', '..') for part in parts):
     raise SystemExit('Unsafe maintenance status path')
 account = pwd.getpwnam("asterisk")
+live_progress = kind == 'maintenance' and path == '/run/asterisk/sls-mass-notify-maintenance-progress.json'
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 parent = os.open('/', flags)
 temporary = None
+temporary_identity = None
 try:
-    for component in parts[:-1]:
+    for index, component in enumerate(parts[:-1]):
         try:
             child = os.open(component, flags, dir_fd=parent)
         except FileNotFoundError:
+            if live_progress:
+                raise SystemExit('Asterisk runtime directory is missing')
             os.mkdir(component, 0o750, dir_fd=parent)
             child = os.open(component, flags, dir_fd=parent)
             os.fchown(child, account.pw_uid, account.pw_gid)
         metadata = os.fstat(child)
-        sticky_root = metadata.st_uid == 0 and bool(metadata.st_mode & stat.S_ISVTX)
+        runtime_parent = live_progress and index == len(parts) - 2
+        service_directory = runtime_parent and metadata.st_uid == account.pw_uid
+        shared_service_group = service_directory and metadata.st_gid == account.pw_gid and not metadata.st_mode & 0o002
+        sticky_root = not runtime_parent and metadata.st_uid == 0 and bool(metadata.st_mode & stat.S_ISVTX)
         if (not stat.S_ISDIR(metadata.st_mode)
                 or metadata.st_uid not in (0, account.pw_uid)
                 or metadata.st_gid not in (0, account.pw_gid)
-                or (metadata.st_mode & 0o022 and not sticky_root)):
+                or (metadata.st_mode & 0o022 and not (sticky_root or shared_service_group))):
             os.close(child)
             raise SystemExit('Unsafe maintenance status parent')
         os.close(parent); parent = child
+        if service_directory:
+            # Native fwconsole chown sets /run/asterisk to asterisk:asterisk 0775.
+            # Publish this display-only file as its owner inside the opened directory.
+            if os.geteuid() == 0:
+                os.setgroups([])
+                os.setgid(account.pw_gid)
+                os.setuid(account.pw_uid)
+            if os.geteuid() != account.pw_uid or os.getegid() != account.pw_gid:
+                raise SystemExit('Asterisk runtime identity unavailable for progress publication')
     try: existing = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError: existing = None
     if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1
@@ -483,19 +499,31 @@ try:
     temporary = '.sls-status-' + os.urandom(12).hex()
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        opened = os.fstat(handle.fileno())
+        temporary_identity = (opened.st_dev, opened.st_ino)
         json.dump(payload, handle, separators=(',', ':'))
         handle.write('\n'); handle.flush()
         os.fchown(handle.fileno(), account.pw_uid, account.pw_gid)
         os.fchmod(handle.fileno(), 0o640)
         os.fsync(handle.fileno())
+    staged = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+    if ((staged.st_dev, staged.st_ino) != temporary_identity or staged.st_nlink != 1
+            or not stat.S_ISREG(staged.st_mode) or stat.S_IMODE(staged.st_mode) != 0o640
+            or (staged.st_uid, staged.st_gid) != (account.pw_uid, account.pw_gid)):
+        raise SystemExit('Maintenance status staging changed before publication')
     os.replace(temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
     temporary = None
     os.fsync(parent)
+    published = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+    if (published.st_dev, published.st_ino) != temporary_identity or published.st_nlink != 1:
+        raise SystemExit('Maintenance status publication could not be confirmed')
 finally:
     if temporary is not None:
         try:
-            os.unlink(temporary, dir_fd=parent)
-            os.fsync(parent)
+            named = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+            if (named.st_dev, named.st_ino) == temporary_identity and named.st_nlink == 1:
+                os.unlink(temporary, dir_fd=parent)
+                os.fsync(parent)
         except FileNotFoundError: pass
     os.close(parent)
 PY
@@ -506,7 +534,14 @@ write_update_progress() {
 }
 
 write_maintenance_progress() {
-  write_status_json maintenance "$MAINTENANCE_PROGRESS_FILE" "$1" "$2" "$3" "${4:-}" "${5:-0}"
+  local result
+  if write_status_json maintenance "$MAINTENANCE_PROGRESS_FILE" "$1" "$2" "$3" "${4:-}" "${5:-0}"; then
+    return 0
+  else
+    result=$?
+  fi
+  log "Maintenance status publication failed (exit $result). Check the Asterisk runtime directory permissions and available storage."
+  return "$result"
 }
 
 update_progress_is() {
@@ -1255,24 +1290,42 @@ repair_ok=1
 repair_status=0
 for phase in prepare dependencies; do
   if [ "$repair_ok" -eq 1 ]; then
-    [ "$phase" = dependencies ] && phase_timeout=2940 || phase_timeout=600
+    if [ "$phase" = dependencies ]; then
+      repair_step="dependency installation"
+      phase_timeout=2940
+    else
+      repair_step="protected runtime preparation"
+      phase_timeout=600
+    fi
     run_without_maintenance_lock /usr/bin/timeout --signal=TERM --kill-after=10 "$phase_timeout" \
       /usr/bin/python3 -I "$PRIVILEGED_HELPER" "$phase" --apply >&"$LOG_FD" 2>&1 \
       || { repair_status=$?; repair_ok=0; }
   fi
 done
 if [ "$repair_ok" -eq 1 ]; then
+  repair_step="FreePBX module integration"
   run_without_maintenance_lock /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN /usr/sbin/runuser -u asterisk -- \
     /usr/bin/timeout --signal=TERM --kill-after=10 600 /usr/bin/env SLS_MASS_NOTIFY_DEFER_SIGNING=1 \
-    /usr/bin/php -r 'require "/etc/freepbx.conf"; \FreePBX::Create()->Slsmassnotifyserver->installUnprivilegedPhase();' >&"$LOG_FD" 2>&1 \
+    /usr/bin/php -r '
+$complete = false;
+register_shutdown_function(static function () use (&$complete) {
+    if (!$complete) { exit(1); }
+});
+require "/etc/freepbx.conf";
+if (\FreePBX::Create()->Slsmassnotifyserver->installUnprivilegedPhase() !== true) { exit(1); }
+$complete = true;
+exit(0);
+' >&"$LOG_FD" 2>&1 \
     || { repair_status=$?; repair_ok=0; }
 fi
 if [ "$repair_ok" -eq 1 ]; then
+  repair_step="protected runtime activation"
   run_without_maintenance_lock /usr/bin/timeout --signal=TERM --kill-after=10 300 \
     /usr/bin/python3 -I "$PRIVILEGED_HELPER" activate --apply >&"$LOG_FD" 2>&1 \
     || { repair_status=$?; repair_ok=0; }
 fi
 if [ "$repair_ok" -eq 1 ]; then
+  repair_step="FreePBX configuration reload"
   run_without_maintenance_lock /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN /usr/sbin/runuser -u asterisk -- \
     /usr/bin/timeout --signal=TERM --kill-after=10 600 /usr/bin/env SLS_MASS_NOTIFY_PRESERVE_PENDING=1 \
     /usr/sbin/fwconsole reload >&"$LOG_FD" 2>&1 || { repair_status=$?; repair_ok=0; }
@@ -1280,29 +1333,54 @@ fi
 if [ "$repair_ok" -eq 1 ]; then
   for module in slsmassnotifyserver dashboard framework; do
     [ -d "/var/www/html/admin/modules/$module" ] || continue
+    repair_step="signature verification for $module"
     run_without_maintenance_lock /usr/bin/timeout --signal=TERM --kill-after=10 360 \
-      "$SIGNER" "$module" >&"$LOG_FD" 2>&1 || { repair_status=$?; repair_ok=0; }
+      "$SIGNER" "$module" >&"$LOG_FD" 2>&1 || { repair_status=$?; repair_ok=0; break; }
   done
 fi
 if [ "$repair_ok" -eq 1 ]; then
+  repair_step="protected runtime verification"
   run_without_maintenance_lock /usr/bin/timeout --signal=TERM --kill-after=10 300 \
     /usr/bin/python3 -I "$PRIVILEGED_HELPER" verify >&"$LOG_FD" 2>&1 \
     || { repair_status=$?; repair_ok=0; }
 fi
 if [ "$repair_ok" -eq 1 ]; then
+  repair_step="FreePBX integration verification"
   run_without_maintenance_lock /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN /usr/sbin/runuser -u asterisk -- \
     /usr/bin/timeout --signal=TERM --kill-after=10 300 /usr/bin/php -r '
+$complete = false;
+register_shutdown_function(static function () use (&$complete) {
+    if (!$complete) { exit(1); }
+});
 require "/etc/freepbx.conf";
-$obj = \FreePBX::Create()->Slsmassnotifyserver;
-$obj->verifyUnprivilegedIntegration();
+if (\FreePBX::Create()->Slsmassnotifyserver->verifyUnprivilegedIntegration() !== true) { exit(1); }
+$complete = true;
+exit(0);
 ' >&"$LOG_FD" 2>&1 || { repair_status=$?; repair_ok=0; }
 fi
 if [ "$repair_ok" -eq 1 ]; then
+  repair_step="notification and history verification"
   verify_mutation_idle >&"$LOG_FD" 2>&1 || { repair_status=$?; repair_ok=0; }
 fi
 if [ "$repair_ok" -eq 1 ]; then
+  repair_step="native restore finalization"
   run_without_maintenance_lock /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN /usr/sbin/runuser -u asterisk -- \
-    /usr/bin/timeout --signal=TERM --kill-after=10 300 /usr/bin/php -r 'require "/etc/freepbx.conf"; \FreePBX::Create()->Slsmassnotifyserver->finalizeVerifiedUnprivilegedRestore();' >&"$LOG_FD" 2>&1 \
+    /usr/bin/timeout --signal=TERM --kill-after=10 300 /usr/bin/php -r '
+$complete = false;
+register_shutdown_function(static function () use (&$complete) {
+    if (!$complete) { exit(1); }
+});
+require "/etc/freepbx.conf";
+$module = \FreePBX::Create()->Slsmassnotifyserver;
+$result = $module->finalizeVerifiedUnprivilegedRestore();
+$marker = $module::FREEPBX_RESTORE_MARKER;
+clearstatcache(true, $marker);
+// A normal Repair has no pending restore. Both success paths leave the marker absent.
+if (!is_bool($result) || !is_readable(dirname($marker)) || !is_executable(dirname($marker))
+    || @lstat($marker) !== false) { exit(1); }
+$complete = true;
+exit(0);
+' >&"$LOG_FD" 2>&1 \
     || { repair_status=$?; repair_ok=0; }
 fi
 if [ "$repair_ok" -eq 1 ]; then
@@ -1310,7 +1388,8 @@ if [ "$repair_ok" -eq 1 ]; then
   clear_install_failure
   write_maintenance_progress "repair" "complete" "Installation repair completed successfully."
 else
-  log "Queued installation repair failed"
-  write_install_failure "protected repair" "Check the failed dependency, Asterisk capability, local signer, or FreePBX reload step in the maintenance log, correct it, and run Repair Installation again."
-  fail_maintenance "repair_failed" "Installation repair failed. Review Notification Logs before retrying." "$repair_status"
+  repair_message="Repair stopped during $repair_step (exit $repair_status). Review the maintenance log before retrying."
+  log "$repair_message"
+  write_install_failure "protected repair" "$repair_message"
+  fail_maintenance "repair_failed" "$repair_message" "$repair_status"
 fi

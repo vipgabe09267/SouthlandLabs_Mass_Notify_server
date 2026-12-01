@@ -1,5 +1,6 @@
 <?php
 // SLL Mass Notify Server by the Southland Labs
+require_once dirname(__DIR__) . '/DesktopFleet.php';
 $controlUrl = $control_api_url ?? '';
 $modulePath = dirname(__DIR__);
 $moduleRaw = basename($modulePath);
@@ -98,7 +99,7 @@ $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? [])
 
 
 	<details class="sls-help-section"><summary><?php echo _('Installer and recovery'); ?></summary><div class="sls-help-section-body">
-	<p><?php echo _('The 0.2.0-beta development revision improves installer preservation and prerequisite checks. It is not a published release. Installation still requires a publisher-verified package and the documented supported profile.'); ?></p>
+	<p><?php echo _('The 0.2.1-beta development revision improves installer preservation and prerequisite checks. It is not a published release. Installation still requires a publisher-verified package and the documented supported profile.'); ?></p>
 	<ul>
 		<li><?php echo _('Official FreePBX full and open-source-only installations use the same supported Asterisk account requirements. Numeric account IDs may differ. A remote console and the actual daemon are checked separately; the installer does not change the running daemon identity.'); ?></li>
 		<li><?php echo _('Installation stops before integration changes when ownership of a mutable native file cannot be preserved by the PBX account. Preserve the reported file and review the supported layout before retrying; do not change ownership broadly to bypass the check.'); ?></li>
@@ -135,7 +136,8 @@ $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? [])
 	<p><?php echo _('Weather observations run separately from delivery. Queued alerts are checked for current routing, expiry, cancellation, and fresh observations before submission. Interrupted or uncertain deliveries are not automatically repeated. For general announcements, retry is available only for confirmed failed destinations; inspect the channel results first.'); ?></p>
 	<p><?php echo _('Storage and Postfix reports refresh through protected maintenance every minute. A missing or stale report includes the relevant log path. Fault detection shows current conditions; older delivery faults remain in notification history. System fault email is opt-in and the same condition is suppressed for at least 24 hours, including brief recovery gaps.'); ?></p>
 	<p><?php echo _('Delivery inventory reads retry when an active writer briefly holds or replaces a snapshot. Counts remain incomplete if the read cannot finish. Busy or changing snapshots require a fresh matching observation at least two minutes later before sending fault email; corrupt, unsafe or unreadable data and scan limits still report faults. Maintenance diagnostics identify whether the inspection affected external deliveries, Weather or audit health.'); ?></p>
-	<p><?php echo _('Each numbered phone contact keeps its own format, transport and User-Agent together. Mixed phone brands on one extension use their respective display format. Desktop clients below the default 1.0.13-beta minimum, or without a fresh version report, show Update required; delivery remains allowed.'); ?></p>
+	<p><?php echo _('Each numbered phone contact keeps its own format, transport and User-Agent together. Mixed phone brands on one extension use their respective display format.'); ?></p>
+	<p><?php echo htmlspecialchars(sprintf(_('The minimum desktop app version for this PBX is %s. Help shows Update required when the reported version is older, invalid, missing, or more than 24 hours old. These clients can still receive notifications.'), \SLS\MassNotify\DesktopFleet::effectiveMinimum($settings['desktop_minimum_version'] ?? '')), ENT_QUOTES, 'UTF-8'); ?></p>
 	<div class="sls-help-diagnostics">
 		<div class="panel panel-default">
 			<div class="panel-heading"><h4><?php echo _('System Checks'); ?></h4></div>
@@ -184,7 +186,7 @@ $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? [])
 									<tr>
 										<td><?php echo htmlspecialchars(($client['name'] ?? '') . ' (' . ($client['client_id'] ?? '') . ')'); ?></td>
 										<td>
-											<?php $readinessLabels = ['not_reported'=>_('Not reported'), 'stale_report'=>_('Report older than 24 hours'), 'protocol_not_reported'=>_('Protocol version not reported'), 'unsupported_protocol'=>_('Unsupported protocol reported'), 'invalid_version'=>_('Invalid version reported'), 'upgrade_required'=>_('Upgrade required'), 'meets_minimum'=>_('Meets minimum version'), 'no_minimum'=>_('No minimum version set')];
+											<?php $readinessLabels = ['not_reported'=>_('Not reported'), 'stale_report'=>_('Report older than 24 hours'), 'protocol_not_reported'=>_('Protocol version not reported'), 'unsupported_protocol'=>_('Unsupported protocol reported'), 'invalid_version'=>_('Invalid version reported'), 'upgrade_required'=>_('Upgrade required'), 'meets_minimum'=>_('Meets minimum version')];
 											$readiness = $client['compatibility'] ?? 'not_reported'; ?>
 											<strong><?php echo htmlspecialchars(($client['client_version'] ?? '') ?: _('Unknown version')); ?></strong><br>
 											<?php if (!empty($client['upgrade_required'])) { ?><span class="text-danger"><i class="fa fa-arrow-circle-up" aria-hidden="true"></i> <?php echo _('Update required'); ?></span><br><?php } ?>

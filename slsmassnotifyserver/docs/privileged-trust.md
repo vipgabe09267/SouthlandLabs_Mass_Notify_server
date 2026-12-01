@@ -79,6 +79,8 @@ additions/removals in the module directory and exact bytes of all declared mappe
 files. It does not claim a complete inventory of all other FreePBX modules or
 undocumented extra files throughout the shared web root.
 
+A site that updates Framework's Composer dependencies separately can mark its reviewed inventory with `"complete_framework_composer_tree": true` inside `source`. Rebuild the exact locked dependency set in isolation, compare the generated autoloader, and account for every file in `admin/libraries/Composer/`. Carry a previous local patch only after verifying its original approval and unchanged upstream base. The marker binds the complete file list, including `composer.json`, `composer.lock` and `vendor/autoload.php`. Preparation, signing, rollback and uninstall check for added and removed files in that directory. A later native Framework layout change that removes an anchor requires another independent review. A PHP package update alone does not require enrolling a new Framework inventory.
+
 For Dashboard, `uninstall.remove` may name only its two SLL widget files; no other
 file can be removed from signing coverage by uninstall mode. Current installations
 register the menu in SLL module metadata and leave Framework’s menu intact. A legacy
@@ -111,6 +113,14 @@ Signature publication and rollback pin the module directory, compare the identit
 and bytes of the signature being replaced, and preserve a concurrent FreePBX
 replacement. When a competing write prevents completion, the signer retains its
 root-only transaction evidence and reports the path.
+
+A prior interrupted signer can leave a pending local signature in Dashboard or
+Framework. The authenticated upgrade can preserve the whole directory after
+both envelopes verify with the PBX’s protected signing key and their complete
+hash tables match the retained approved inventory. It rereads the live files,
+acquires the signing lock and moves the pending directory without replacing any
+existing recovery evidence. Standard inventory checks then run on the module.
+The private receipt and prior signature remain available after rollback.
 
 FreePBX metadata and signature verification execute as `asterisk`. Account/home
 metadata is independently checked against passwd before root ownership repair;

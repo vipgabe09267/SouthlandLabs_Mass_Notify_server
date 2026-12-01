@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -16,6 +17,18 @@ ROOT = Path(__file__).resolve().parents[1]
 CANDIDATE = Path(os.environ.get("SLS_ANNOUNCEMENT_CANDIDATE_DIR", ROOT / "slsmassnotifyserver"))
 JOB_ID = "job_" + "a" * 32
 SECRET = "fixture-secret-never-persist-7e34f1"
+
+# GNU timeout uses SIGALRM for its deadline. Trigger that same timer handler
+# from its fixture child once the intended journal state has been reached.
+EXPIRE_SUPERVISOR_TIMEOUT = """
+    $timeoutPid = posix_getppid();
+    if (readlink('/proc/' . $timeoutPid . '/exe') !== '/usr/bin/timeout'
+        || !posix_kill($timeoutPid, %d)) {
+        throw new RuntimeException('Could not trigger the supervisor timeout');
+    }
+    sleep(3);
+    throw new RuntimeException('Timeout did not terminate the worker');
+""" % signal.SIGALRM
 
 
 class WorkerLifecycleTests(unittest.TestCase):
@@ -125,7 +138,7 @@ class FixtureAnnouncementModule {
             "cancel": "$job['state']='cancelled';$job['failure_category']='weather_source_cancelled';"
                       "$job['finished_at']=gmdate('c');$job['message']='Source cancelled fixture.';"
                       "$store->write($job);SlsAnnouncementJobStore::unlock($lock);return true;",
-            "hang": "while (true) { usleep(10000); }",
+            "timeout_after_claim": EXPIRE_SUPERVISOR_TIMEOUT,
         }
         self.bootstrap.write_text(source.replace("MODULE_ACTION", module_actions[module_action]).replace("PROCESS_ACTION", actions[action]))
 
@@ -263,14 +276,16 @@ class FixtureAnnouncementModule {
         self.assertNotIn("failure_category", self.read())
 
     def test_supervisor_timeout_leaves_uncertain_terminal_failure(self):
-        self.seed(); self.module("hang")
-        worker = self.worker.read_text()
-        command = "['/usr/bin/timeout', '--kill-after=5s', '900',"
-        self.assertIn(command, worker)
-        # Shorten only the fixture's real process timeout; exercise the existing
-        # production timeout exit classification without waiting fifteen minutes.
-        self.worker.write_text(worker.replace(command, "['/usr/bin/timeout', '--kill-after=0.1s', '0.2s',", 1))
+        self.seed()
+        self.module("timeout_after_claim")
         self.assert_failed(self.run_worker("--supervise", JOB_ID), "worker_timeout", uncertain=True)
+        self.assertTrue(self.read().get("started_at"))
+
+    def test_supervisor_timeout_before_claim_records_no_submission(self):
+        self.seed()
+        self.bootstrap.write_text("<?php\n" + EXPIRE_SUPERVISOR_TIMEOUT)
+        self.assert_failed(self.run_worker("--supervise", JOB_ID), "worker_timeout", uncertain=False)
+        self.assertFalse(self.read().get("started_at"))
 
     def test_reconcile_stale_starting_and_abandoned_running(self):
         for state, age, category, uncertain in (

@@ -21,6 +21,10 @@ if spec is None or spec.loader is None:
 verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
 
+identity_spec = importlib.util.spec_from_file_location('signer_release_identity', ROOT / 'tools/check_release_identity.py')
+identity = importlib.util.module_from_spec(identity_spec)
+identity_spec.loader.exec_module(identity)
+
 TRANSACTION_NAME = '.release-signing-transaction'
 METADATA_NAME = 'transaction.json'
 OUTPUTS = {
@@ -249,6 +253,7 @@ def main():
     installer = ROOT / 'tools/install_release.sh'
     package_digest, package_identity = _digest_regular(package)
     installer_digest, installer_identity = _digest_regular(installer)
+    identity.verify_package(ROOT, package, version)
     manifest = distribution / OUTPUTS['manifest'][0]
     signature = distribution / OUTPUTS['signature'][0]
     environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'OPENSSL_CONF': '/dev/null'}

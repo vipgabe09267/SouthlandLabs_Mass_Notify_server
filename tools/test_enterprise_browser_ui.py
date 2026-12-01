@@ -207,12 +207,37 @@ file_put_contents(FIXTURE.'/active.config',\\FreePBX\\modules\\SlsConfigCrypto::
         diagnostic_view=r'''<?php
 require_once MODULE.'/api/sls-mass-notify/security.php';require_once MODULE.'/api/sls-mass-notify/sms/Service.php';require_once MODULE.'/DeviceAcceptance.php';
 function load_view($path,$variables=[]){extract($variables);ob_start();include $path;return ob_get_clean();}
+if(isset($_GET['desktop_delete'])){
+    $fixture = require dirname(MODULE).'/tools/fixtures/general_settings_save.php';
+    $settings = $fixture->settings;
+    $settings['desktop_clients'] = $fixture->normalizeDesktopClients([['id'=>'desk_fixture',
+        'username'=>'office','name'=>'Front Office','client_id'=>'cli_fixture','password'=>'fixture-only','enabled'=>'1']], $settings);
+    $settings['sipnotify']['device_format_overrides']=[str_repeat('a',32)=>['extension'=>'1000','label'=>'Office phone','format'=>'yealink']];
+    $fixture->settings = $settings;
+    $pendingPath = __DIR__.'/desktop-deletion-pending.json';
+    if(is_file($pendingPath)) $fixture->pending = json_decode(file_get_contents($pendingPath),true,64,JSON_THROW_ON_ERROR);
+    if($_SERVER['REQUEST_METHOD']==='POST' && ($_POST['slsmassnotifyserver_action']??'') === 'save_other_settings') {
+        if (($_POST['slsmassnotifyserver_csrf']??'') !== 'fixture-csrf') {http_response_code(403); return;}
+        $result = $fixture->saveOtherSettings($_POST);
+        if(!$result['success']) {http_response_code(422); echo htmlspecialchars(json_encode($result)); return;}
+        file_put_contents($pendingPath,json_encode($fixture->pending,JSON_THROW_ON_ERROR));
+        file_put_contents(__DIR__.'/general-post.json',json_encode($_POST,JSON_THROW_ON_ERROR));
+        header('Location: /diagnostics.php?settings=1&desktop_delete=1#settings-desktops',true,303); return;
+    }
+}
 if($_SERVER['REQUEST_METHOD']==='POST'){file_put_contents(__DIR__.'/general-post.json',json_encode($_POST));header('Content-Type: text/plain');echo 'Inert UI fixture: request captured; no update or notification.';return;}
 ?><!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;font:14px Arial;color:#334155}.container-fluid{padding:0 15px}table{width:100%;border-collapse:collapse}td,th{padding:8px;text-align:left}.label{padding:3px 6px;border-radius:4px}.label-info{background:#dbeafe}.label-warning{background:#fef3c7}.label-danger{color:#b91c1c}.panel{border:1px solid #ddd;border-radius:6px;margin:12px 0}.panel-heading,.panel-body{padding:12px}.btn{padding:9px 12px;border:1px solid #aaa;border-radius:4px;display:inline-block}.row{display:flex;flex-wrap:wrap}.col-md-4{width:33.333%;padding:12px}.col-md-12{width:100%;padding:12px}.form-control{display:block;width:100%;padding:8px;min-height:36px;border:1px solid #ccc;border-radius:4px}.help-block{font-size:13px;line-height:1.5;color:#64748b}label{display:block}@media(max-width:600px){.col-md-4{width:100%}}</style></head><body><?php
+$minimum=($_GET['minimum']??'')==='higher' ? '1.2.3' : '1.0.13-beta';
 if(isset($_GET['settings'])){
- $settings=['log_retention_days'=>90,'phone_device_limit'=>25,'desktop_client_limit'=>25,'updates'=>['github_enabled'=>'0','channel'=>'beta']];$csrf_token='fixture-csrf';$package_version='0.1.9-beta';$package_update_status=['state'=>'update','label'=>'Fixture update available','message'=>'Synthetic release; no installation.'];
+ $settings=['desktop_minimum_version'=>$minimum,'log_retention_days'=>90,'phone_device_limit'=>25,'desktop_client_limit'=>25,'updates'=>['github_enabled'=>'0','channel'=>'beta']];$csrf_token='fixture-csrf';$package_version='0.1.9-beta';$package_update_status=['state'=>'update','label'=>'Fixture update available','message'=>'Synthetic release; no installation.'];
+ if(isset($_GET['desktop_delete'])){
+    $settings = $fixture->pending ?? $fixture->settings;
+    $has_pending_changes = $fixture->pending !== null;
+    $desktop_clients = $settings['desktop_clients'];
+ }
  include MODULE.'/views/other_settings.php';
 }else{
+ $settings=['desktop_minimum_version'=>$minimum];
  $diagnostics=['checks'=>[['label'=>'Postfix service and queue','ok'=>true,'detail'=>'Postfix running. Zero queued messages.'],['label'=>'Phone collector','ok'=>false,'detail'=>'Fixture error: authenticated heartbeat missing. Check the collector service journal.']],
  'endpoints'=>[['extension'=>'1000','devices'=>[['format'=>'yealink','transport'=>'tls','user_agent'=>'Yealink T48G'],['format'=>'grandstream','transport'=>'udp','user_agent'=>'Grandstream GRP'],['format'=>'polycom','transport'=>'tcp','user_agent'=>'Polycom VVX']]]],
  'desktop_clients'=>array_map(static fn($i)=>['name'=>'Desktop '.$i,'client_id'=>'cli_'.$i,'client_version'=>'','compatibility'=>'not_reported','upgrade_required'=>true,'connection'=>'recent'],range(1,70))];
@@ -630,6 +655,65 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             self.assertEqual(page.locator('.sls-save-state').inner_text(),'Saved')
         finally:
             page.close();path.write_bytes(before)
+
+    def test_desktop_policy_in_settings_and_help(self):
+        page = self.context.new_page()
+        try:
+            for saved, expected in [('inherited', '1.0.15-beta'), ('higher', '1.2.3')]:
+                page.goto(self.browser_url + '/diagnostics.php?settings=1&minimum=' + saved + '#settings-desktops')
+                field = page.get_by_label('Minimum desktop app version')
+                self.assertEqual(field.get_attribute('placeholder'), '1.0.15-beta')
+                self.assertEqual(field.input_value(), expected)
+                page.goto(self.browser_url + '/diagnostics.php?minimum=' + saved)
+                self.assertTrue(page.get_by_text('The minimum desktop app version for this PBX is ' + expected + '.', exact=False).is_visible())
+        finally:
+            page.close()
+
+    def test_desktop_delete_confirmation_and_saved_phone_override(self):
+        page = self.context.new_page()
+        errors, prompts = [], []
+        decisions = iter([False, True, True])
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        def answer(dialog):
+            prompts.append(dialog.message)
+            if next(decisions, False):
+                dialog.accept()
+            else:
+                dialog.dismiss()
+        page.on('dialog', answer)
+        try:
+            page.goto(self.browser_url + '/diagnostics.php?settings=1&desktop_delete=1#settings-desktops')
+            table = page.locator('#desktop-client-table tbody')
+            button = table.get_by_role('button', name='Delete')
+            badge = page.locator('#sls-general-settings')
+            button.click()
+            self.assertEqual(errors, [])
+            self.assertEqual(len(prompts), 1)
+            self.assertIn('office', prompts[0].lower())
+            self.assertEqual(table.locator('tr').count(), 1)
+            self.assertEqual(badge.get_attribute('data-save-state'), 'active')
+            page.get_by_role('button', name='Add Desktop Client').click()
+            table.locator('tr').last.locator('[name$="[name]"]').fill('Temporary workstation')
+            table.locator('tr').last.get_by_role('button', name='Delete').click()
+            self.assertIn('Temporary workstation', prompts[1])
+            self.assertEqual(table.locator('tr').count(), 1)
+            button.click()
+            self.assertEqual(table.locator('tr').count(), 0)
+            self.assertEqual(badge.get_attribute('data-save-state'), 'unsaved')
+            page.get_by_role('button', name='Save General Settings').click()
+            page.wait_for_load_state('domcontentloaded')
+            self.assertEqual(badge.get_attribute('data-save-state', timeout=2000), 'pending', page.locator('body').inner_text()[:600])
+            page.reload()
+            self.assertEqual(table.locator('tr').count(), 0)
+            self.assertEqual(badge.get_attribute('data-save-state'), 'pending')
+            posted = json.loads((self.root / 'general-post.json').read_text())
+            self.assertEqual(posted['slsmassnotifyserver_action'], 'save_other_settings')
+            self.assertEqual(posted['slsmassnotifyserver_csrf'], 'fixture-csrf')
+            self.assertEqual(json.loads(posted['desktop_clients_json']), [])
+            self.assertEqual(json.loads(posted['desktop_clients_deleted']), ['desk_fixture'])
+            self.assertEqual(errors, [])
+        finally:
+            page.close()
 
     def test_health_and_update_controls(self):
         page=self.context.new_page();errors=[];page.on('pageerror',lambda error:errors.append(str(error)))

@@ -6,6 +6,7 @@ import argparse
 import datetime
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import hashlib
 import json
 import math
 import os
@@ -66,8 +67,13 @@ TRUST_ROOT = Path('/var/lib/sls-mass-notify-trust')
 JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
+PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
+PROBE_DIGEST = '353e0204ae18f6db8d51011660f75fdc057be4fb2e1ff66a5a3231cba54899f5'
+ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
+                  'apache_no_qualified_route','apache_rewrite_unqualified'}
+
 PHP_EXTENSIONS = ('pdo_sqlite', 'curl', 'dom', 'mbstring', 'posix', 'openssl', 'sodium')
-PHP_FUNCTIONS = ('exec', 'proc_open', 'posix_geteuid', 'posix_getpwnam', 'openssl_encrypt',
+PHP_FUNCTIONS = ('fsync', 'sodium_crypto_pwhash', 'exec', 'proc_open', 'posix_geteuid', 'posix_getpwnam', 'openssl_encrypt',
                  'openssl_decrypt', 'sodium_crypto_aead_xchacha20poly1305_ietf_encrypt', 'sodium_crypto_pwhash_str', 'sem_get', 'sem_acquire', 'sem_remove')
 PHASES = {'preparing', 'prepared', 'mutating', 'recovering', 'recovery_failed', 'committed', 'rolled_back', 'abandoned'}
 STAGES = {'initialization', 'hardware admission', 'platform validation', 'release download and validation',
@@ -83,7 +89,7 @@ def command(args, timeout=5):
     process = None
     try:
         identity = {}
-        if args and args[0] == '/usr/sbin/asterisk':
+        if args and args[0] in ('/usr/sbin/asterisk','/usr/bin/php'):
             account = pwd.getpwnam('asterisk')
             if account.pw_uid <= 0 or os.geteuid() not in (0, account.pw_uid):
                 return 126, ''
@@ -129,48 +135,124 @@ def bounded(path, limit=65536):
         return body
 
 
-def served_php_targets(dump):
-    """Host headers come from parsed Apache vhosts; sockets are always loopback."""
-    targets=[]
-    for line in dump[:262144].splitlines():
-        match=re.match(r'^\s*(?:(\*|[0-9.]+|\[[0-9a-f:]+\]):([0-9]+)\s+|port\s+([0-9]+)\s+namevhost\s+)([^\s(]+)',line,re.I)
-        if not match:continue
-        port=int(match[2] or match[3]);host=match[4].lower()
-        if not 1<=port<=65535 or not re.fullmatch(r'(?=.{1,253}$)[a-z0-9.-]+',host):continue
-        address='::1' if (match[1] or '').startswith('[') else '127.0.0.1'
-        for scheme in (('https','http') if port in (443,8443) else ('http','https')):
-            target=(scheme,address,port,host)
-            if target not in targets:targets.append(target)
-        if len(targets)>=32:break
-    return targets+[target for target in [('http','127.0.0.1',80,'127.0.0.1'),('https','127.0.0.1',443,'127.0.0.1')] if target not in targets]
+def capture_apache_authority():
+    """Discard raw Apache output inside the bounded root or current-account pipeline."""
+    sanitizer = RUNTIME/'sls_apache_probe_inventory.py'
+    if not protected(sanitizer):
+        return None
+    pipeline = ("/usr/sbin/apache2ctl -t -D DUMP_VHOSTS -D DUMP_CONFIG "
+                "-C 'LoadModule info_module /usr/lib/apache2/modules/mod_info.so' "
+                "| /usr/bin/python3 -I /usr/local/bin/sls_mass_notify/sls_apache_probe_inventory.py")
+    status, output = command(['/bin/bash','-o','pipefail','-c',pipeline], 2)
+    try:
+        value = json.loads(output)
+        if (status or not isinstance(value,dict) or set(value) != {'vhosts','config','digest'}
+                or not isinstance(value['digest'],str) or not re.fullmatch('[0-9a-f]{64}',value['digest'])
+                or any(not isinstance(value[key],str) or len(value[key].encode()) > 65536
+                       or '\0' in value[key] for key in ('vhosts','config')) or not value['config']):
+            return None
+        return value
+    except (ValueError,RecursionError):
+        return None
+
+
+def qualified_apache_routes(authority, path, public_host=""):
+    if path not in ('/api/sls-mass-notify/','/admin/config.php'):
+        raise ValueError('apache_inventory_invalid')
+    # The live web tree may be writable by FreePBX. Execute only the already
+    # verified bytes, under the service UID. No application bootstrap is loaded.
+    program = bounded(PROBE_PROGRAM,65536)
+    if not program.startswith(b'<?php\n') or hashlib.sha256(program).hexdigest() != PROBE_DIGEST:
+        raise ValueError('apache_inventory_invalid')
+    classify = r"""
+try {
+    $targets=SlsLocalWebProbe::targets($argv[4],$argv[1],$argv[2],$argv[3],$diag);
+    if (!$targets) { echo $diag["category"]; exit(1); }
+    $rows=[];
+    foreach ($targets as $target) {
+        $endpoint=parse_url($target["connect_url"]);
+        $rows[]=[$endpoint["scheme"],trim($endpoint["host"],"[]"),$endpoint["port"],$target["host"]];
+    }
+    echo json_encode($rows,JSON_THROW_ON_ERROR);
+} catch (\Throwable $e) { echo "apache_inventory_invalid"; exit(1); }"""
+    status, raw = command(['/usr/bin/php','-r',program[6:].decode()+classify,
+                           authority['vhosts'],authority['config'],path,public_host], 2)
+    if status:
+        raise ValueError(raw if raw in ROUTE_FAILURES else 'apache_inventory_unavailable')
+    return web_readiness.qualified_targets(raw)
+
+
+def runtime_observation(value, status):
+    invalid = {'available':False,'ok':False,'failure_code':'apache_probe_invalid_schema'}
+    if not isinstance(value,dict) or value.get('probe') != 'sls_served_php_v1':
+        return None
+    if (type(value.get('ok')) is not bool or type(value.get('runtime_account_ok')) is not bool
+            or not isinstance(value.get('php_version'),str)
+            or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+~][A-Za-z0-9.+~:-]{1,64})?',value['php_version'])
+            or value.get('php_sapi') not in ('apache2handler','fpm-fcgi','cgi-fcgi','cli-server')
+            or not isinstance(value.get('module_version'),str)
+            or not re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,4}){2}(?:-beta)?',value['module_version'])):
+        return invalid
+    missing = []
+    for field, keys in (('extensions',PHP_EXTENSIONS),('functions',PHP_FUNCTIONS)):
+        items = value.get(field)
+        if field=='functions' and isinstance(items,dict) and len(items)!=len(keys):
+            # Distinguish a valid older response from a malformed current one.
+            omitted={'0.1.9-beta':{'fsync','sodium_crypto_pwhash','sem_get','sem_acquire','sem_remove'},
+                     '0.2.0-beta':{'fsync','sodium_crypto_pwhash'}}.get(value['module_version'],set())
+            keys=set(keys)-omitted
+        if not isinstance(items,dict) or set(items)!=set(keys) or any(type(v) is not bool for v in items.values()):
+            return invalid
+        missing.extend(k+('_enabled' if field=='functions' else '') for k in keys if not items[k])
+    if not value['runtime_account_ok']:
+        missing.append('web_runtime_must_run_as_asterisk')
+    if len(value['php_version'])>80:
+        return invalid
+    if tuple(int(part) for part in value['php_version'].split('.')[:2]) < (8,2):
+        missing.append('php_8_2_or_newer')
+    reported = value.get('missing')
+    if not isinstance(reported,list) or any(not isinstance(item,str) for item in reported):
+        return invalid
+    if not php_security(value['php_version'])['ok']:
+        missing.append('php_security_floor')
+    if sorted(reported)!=sorted(missing) or value['ok'] is bool(missing) or (status==200)!=value['ok']:
+        return invalid
+    return {'available':True, **{key:value[key] for key in
+            ('ok','module_version','php_version','php_sapi','runtime_account_ok','extensions','functions')}}
 
 
 def served_php_probe(targets,timeout=4):
     deadline=time.monotonic()+timeout
+    healthy = failure = None
+    versions = set()
+    invalid = False
     for scheme,address,port,host in targets:
         if address not in ('127.0.0.1','::1') or scheme not in ('http','https') or type(port) is not int or not 1<=port<=65535:continue
         if not isinstance(host,str) or not re.fullmatch(r'(?=.{1,253}$)[a-z0-9.-]+',host):continue
-        remaining=deadline-time.monotonic()
-        if remaining<=0:break
+        if time.monotonic()>=deadline:break
         try:
             status,raw=web_readiness.read_response(scheme,address,port,host,
-                '/api/sls-mass-notify/?sls_installer_runtime=1','application/json',deadline,16384,(200,503))
-            if status not in (200,503):continue
-            if len(raw)>16384:continue
-            value=json.loads(raw)
-            if not isinstance(value,dict) or value.get('probe')!='sls_served_php_v1' or type(value.get('ok')) is not bool:continue
-            if not isinstance(value.get('php_version'),str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+~-]{0,48}',value['php_version']):continue
-            if value.get('php_sapi') not in ('apache2handler','fpm-fcgi','cgi-fcgi','cli-server'):continue
-            if type(value.get('runtime_account_ok')) is not bool:continue
-            maps={name:value.get(name) for name in ('extensions','functions')}
-            if any(not isinstance(maps[name],dict) or set(maps[name])!=set(keys) or any(type(v) is not bool for v in maps[name].values()) for name,keys in [('extensions',PHP_EXTENSIONS),('functions',PHP_FUNCTIONS)]):continue
-            expected=not all(maps['extensions'].values()) or not all(maps['functions'].values()) or not value['runtime_account_ok'] or not php_security(value['php_version'])['ok']
-            if value['ok'] is expected or (status==200)!=value['ok']:continue
-            if time.monotonic()>=deadline:break
-            return {'available':True,'ok':value['ok'],'php_version':value['php_version'],'php_sapi':value['php_sapi'],
-                    'runtime_account_ok':value['runtime_account_ok'],'extensions':maps['extensions'],'functions':maps['functions']}
-        except (OSError,ValueError,http.client.HTTPException):pass
-    return {'available':False,'ok':False,'failure_code':'served_php_probe_unavailable'}
+                '/api/sls-mass-notify/?sls_installer_runtime=1','application/json',deadline,8192,(200,503))
+            if status not in (200,503) or len(raw)>8192:continue
+            observation = runtime_observation(json.loads(raw),status)
+            if observation is None:continue
+            if observation.get('failure_code'):
+                invalid=True
+                continue
+            versions.add(observation['module_version'])
+            if observation['ok']:
+                healthy=observation
+            else:
+                failure=observation
+        except (OSError,ValueError,RecursionError,http.client.HTTPException):
+            continue
+    if len(versions)>1:
+        return {'available':True,'ok':False,'failure_code':'served_php_conflicting_versions','conflicting':True}
+    if failure:
+        return {**failure,'failure_code':'apache_probe_runtime_failed','conflicting':bool(healthy)}
+    if invalid:
+        return {'available':False,'ok':False,'failure_code':'apache_probe_invalid_schema','conflicting':bool(healthy)}
+    return healthy if healthy and time.monotonic()<deadline else {'available':False,'ok':False,'failure_code':'served_php_probe_unavailable'}
 
 
 class _CollectorObservation(dict):
@@ -270,14 +352,29 @@ def release_probe(*, budget='quick'):
     return {'ok':False,'failure_code':'release_trust_probe_timeout' if status in (124,137) else 'release_trust_or_inventory_invalid'}
 
 
-def served_php_local():
-    status,dump=command(['/usr/sbin/apache2ctl','-t','-D','DUMP_VHOSTS'],1)
-    return served_php_probe(served_php_targets(dump if status==0 else ''))
+def qualified_web_check(path, observer, public_host):
+    def failed(code):
+        return {'available':False,'ok':False,'failure_code':code}
+    before = capture_apache_authority()
+    if before is None:
+        return failed('apache_inventory_unavailable')
+    try:
+        routes = qualified_apache_routes(before,path,public_host)
+    except (ValueError,OSError,RecursionError) as error:
+        return failed(str(error) if str(error) in ROUTE_FAILURES else 'apache_inventory_invalid')
+    result = observer(routes)
+    after = capture_apache_authority()
+    if after is None or before['digest'] != after['digest']:
+        return failed('apache_inventory_changed')
+    return result
 
 
-def freepbx_gui_local():
-    status,dump=command(['/usr/sbin/apache2ctl','-t','-D','DUMP_VHOSTS'],1)
-    return freepbx_gui_probe(served_php_targets(dump if status==0 else ''))
+def served_php_local(public_host=''):
+    return qualified_web_check('/api/sls-mass-notify/',served_php_probe,public_host)
+
+
+def freepbx_gui_local(public_host=''):
+    return qualified_web_check('/admin/config.php',freepbx_gui_probe,public_host)
 
 
 def resource_probe(desktops,phones,profile=None,*,budget='quick'):
@@ -370,7 +467,7 @@ def protected(path):
     except OSError: return False
 
 
-def report(desktops=25, phones=25, profile=None, *, budget='quick'):
+def report(desktops=25, phones=25, profile=None, *, budget='quick', public_host=''):
     probe_timeouts(budget)
     checks=[]
     def add(code,ok,observed,fix,severity='error'):
@@ -417,7 +514,7 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick'):
         tasks={unit:workers.submit(command,['/usr/bin/systemctl','is-active',unit],1) for unit in ('apache2','cron','sls-mass-notify-phone-events')}
         tasks.update(apache=workers.submit(command,['/usr/sbin/apache2ctl','configtest'],2),
                      asterisk=workers.submit(command,['/usr/sbin/asterisk','-rx','core show version'],2),
-                     served_php=workers.submit(served_php_local),freepbx_gui=workers.submit(freepbx_gui_local),collector=workers.submit(collect_observation),
+                     served_php=workers.submit(served_php_local,public_host),freepbx_gui=workers.submit(freepbx_gui_local,public_host),collector=workers.submit(collect_observation),
                      release=workers.submit(release_probe,budget=budget),resource=workers.submit(resource_probe,desktops,phones,profile,budget=budget))
         observations={name:task.result() for name,task in tasks.items()}
     for unit in ('apache2','cron','sls-mass-notify-phone-events'):
@@ -429,11 +526,15 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick'):
     add('apache_configuration',status==0,'accepted' if status==0 else 'failed or unavailable',
         'Run apache2ctl configtest and repair the reported configuration. DocumentRoot warnings alone do not establish route failure.')
     php=observations['served_php']
+    installed_version=module_version(WEB_ROOT/'admin/modules/slsmassnotifyserver/module.xml','slsmassnotifyserver')
+    verified_version=observations['release'].get('version') if observations['release'].get('publisher_authenticated') is True else installed_version
+    if verified_version and php.get('module_version') and php['module_version']!=verified_version:
+        php={**php,'ok':False,'failure_code':'served_php_version_mismatch'}
     add('served_php_runtime',php.get('ok') is True,php,
-        'Check the local Apache virtual host/API route and its PHP handler. Enable the named extensions/functions and use the asterisk runtime account; CLI PHP alone is insufficient.')
+        'For apache_inventory_unavailable, run sudo slsconsole doctor --json. Check the administrative Apache route, its PHP handler, the listed extensions/functions and the asterisk runtime account.')
     gui=observations['freepbx_gui']
     add('freepbx_web_response',gui.get('ok') is True,gui,
-        'Inspect the FreePBX web interface and its served PHP vendor loader. HTTP 200 with an ionCube loader error is not readiness. Authentication or an access-controlled redirect still needs a manual browser check.')
+        'For apache_inventory_unavailable, run sudo slsconsole doctor --json. Inspect the administrative web interface and its served PHP vendor loader. An access-controlled redirect still needs a manual browser check.')
     status,output=observations['asterisk'];match=re.match(r'^Asterisk ([0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9._~-]{1,48})?)\b',output.strip())
     asterisk=match[1] if status==0 and match else None
     add('asterisk_version',asterisk is not None,asterisk,'Run asterisk -rx "core show version" and inspect the local control socket; this doctor does not restart Asterisk.')
@@ -456,7 +557,6 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick'):
     add('resource_capacity',resource.get('ok') is True,resource,
         'Reduce the requested workload or provide the reported CPU/RAM/filesystem headroom. Restore a missing/unsafe protected helper through the authenticated installer; no web-owned helper is executed.',
         'warning' if resource.get('failure_code')=='resource_helper_unsafe_or_missing' else 'error')
-    installed_version=module_version(Path('/var/www/html/admin/modules/slsmassnotifyserver/module.xml'),'slsmassnotifyserver')
     # A successful probe can expire while other futures or local evidence/XML
     # inspection finishes. Charge only time after its original age reference,
     # retain full precision until this final decision, and preserve row order.
@@ -483,10 +583,13 @@ def main():
     parser.add_argument('--desktop-limit',type=int,default=25)
     parser.add_argument('--phone-limit',type=int,default=25)
     parser.add_argument('--profile',choices=('standard','lite'),help='Inspect a profile explicitly; otherwise use the protected active profile.')
+    parser.add_argument('--public-host',default='',help='Inspect this PBX hostname on independently qualified loopback listeners.')
     args=parser.parse_args()
+    if not isinstance(args.public_host,str) or len(args.public_host)>253 or not re.fullmatch('[A-Za-z0-9.-]*',args.public_host):
+        parser.error('Public PBX host must be a hostname or IPv4 address without a URL or port.')
     if not 1<=args.desktop_limit<=1000 or not 1<=args.phone_limit<=1000: parser.error('Capacities must be between 1 and 1000.')
     value=report(args.desktop_limit,args.phone_limit,args.profile,
-                 budget='deep' if os.geteuid()==0 else 'quick')
+                 budget='deep' if os.geteuid()==0 else 'quick',public_host=args.public_host)
     if args.json: print(json.dumps(value,indent=2,sort_keys=True))
     else:
         print('SLL installation doctor · read-only · '+value['profile']['id'])

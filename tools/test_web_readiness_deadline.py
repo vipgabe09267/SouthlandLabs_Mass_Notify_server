@@ -37,6 +37,16 @@ HOST = 'pbx.deadline.invalid'
 HTML = b'<!doctype html><html><form id="loginform"></form></html>'
 
 
+class AdministrativeAuthority(unittest.TestCase):
+    def test_uses_only_the_supplied_administrative_routes(self):
+        native=[['https','::1',50121,'pbx'],['http','127.0.0.1',50222,'pbx']]
+        self.assertEqual(WEB.qualified_targets(json.dumps(native)),native)
+        for value in ('null', '[]', '[["https","192.0.2.8",443,"pbx"]]',
+                      '[["http","127.0.0.1",true,"pbx"]]', '[["http","::1",83,"pbx/ucp"]]'):
+            with self.assertRaises(ValueError):
+                WEB.qualified_targets(value)
+
+
 @contextlib.contextmanager
 def listener(context, body, *, tls=True, handshake_delay=0, response_delay=0,
              status=200, trickle=False):
@@ -113,8 +123,8 @@ class WebReadinessDeadline(unittest.TestCase):
 
     def payload(self, entry):
         if entry == 'readiness': return HTML
-        return json.dumps({'probe': 'sls_served_php_v1', 'ok': True, 'php_version': '8.2.35',
-            'php_sapi': 'fpm-fcgi', 'runtime_account_ok': True,
+        return json.dumps({'probe': 'sls_served_php_v1', 'ok': True, 'php_version': '8.2.36',
+            'php_sapi': 'fpm-fcgi', 'runtime_account_ok': True, 'missing': [], 'module_version': '1.0.0-beta',
             'extensions': dict.fromkeys(DOCTOR.PHP_EXTENSIONS, True),
             'functions': dict.fromkeys(DOCTOR.PHP_FUNCTIONS, True)}).encode()
 
@@ -162,6 +172,18 @@ class WebReadinessDeadline(unittest.TestCase):
                 self.assertTrue(hello.is_set(), 'TLS handshake phase was not exercised')
                 self.assertFalse(value['ok'], 'TCP and TLS each received a fresh deadline: ' + str(elapsed))
                 self.assertLess(elapsed, .95)
+
+    def test_native_page_distinguishes_an_elapsed_deadline_from_connection_refusal(self):
+        with listener(self.context, HTML, tls=False, response_delay=.35) as (target, calls, unused):
+            value = WEB.probe([target], .1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(value['failure_code'], 'freepbx_web_probe_timeout')
+        # Keep the port bound without listening so the refusal is deterministic.
+        with socket.socket() as unused_socket:
+            unused_socket.bind(('127.0.0.1', 0))
+            route = ('http','127.0.0.1',unused_socket.getsockname()[1],HOST)
+            value = WEB.probe([route], .5)
+            self.assertEqual(value['failure_code'], 'freepbx_web_probe_unavailable')
 
     def test_finished_body_delivered_to_caller_after_deadline_is_not_accepted(self):
         read = WEB.http.client.HTTPResponse.read
@@ -219,6 +241,7 @@ class WebReadinessDeadline(unittest.TestCase):
                     self.assertEqual(len(calls), 1)
                     request = calls[0].lower()
                     self.assertIn(('host: ' + HOST + ':' + str(target[2])).encode(), request)
+                    self.assertEqual(request.count(b'\r\nuser-agent: sll-mass-notify-installer\r\n'), 1)
                     self.assertNotIn(b'authorization:', request)
                     self.assertNotIn(b'cookie:', request)
         for status in (302, 401, 403):
@@ -226,6 +249,16 @@ class WebReadinessDeadline(unittest.TestCase):
                 value = self.probe('readiness', target, .65)
                 self.assertTrue(value['ok']); self.assertTrue(value['access_limited'])
                 self.assertFalse(value['authenticated'])
+
+    def test_native_admin_server_errors_keep_the_actual_http_status(self):
+        for status in (500, 503):
+            with self.subTest(status=status), listener(self.context, b'Static error message', status=status) as (target, calls, unused):
+                value = WEB.probe([target], .65)
+                self.assertEqual(len(calls), 1)
+                self.assertFalse(value['ok'])
+                self.assertEqual(value.get('http_status'), status)
+                self.assertTrue(value['available'])
+                self.assertEqual(value['failure_code'], 'freepbx_web_http_' + str(status))
 
 
 if __name__ == '__main__':

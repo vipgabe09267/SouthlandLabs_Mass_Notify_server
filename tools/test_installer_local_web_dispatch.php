@@ -8,6 +8,10 @@ namespace FreePBX\modules {
         }
         return $info;
     }
+    function file_exists($path) { return \file_exists($GLOBALS['aliasFixture'] . $path); }
+    function is_link($path) { return \is_link($GLOBALS['aliasFixture'] . $path); }
+    function is_dir($path) { return \is_dir($GLOBALS['aliasFixture'] . $path); }
+    function is_executable($path) { return \is_executable($GLOBALS['aliasFixture'] . $path); }
     function fopen($path, $mode) { return \fopen($GLOBALS['aliasFixture'] . $path, $mode); }
     function posix_getpwnam($name) {
         return ['uid'=>\posix_geteuid() ?: 19999, 'gid'=>\posix_getegid() ?: 19999];

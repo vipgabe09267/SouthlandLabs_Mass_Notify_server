@@ -71,6 +71,13 @@ ENTERPRISE_SCRIPTS = {'sls_mass_notify_cluster_worker.php', 'sls_mass_notify_clu
 
 class IdleError(RuntimeError): pass
 
+
+class EnterpriseWorkerActive(IdleError):
+    """A named enterprise process was present during a complete process scan."""
+
+
+INITIAL_ENTERPRISE_WAIT = 10
+
 def bounded_utf8(value, limit):
     if not isinstance(value, str) or not value:
         return False
@@ -309,7 +316,7 @@ class IdleCheck:
                     if ACTIVE_SCRIPTS.intersection(names):
                         raise IdleError('A manual weather test, phone AGI, or dial-in page is active; wait for it to finish')
                     if ENTERPRISE_SCRIPTS.intersection(names):
-                        raise IdleError('An enterprise worker or response helper is active; stop its external supervisor and wait for cluster, edge, and incident-response work to finish before installation')
+                        raise EnterpriseWorkerActive('An enterprise worker or response helper is active; stop its external supervisor and wait for cluster, edge, and incident-response work to finish before installation')
                     if 'sls_mass_notify_announcement_worker.php' in names and (
                             b'--supervise' in argv or any(re.fullmatch(rb'job_[a-f0-9]{32}', value) for value in argv)):
                         raise IdleError('An announcement worker or supervisor is active; allow delivery to finish')
@@ -591,7 +598,19 @@ class IdleCheck:
             raise IdleError('Phone-history evidence or approval requires the original protected installation baseline')
         if history_loss_approval is not None and repair_collector:
             raise IdleError('History-loss approval requires final strict collector verification, never repair inspection')
-        self.no_processes(); self.no_pending(); self.no_playback()
+        # A one-shot enterprise poll can be observed while taking the initial
+        # baseline. Require a fresh, fully idle scan before inspecting any state.
+        until = time.monotonic() + INITIAL_ENTERPRISE_WAIT if repair_collector and baseline is None else None
+        while True:
+            try:
+                self.no_processes()
+                break
+            except EnterpriseWorkerActive:
+                remaining = until - time.monotonic() if until is not None else 0
+                if remaining <= 0:
+                    raise
+                time.sleep(min(1, remaining))
+        self.no_pending(); self.no_playback()
         installed = self.installed()
         collector_required = installed and self.phone_subsystem_present()
         history = self.phone_history(collector_required, repair_collector)
@@ -868,4 +887,4 @@ if __name__ == '__main__':
     try: main()
     except (IdleError, OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         print('SLL installation idle check failed: ' + str(error), file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(os.EX_TEMPFAIL if isinstance(error, EnterpriseWorkerActive) else 1)

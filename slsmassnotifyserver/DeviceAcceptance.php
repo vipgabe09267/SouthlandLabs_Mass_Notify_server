@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 namespace SLS\MassNotify;
+require_once __DIR__ . '/DesktopFleet.php';
 
 /** Human observations are separate from transport receipts and local health. */
 final class DeviceAcceptance
@@ -191,6 +192,7 @@ final class DeviceAcceptance
                 'announcement_timeout_mode', 'announcement_timeout_seconds', 'paging_answer_timeout']);
         } elseif ($type === 'desktop') {
             $projection['settings'] = $copy(['public_pbx_host', 'desktop_auth_key', 'desktop_minimum_version', 'media_access']);
+            $projection['settings']['desktop_minimum_version'] = DesktopFleet::effectiveMinimum($settings['desktop_minimum_version'] ?? '');
             $projection['client'] = self::selectedRow($settings['desktop_clients'] ?? [], 'client_id', $identifier);
         } elseif ($type === 'external_voice') {
             $voice = is_array($settings['outbound_voice'] ?? null) ? $settings['outbound_voice'] : [];

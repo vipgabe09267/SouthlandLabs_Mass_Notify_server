@@ -47,14 +47,14 @@ class DesktopApiDeliveryTests(unittest.TestCase):
     def tearDown(self):
         self.fixture.cleanup()
 
-    def php(self, statements, endpoint=False, timeout=30):
+    def php(self, statements, endpoint=False, timeout=30, php_args=()):
         harness = self.directory / "harness.php"
         contents = self.prefix + "\numask(0027);\n" + statements
         if endpoint:
             contents += "\n$endpoint =" + self.endpoint
         harness.write_text(contents, encoding="utf-8")
         result = subprocess.run(
-            ["php", str(harness)], capture_output=True, text=True, timeout=timeout, check=False
+            ["php", *php_args, str(harness)], capture_output=True, text=True, timeout=timeout, check=False
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stderr, "", result.stderr)
@@ -153,6 +153,19 @@ class DesktopApiDeliveryTests(unittest.TestCase):
             self.assertEqual(process.returncode,0,errors.decode())
             self.assertEqual(errors,b'')
             self.assertIn(b'event: revoked\ndata: {"ok":false,"error":"browser_display_disabled"}',initial+remaining)
+            # Feed the actual endpoint bytes to the same verifier used at install and restore.
+            verifier = r"""
+require $argv[1];
+$body = stream_get_contents(STDIN);
+$responses = static fn($route, $accept) => [[
+    "status"=>200, "port"=>443, "headers"=>["Content-Type: text/event-stream"], "body"=>$body
+]];
+exit(\FreePBX\modules\SlsDesktopTransportProbe::verify(["client_id"=>"device-a"], $responses));
+"""
+            result=subprocess.run(['php','-r',verifier,str(ROOT/'slsmassnotifyserver/DesktopTransportProbe.php')],
+                                  input=initial+remaining,capture_output=True,timeout=5)
+            self.assertEqual(result.returncode,0,result.stderr.decode())
+
             result=self.php("$slots=desktop_stream_slot('alice');echo json_encode(['held'=>count($slots)]);desktop_stream_release_slots($slots);")
             self.assertEqual(result['held'],2,'Revoked browser stream leaked capacity slots')
         finally:
@@ -413,6 +426,92 @@ class DesktopApiDeliveryTests(unittest.TestCase):
             echo json_encode(['allowed' => $allowed]);
         """)
         self.assertTrue(result["allowed"])
+
+    def test_success_counter_is_synced_before_publication_and_directory_after(self):
+        result = self.php("""
+            function fsync($stream) {
+                $kind = (fstat($stream)['mode'] & 0170000) === 0040000 ? 'directory' : 'file';
+                $GLOBALS['syncs'][] = $kind;
+                return $kind !== $GLOBALS['refuse'];
+            }
+            $shard = DESKTOP_AUTH_RATE_FILE . '.ok-' . substr(hash('sha256', 'authenticated:alice'), 0, 2) . '.json';
+            $GLOBALS['refuse']='file'; $GLOBALS['syncs']=[];
+            $failed=desktop_auth_attempt_allowed('192.0.2.8','alice',true);
+            $before=[file_exists($shard),$GLOBALS['sls_api_state_error'],$GLOBALS['syncs']];
+            $GLOBALS['refuse']=''; $GLOBALS['syncs']=[];
+            $allowed=desktop_auth_attempt_allowed('192.0.2.8','alice',true);
+            $success=[$allowed,$GLOBALS['syncs']];
+            $GLOBALS['refuse']='directory'; $GLOBALS['syncs']=[];
+            $denied=desktop_auth_attempt_allowed('192.0.2.8','alice',true);
+            $key='ok:'.hash('sha256','authenticated:alice');
+            $published=json_decode(file_get_contents($shard),true)[$key]['count'];
+            echo json_encode([$failed,$before,$success,$denied,$GLOBALS['sls_api_state_error'],$published,$GLOBALS['syncs']]);
+        """, php_args=("-d", "disable_functions=fsync"))
+        self.assertEqual(result, [
+            False, [False, 'state_sync_failed', ['file']], [True, ['file','directory']],
+            False, 'state_directory_sync_failed', 2, ['file','directory'],
+        ])
+
+    def test_authenticated_recovery_of_expired_empty_success_shard_preserves_legacy_budgets(self):
+        result = self.php("""
+            $now=(intdiv(time(),60)+2)*60;
+            $key='ok:'.hash('sha256','authenticated:alice');
+            $shard=DESKTOP_AUTH_RATE_FILE.'.ok-'.substr($key,3,2).'.json';
+            file_put_contents($shard,'');
+            $data=[$key=>['bucket'=>gmdate('YmdHi',$now),'count'=>119],
+                'failed:'.hash('sha256','unchanged')=>['bucket'=>gmdate('YmdHi',$now),'count'=>77]];
+            $bytes=json_encode($data);
+            file_put_contents(DESKTOP_AUTH_RATE_FILE,$bytes);
+            $peek=desktop_auth_attempt_allowed('192.0.2.8','alice',true,$now,true);
+            $peekKeptBytes=file_get_contents($shard)==='';
+            $one=desktop_auth_attempt_allowed('192.0.2.8','alice',true,$now);
+            $two=desktop_auth_attempt_allowed('192.0.2.8','alice',true,$now);
+            echo json_encode([$peek,$peekKeptBytes,$one,$two,json_decode(file_get_contents($shard),true)[$key]['count']??null,
+                file_get_contents(DESKTOP_AUTH_RATE_FILE)===$bytes]);
+        """)
+        self.assertEqual(result, [True, True, True, False, 121, True])
+
+    def test_current_or_unsafe_empty_shards_and_corrupt_authentication_data_remain_closed(self):
+        result = self.php("""
+            $now=time(); $later=$now+180;
+            $path=DESKTOP_AUTH_RATE_FILE.'.ok-'.substr(hash('sha256','authenticated:alice'),0,2).'.json';
+            $call=static fn($at)=>desktop_auth_attempt_allowed('192.0.2.8','alice',true,$at);
+            file_put_contents($path,''); $current=$call($now);
+            $errors=[$GLOBALS['sls_api_state_error']];
+            foreach ([' ', '{broken', 'null'] as $bad) {
+                file_put_contents($path,$bad); $errors[]=!$call($later) && file_get_contents($path)===$bad;
+            }
+            file_put_contents($path,'');
+            $failures=[];
+            foreach (['', '{broken', 'null'] as $bad) {
+                file_put_contents(DESKTOP_AUTH_RATE_FILE,$bad);
+                $failures[]=!desktop_auth_failure_budget_available('192.0.2.8','alice',$later)
+                    && !$call($later) && file_get_contents($path)==='' && file_get_contents(DESKTOP_AUTH_RATE_FILE)===$bad;
+            }
+            unlink(DESKTOP_AUTH_RATE_FILE);
+            $other=$path.'.other';link($path,$other);
+            $linked=!$call($later) && file_get_contents($other)==='';
+            echo json_encode([$current,$errors,$failures,$linked]);
+        """)
+        self.assertEqual(result, [False, ['state_invalid',True,True,True], [True,True,True], True])
+
+    def test_concurrent_authenticated_requests_recover_one_expired_shard_without_losing_counts(self):
+        result = self.php("""
+            $now=time()+180;
+            $key='ok:'.hash('sha256','authenticated:alice');
+            $p=DESKTOP_AUTH_RATE_FILE.'.ok-'.substr($key,3,2).'.json';file_put_contents($p,'');
+            $children=[];
+            for ($i=0;$i<6;$i++) {
+                $pid=pcntl_fork(); if ($pid===-1) throw new RuntimeException('fork failed');
+                if ($pid===0) exit(desktop_auth_attempt_allowed('192.0.2.8','alice',true,$now)?0:1);
+                $children[]=$pid;
+            }
+            $ok=true;
+            foreach($children as $pid) {pcntl_waitpid($pid,$s);$ok=$ok && pcntl_wifexited($s) && pcntl_wexitstatus($s)===0;}
+            $row=json_decode(file_get_contents($p),true);
+            echo json_encode([$ok,$row[$key]['count']??null]);
+        """)
+        self.assertEqual(result, [True, 6])
 
     def test_date_no_cache_and_retry_after_use_real_utc_bucket_boundaries(self):
         result = self.php("""

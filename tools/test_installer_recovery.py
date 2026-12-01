@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Disposable static recovery fixtures: no installed paths or subprocesses."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -119,6 +120,92 @@ echo (new ServiceTemplateFixture())->contents();'''
         self.assertEqual(self.helper.dest('/var/www/html/sls_mass_notify/images/alert.png').read_bytes(),b'current alert image')
         self.assertIn(b'13 2',self.cron); self.assertNotIn(b'sls_mass_notify',self.cron)
         self.assertTrue(self.helper.verify()['restored_static_verified'])
+    def test_restore_preserves_admin_edit_to_candidate_apache_configuration(self):
+        self.snapshot()
+        path='/etc/apache2/conf-available/sls-mass-notify.conf'
+        edited=b'# SLL Mass Notify Server\n# local administrator edit\n'
+        self.file(path,edited)
+        before=self.cron
+        with self.assertRaisesRegex(r.RecoveryError,'administrator'):
+            self.helper.restore()
+        self.assertEqual(self.helper.dest(path).read_bytes(),edited)
+        self.assertEqual(self.cron,before)
+
+    def test_restore_preserves_admin_edited_service_and_log_rotation(self):
+        self.snapshot()
+        for path,body in (('/etc/systemd/system/'+r.SERVICE,r.SAFE_UNIT+b'# custom edit\n'),
+                          ('/etc/logrotate.d/sls-mass-notify',b'/var/log/sls_mass_notify.log {\n    weekly\n}\n')):
+            with self.subTest(path=path):
+                live=self.file(path,body)
+                before=self.cron
+                with self.assertRaisesRegex(r.RecoveryError,'administrator'):
+                    self.helper.restore()
+                self.assertEqual(live.read_bytes(),body)
+                self.assertEqual(self.cron,before)
+                live.unlink()
+
+    def test_recovery_atomic_write_does_not_unlink_a_colliding_private_temporary(self):
+        old=self.private/('.sls-recovery-'+'a'*32)
+        old.write_bytes(b'prior evidence')
+        directory=r.Recovery.directory(self.private,protected=True)
+        try:
+            with patch.object(r.uuid,'uuid4',return_value=type('FixedUUID',(),{'hex':'a'*32})()):
+                with self.assertRaises(FileExistsError):
+                    r.Recovery.write_at(directory,'managed-configuration-intent.json',b'new',expected={'kind':'absent'})
+        finally: os.close(directory)
+        self.assertTrue(old.is_file())
+        self.assertEqual(old.read_bytes(),b'prior evidence')
+
+    def test_supported_rotation_edit_before_preparation_preserves_live_configuration(self):
+        self.file(r.ROTATION_CONFIGURATION,r.rotation_body(18))
+        self.snapshot()
+        updated=self.file(r.ROTATION_CONFIGURATION,r.rotation_body(19))
+        with self.assertRaisesRegex(r.RecoveryError,'administrator'):
+            self.helper.bind_managed_configuration(7)
+        self.assertEqual(updated.read_bytes(),r.rotation_body(19))
+        self.assertFalse((self.private/'static/managed-configuration-intent.json').exists())
+
+    def test_known_rotation_days_changed_after_preparation_require_review(self):
+        self.snapshot()
+        self.helper.bind_managed_configuration(37)
+        live=self.file(r.ROTATION_CONFIGURATION,r.rotation_body(21))
+        before=self.cron
+        with self.assertRaisesRegex(r.RecoveryError,'administrator'):
+            self.helper.restore()
+        self.assertEqual(live.read_bytes(),r.rotation_body(21))
+        self.assertEqual(self.cron,before)
+        live.write_bytes(r.rotation_body(37))
+        self.helper.restore()
+        self.assertFalse(live.exists())
+
+    def test_legacy_restore_uses_original_publisher_helper_and_proven_rotation_days(self):
+        self.snapshot()
+        path=self.private/'static/manifest.json'
+        original=json.loads(path.read_bytes())
+        original.pop('managed_configuration_intent')
+        path.write_text(json.dumps(original))
+        package=b'fixture authenticated old package helper'
+        bootstrap=self.private.parent/'bootstrap'
+        bootstrap.mkdir(mode=0o700)
+        (bootstrap/'sls_privileged_install.py').write_bytes(package)
+        legacy_apache=b'fixture prior Apache integration\n'
+        approved=(hashlib.sha256(legacy_apache).hexdigest(),hashlib.sha256(r.LEGACY_SAFE_UNIT).hexdigest())
+        rule=self.file(r.ROTATION_CONFIGURATION,r.rotation_body(8))
+        conf=self.file(r.APACHE_CONFIGURATION,legacy_apache)
+        with patch.dict(r.LEGACY_CANDIDATE_CONFIGURATION,{hashlib.sha256(package).hexdigest():approved}):
+            with self.assertRaisesRegex(r.RecoveryError,'administrator'):
+                self.helper.restore()
+            with self.assertRaisesRegex(r.RecoveryError,'administrator'):
+                self.helper.restore(legacy_rotation_days=7)
+            (bootstrap/'sls_privileged_install.py').write_bytes(b'unknown')
+            with self.assertRaisesRegex(r.RecoveryError,'administrator'):
+                self.helper.restore(legacy_rotation_days=8)
+            self.assertEqual(rule.read_bytes(),r.rotation_body(8))
+            (bootstrap/'sls_privileged_install.py').write_bytes(package)
+            self.helper.restore(legacy_rotation_days=8)
+            self.assertFalse(rule.exists())
+            self.assertFalse(conf.exists())
+
     def test_prior_sls_user_jobs_restored_without_reverting_current_unrelated_jobs(self):
         old_sls=[line for line in self.user_cron.splitlines() if r.sls_user_job(line)]
         self.snapshot()
@@ -474,6 +561,47 @@ echo (new ServiceTemplateFixture())->contents();'''
         self.assertEqual(self.service,{'enabled':'enabled','active':'active'})
         self.assertIn(['/usr/bin/systemctl','reload','apache2'],self.commands)
         self.assertNotIn(['/usr/bin/systemctl','restart','asterisk'],self.commands)
+
+    def lingering_collector_result(self, *, clears):
+        original = self.command
+        def systemctl(args, check=True):
+            if args[1:]==['stop',r.SERVICE]:
+                self.commands.append(args)
+                return ''
+            if args[1:]==['reset-failed',r.SERVICE]:
+                self.commands.append(args)
+                if clears:
+                    self.service['active']='inactive'
+                return ''
+            return original(args,check)
+        self.helper.command=systemctl
+
+    def test_fresh_rollback_clears_only_the_removed_collectors_new_failure(self):
+        self.snapshot()
+        self.helper.restore()
+        self.service['active']='failed'
+        self.lingering_collector_result(clears=True)
+        self.assertTrue(self.helper.restore_services()['collector_state_restored'])
+        self.assertEqual(self.service,{'enabled':'not-found','active':'inactive'})
+        self.assertEqual([c for c in self.commands if 'reset-failed' in c],
+                         [['/usr/bin/systemctl','reset-failed',r.SERVICE]])
+
+    def test_failed_reset_does_not_certify_fresh_rollback(self):
+        self.snapshot()
+        self.helper.restore()
+        self.service['active']='failed'
+        self.lingering_collector_result(clears=False)
+        with self.assertRaisesRegex(r.RecoveryError,'Collector process/enable-state recovery'):
+            self.helper.restore_services()
+
+    def test_recovery_keeps_a_preexisting_collector_failure(self):
+        self.service['active']='failed'
+        self.snapshot()
+        self.helper.restore()
+        self.lingering_collector_result(clears=True)
+        self.helper.restore_services()
+        self.assertEqual(self.service['active'],'failed')
+        self.assertFalse(any('reset-failed' in c for c in self.commands))
     def test_unsafe_old_unit_never_activated(self):
         self.file('/etc/systemd/system/'+r.SERVICE,r.SAFE_UNIT+b'ExecStartPre=+/bin/false\n')
         self.service={'enabled':'enabled','active':'active'}

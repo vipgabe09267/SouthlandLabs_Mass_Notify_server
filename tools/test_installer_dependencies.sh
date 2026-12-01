@@ -12,7 +12,9 @@ done
 task_dir="$(mktemp -d /tmp/sls-dependency-fixture.XXXXXX)"
 php_target="$(readlink -f /usr/bin/php)"
 python_target="$(readlink -f /usr/bin/python3)"
-trap 'umount "$python_target"; umount "$php_target"; rm -rf "$task_dir"' EXIT
+apt_target="$(readlink -f /usr/bin/apt-get)"
+cp "$python_target" "$task_dir/original-python"
+trap 'umount "$apt_target"; umount "$python_target"; umount "$php_target"; rm -rf "$task_dir"' EXIT
 cat > "$task_dir/php" <<'PHP'
 #!/bin/bash
 set -eu
@@ -28,12 +30,16 @@ cat > "$task_dir/python" <<'PYTHON'
 set -eu
 # Debian's standard library can provide venv while its separate ensurepip
 # package is absent. Importing venv alone must not qualify this installation.
-if [[ "$*" == *ensurepip* && "$SLS_DEPENDENCY_SCENARIO" == venv_bootstrap_* ]]; then
-  [[ -f "$SLS_DEPENDENCY_VENV_INSTALLED" ]]
-  exit $?
+if [[ "$*" == *'import ensurepip, venv'* ]]; then
+  if [[ "$SLS_DEPENDENCY_SCENARIO" == venv_bootstrap_* ]]; then
+    [[ -f "$SLS_DEPENDENCY_VENV_INSTALLED" ]] || exit 1
+  fi
+  exit 0
 fi
-exit 0
+# The process-group supervisor and durable completion reader need real Python.
+exec "@ORIGINAL_PYTHON@" "$@"
 PYTHON
+sed -i "s|@ORIGINAL_PYTHON@|$task_dir/original-python|" "$task_dir/python"
 cat > "$task_dir/apt-get" <<'APT'
 #!/bin/bash
 set -eu
@@ -46,6 +52,7 @@ APT
 chmod 0755 "$task_dir/php" "$task_dir/python" "$task_dir/apt-get"
 mount --bind "$task_dir/php" "$php_target"
 mount --bind "$task_dir/python" "$python_target"
+mount --bind "$task_dir/apt-get" "$apt_target"
 export PATH="$task_dir:$PATH"
 export SLS_DEPENDENCY_TRACE="$task_dir/php-trace" SLS_DEPENDENCY_INSTALLED="$task_dir/installed" SLS_DEPENDENCY_APT_TRACE="$task_dir/apt-trace"
 export SLS_DEPENDENCY_MOCK_PATH="$task_dir"

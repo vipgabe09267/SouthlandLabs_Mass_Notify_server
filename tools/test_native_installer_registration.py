@@ -57,10 +57,11 @@ class module_functions {
 }
 ''')
             harness = r'''source "$1"
+CANDIDATE_RELEASE_VERSION="$FIXTURE_SOURCE_VERSION"
 LOG_FILE="$2/log"; fixture_php="$2/native.php"
 php() {
  local program="$2"
- /usr/bin/php -r '$program=str_replace("require \"/etc/freepbx.conf\";", "", $argv[1]); require getenv("FIXTURE_BOOTSTRAP"); eval($program);' "$program"
+ /usr/bin/php -r '$program=str_replace("require \"/etc/freepbx.conf\";", "", $argv[1]); array_splice($argv,1,1); require getenv("FIXTURE_BOOTSTRAP"); eval($program);' "$program" "${@:3}"
 }
 run_without_install_maintenance_lock() { "$@"; }
 fwconsole() { printf '| slsmassnotifyserver | 0.1.9-beta | Nicht installiert |\n'; return 0; }

@@ -250,7 +250,9 @@ def main():
     parser.add_argument('--purge', action='store_true', help='with uninstall only: permanently delete retained SLL settings, media and history')
     parser.add_argument('--online',action='store_true',help='with reconcile-stock only: obtain independently signed current and prior FreePBX stock packages')
     parser.add_argument('--upstream-packages',type=Path,help='with reconcile-stock only: directory containing local signed FreePBX packages')
+    parser.add_argument('--public-host',help='with doctor only: inspect this PBX hostname on qualified loopback listeners')
     args = parser.parse_args()
+    if args.public_host is not None and args.command!='doctor':parser.error('--public-host requires doctor')
     if (args.online or args.upstream_packages) and args.command!='reconcile-stock':parser.error('Stock package options require reconcile-stock')
     if args.purge and args.command != 'uninstall':
         parser.error('--purge is available only with uninstall')
@@ -277,6 +279,7 @@ def main():
         # The doctor is also useful when configuration or installation trust is
         # damaged. It performs bounded reads only and never starts root repairs.
         sys.argv=[str(Path(__file__).with_name('sls_install_doctor.py'))]+(['--json'] if args.json else [])
+        if args.public_host is not None:sys.argv.extend(('--public-host',args.public_host))
         return doctor.main()
     crypto = load('sls_config_crypto')
     installer = load('sls_privileged_install')

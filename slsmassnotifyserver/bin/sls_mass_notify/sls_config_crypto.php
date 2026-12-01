@@ -121,10 +121,22 @@ final class SlsConfigCrypto
             return in_array($mode,[0600,0640],true)&&in_array($meta['uid'],$keyring?[0]:$owners,true)
                 &&($mode===0600||in_array($meta['gid'],$groups,true));
         };
+        $readError = static function (string $message) use ($keyring, $path, $asterisk, $runtimeUid, $runtimeGid): \RuntimeException {
+            if ($keyring && $path === self::KEYRING_PATH && PHP_SAPI === 'cli' && is_array($asterisk)
+                && $runtimeUid > 0 && $runtimeUid === $asterisk['uid'] && $runtimeGid !== $asterisk['gid']
+                && function_exists('posix_getgroups')) {
+                $groups = posix_getgroups();
+                if (is_array($groups) && !in_array($asterisk['gid'], $groups, true)) {
+                    $message .= ' This CLI process lacks the asterisk group. For native FreePBX backup or restore, '
+                        . 'run the same backup command with runuser -u asterisk -- fwconsole backup and the original options.';
+                }
+            }
+            return new \RuntimeException($message);
+        };
         clearstatcache(true, $path);
         $before = @lstat($path);
         if (!$safeFile($before)) {
-            throw new \RuntimeException('The protected configuration or encryption key file is missing or has unsafe permissions.');
+            throw $readError('The protected configuration or encryption key file is missing or has unsafe permissions.');
         }
         if ($keyring) {
             $parent = @lstat(dirname($path));
@@ -147,7 +159,7 @@ final class SlsConfigCrypto
         // O_RDWR opens a swapped FIFO without waiting for a writer. The keyring
         // has a root-owned, non-writable parent and needs read access only.
         $handle = @fopen($path, $keyring ? 'rb' : 'r+b');
-        if ($handle === false) { throw new \RuntimeException('The protected configuration or encryption key cannot be read.'); }
+        if ($handle === false) { throw $readError('The protected configuration or encryption key cannot be read.'); }
         try {
             $opened = fstat($handle);
             if (!$safeFile($opened)) {

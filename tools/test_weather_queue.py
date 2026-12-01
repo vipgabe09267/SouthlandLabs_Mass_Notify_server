@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pwd
+import select
 import signal
 import subprocess
 from pathlib import Path
@@ -668,6 +669,22 @@ raise SystemExit(q.deliver_claim(sys.argv[3],sys.argv[4]))
     def traces(self):
         return [json.loads(line) for line in (self.directory / 'trace.jsonl').read_text().splitlines()]
 
+    def assert_grandchild_exited(self, pid):
+        # The inert child ignores SIGTERM and sleeps for 30 seconds. Even after
+        # SIGKILL is pending, /proc can still show it running during kernel exit.
+        try:
+            descriptor = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return
+        try:
+            poller = select.poll()
+            poller.register(descriptor, select.POLLIN)
+            events = poller.poll(500)
+            self.assertTrue(any(mask & select.POLLIN for _, mask in events),
+                            'Timeout grandchild survived the delivery deadline')
+        finally:
+            os.close(descriptor)
+
     def test_two_processes_free_an_independent_area_without_reordering_overlap(self):
         now = time.time()
         slow, _ = self.add('slow', 'north', issued=now-30)
@@ -735,8 +752,7 @@ raise SystemExit(q.deliver_claim(sys.argv[3],sys.argv[4]))
             started=time.monotonic(); queue.dispatch()
             self.assertLess(time.monotonic()-started,3)
         pid=int((self.directory/'grandchild.pid').read_text())
-        identity=queue.process_identity(pid)
-        self.assertTrue(identity is None or identity['state']=='Z','Timeout grandchild survived the delivery deadline')
+        self.assert_grandchild_exited(pid)
         with queue.state_lock() as data:
             self.assertEqual(data['jobs'][job_id]['state'],'uncertain')
             self.assertTrue(data['jobs'][job_id]['deadline_missed'])
@@ -858,8 +874,7 @@ raise SystemExit(q.deliver_claim(sys.argv[3],sys.argv[4]))
             self.assertEqual(process.wait(timeout=3),1)
             self.assertNotIn('swallowed',[row['event'] for row in self.traces()])
             pid=int((self.directory/'grandchild.pid').read_text())
-            identity=queue.process_identity(pid)
-            self.assertTrue(identity is None or identity['state']=='Z')
+            self.assert_grandchild_exited(pid)
             with queue.state_lock() as data:
                 self.assertEqual(data['jobs'][job_id]['state'],'uncertain')
                 self.assertTrue(data['jobs'][job_id]['deadline_missed'])

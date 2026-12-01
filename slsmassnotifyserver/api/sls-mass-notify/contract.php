@@ -82,7 +82,7 @@ final class ControlContract
         }
         $result=array_intersect_key($report,array_flip(['schema','generated_at','minimum_version']));$result['clients']=[];
         $fields=array_flip(['name','client_id','username','enabled','last_seen_at','last_seen_ip','connected','last_acknowledged_event',
-            'last_acknowledged_at','state','connection','client_version','compatibility','client_reported_at','payload_schema','sse_protocol']);
+            'last_acknowledged_at','state','connection','client_version','compatibility','upgrade_required','client_reported_at','payload_schema','sse_protocol']);
         foreach(array_slice($report['clients']??[],0,1000) as $row){
             if(is_array($row)&&($unrestricted||isset($permitted[$row['client_id']??'']))){$result['clients'][]=array_intersect_key($row,$fields);}
         }

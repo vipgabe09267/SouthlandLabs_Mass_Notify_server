@@ -168,6 +168,36 @@ class NativeProjection(unittest.TestCase):
         (web / 'admin/modules/framework/.gitattributes').unlink()
         self.assertEqual({item['path'] for item in self.upgrade.compare_stock(data, prior, web, self.fixture.new)}, {'.gitattributes'})
 
+    def framework_transition(self, previous, old_web, candidate, web):
+        workspace = Path(tempfile.mkdtemp(prefix='vendor-update-', dir=self.fixture.root))
+        self.upgrade.carry_from_signed_base(previous, candidate, self.fixture.new, web, workspace,
+                                            self.fixture.args.trust_root, old_web.parent, False)
+
+    def test_new_native_layout_omits_only_exact_previous_packaging_metadata(self):
+        metadata = ('.gitattributes', '.langignore', '.vscode/settings.json')
+        executable = 'utests/AstmanTest.php'
+        _, old_web, previous, _ = self.projection('17.0.33.4', present=(*metadata, executable))
+        _, web, candidate, _ = self.projection('17.0.34', signed_tooling=('.langignore',))
+        self.framework_transition(previous, old_web, candidate, web)
+        issues = self.upgrade.compare_stock(candidate, candidate, web, self.fixture.new)
+        self.assertEqual({row['path'] for row in issues}, {'.langignore', executable})
+        self.assertNotIn('.gitattributes', candidate['files'])
+        self.assertNotIn('.vscode/settings.json', candidate['files'])
+        self.assertTrue(all(name in previous['files'] for name in metadata))
+
+    def test_native_layout_change_preserves_reviewed_site_metadata_and_changed_live_files(self):
+        _, old_web, previous, _ = self.projection('17.0.33.4', present=('.gitattributes',))
+        _, web, candidate, _ = self.projection('17.0.34')
+        previous['files']['.gitattributes']['sha256'] = self.upgrade.TRUST.digest(b'local site policy')
+        with self.assertRaisesRegex(self.upgrade.UpgradeError, r'\.gitattributes'):
+            self.framework_transition(previous, old_web, candidate, web)
+        _, old_web, previous, _ = self.projection('17.0.33.4', present=('.gitattributes',))
+        _, web, candidate, _ = self.projection('17.0.34', present=('.gitattributes',))
+        (web / 'admin/modules/framework/.gitattributes').write_bytes(b'unknown local bytes')
+        self.framework_transition(previous, old_web, candidate, web)
+        issues = self.upgrade.compare_stock(candidate, candidate, web, self.fixture.new)
+        self.assertEqual({row['path'] for row in issues}, {'.gitattributes'})
+
 
 if os.environ.get('SLS_REAL_FRAMEWORK_INPUTS'):
     class GenuineFrameworkProjection(unittest.TestCase):

@@ -50,6 +50,32 @@ class RuntimeTreeSafety(unittest.TestCase):
             self.assertEqual(after.st_ino, before.st_ino)
             self.assertEqual(outside.read_bytes(), b'private unrelated contents')
 
+    def test_native_restore_holder_retains_group_inheritance_and_private_evidence(self):
+        account = pwd.getpwnam('asterisk')
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary) / 'data'
+            tree.mkdir()
+            stage = tree / '.sll-native-restore'
+            stage.mkdir()
+            os.chown(stage, account.pw_uid, account.pw_gid)
+            stage.chmod(0o2700)
+            evidence = stage / 'retained'
+            evidence.write_bytes(b'original recovery evidence')
+            evidence.chmod(0o600)
+            info = evidence.stat()
+            self.assertEqual(self.run_helper(tree).returncode, 0)
+            self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o2700)
+            self.assertEqual((evidence.stat().st_ino, evidence.stat().st_ctime_ns),
+                             (info.st_ino, info.st_ctime_ns))
+            stage.chmod(0o755)
+            self.assertNotEqual(self.run_helper(tree).returncode, 0)
+            evidence.unlink()
+            stage.rmdir()
+            stage.write_bytes(b'foreign object')
+            before = stage.stat()
+            self.assertNotEqual(self.run_helper(tree).returncode, 0)
+            self.assertEqual((stage.stat().st_uid, stage.stat().st_mode), (before.st_uid, before.st_mode))
+
     def test_valid_legacy_files_and_unknown_ownership(self):
         account = pwd.getpwnam('asterisk')
         with tempfile.TemporaryDirectory() as temporary:

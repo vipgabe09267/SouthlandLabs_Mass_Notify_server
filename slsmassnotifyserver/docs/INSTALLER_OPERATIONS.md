@@ -1,6 +1,16 @@
 # Installer diagnostics, recovery and qualification
 
-The working candidate is **0.2.0-beta**. Its installer changes are under private qualification. The available published prerelease remains **0.1.9-beta**, immutable reserved tag `release-0.1.9-beta`. Retired uppercase `V0.1.9-beta` and withdrawn `v0.1.10-beta` releases remain historical evidence; their downloads must not be reused. Preserve every failed transaction and authenticated original artifact; generic protocol examples below never authorize withdrawn assets.
+In 0.2.1-beta, `desktop_rate_storage_unavailable` means the local Desktop API returned HTTP 503 while accessing its request counters. Check available blocks and inodes on the filesystem containing `/var/lib/asterisk/SLS_Mass_Notifications_Plugin`, and verify that the Asterisk service account can access the directory. Keep the protected installer log and existing ledgers. After an abrupt shutdown, the next authenticated request can rebuild a zero-byte success counter once its UTC accounting minute has expired. Corrupt nonempty counters and damaged failed-login records still require investigation.
+
+The desktop transport check authenticates an enabled client on the qualified local route. On mod_php it verifies the client identity in the opening server-sent event, including when the event also carries a retry interval and cursor. If the endpoint advertises polling because of stream capacity or PHP-FPM policy, the installer verifies the client identity and a fresh polling cursor on the fixed desktop API path. Native restore uses the same checks.
+
+FreePBX Backup 17.0.13 can run a single-module restore as the Asterisk user with the invoking account’s groups. The 0.2.1-beta installer prepares a private, group-inheriting staging directory inside SLL data. Before publishing a restore, SLL tests whether staged files actually inherit the Asterisk group. If this check fails, retain the original archive and restore evidence. Repair Installation prepares the directory and its permissions. An administrator can also run the native single-module restore under the normal Asterisk identity when that account can read the archive.
+
+A root-started native backup also preserves group-read access to the operational status file. Before installation, SLL gives a brief enterprise worker up to ten seconds to finish and scans the processes again before taking its baseline. A persistent enterprise worker still blocks installation.
+
+After a single-module restore, check the SLL restore status and run Repair Installation from General Settings to finish integration. Confirm the repair completed and the installed health checks passed. A zero exit from the FreePBX single-module command can accompany an error in a module restore handler. A pending restore marker with a preparing state requires recovery review before repair. Keep any recovery paths named by the module. [FreePBX Backup single-module restore handler](https://github.com/FreePBX/backup/blob/release/17.0/Handlers/Restore/Single.php).
+
+The published release is **0.2.0-beta**. Use the signed installer for tag `v0.2.0-beta`. For recovery, retain the failed transaction and the original authenticated assets. [Release downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.0-beta).
 
 The user reports that 0.1.10-beta installed successfully, passed 16 doctor checks and preserved MFA/settings/keys after the administrator explicitly accepted 21 missing history records. This is user-reported, not independent target qualification of the new 0.1.9-beta artifacts. The naming correction retains existing MFA/history behavior. Do not overwrite settings, reset MFA or replace the ledger; preserve the recorded administrator decision with the transaction evidence. L passed 424/424 independent isolated suites with required browser/schema checks and both bounded native cases: fresh 0.1.9 installation and explicit authenticated 0.1.10-to-0.1.9 PHP-FPM/HTTPS correction. Public assets and exact-tag provenance were verified. See [qualification boundaries](QUALIFICATION_MATRIX.md).
 
@@ -24,7 +34,11 @@ Apache, using the standard FreePBX paths and the `asterisk` service account.
 Versioned local PHP-FPM sockets are inspected separately from CLI PHP. The
 served Apache or FPM process must run as `asterisk`; required process and
 cryptographic functions must be enabled in both the served PHP configuration
-and its FPM pool overrides. SLL does not change the global web-server user or
+and its FPM pool overrides. An `fsync_enabled` failure means the PHP handler
+cannot flush authentication counters to disk. A `sodium_crypto_pwhash_enabled`
+failure means encrypted configuration export and import lack their key-derivation
+function. Check `disable_functions` for the named FreePBX handler, including any
+FPM pool overrides. After that handler provides the reported function, rerun the installer. SLL does not change the global web-server user or
 grant another web account access to PBX secrets. Other
 architectures, relocated layouts and restricted containers require explicit
 adapters and qualification; the installer does not guess replacement paths or
@@ -60,6 +74,10 @@ lookups and operating-system storage I/O are outside this command deadline.
 Manual Weather pickup also caps each native CLI request to the remaining pickup
 budget, with a fixed two-second termination grace, before reporting an unaccepted
 job and removing only that test's queued call file.
+
+The 0.2.1-beta candidate applies the November 2026 PHP security floors to the CLI and served runtime. Debian 12’s fixed `php8.2` source package is `8.2.36-1~deb12u1`. Supported branches require stable PHP 8.2.36, 8.3.37, 8.4.28 or 8.5.13 and subsequent patches in the same branch. The installer checks each discovered web handler, then makes a local HTTP request after activation to verify what Apache actually executes. A newer CLI can coexist with an older FPM service. [Debian DLA-4916-1](https://security-tracker.debian.org/tracker/DLA-4916-1) · [PHP release changelog](https://www.php.net/ChangeLog-8.php).
+
+A held package which satisfies the checks can stay held. For an older interpreter, inspect the distribution, source package and full installed revision with `dpkg-query -W -f='${binary:Package} ${source:Package} ${source:Version}\n' php8.2-cli libapache2-mod-php8.2 php8.2-fpm`, limiting the command to installed SAPIs. A vendor suffix alone cannot qualify an older PHP patch level. A new upstream branch or an older branch with a separately maintained fix requires publisher review of the advisory and affected SAPIs. [Debian security FAQ](https://www.debian.org/security/faq).
 
 Required native module floors are Framework `17.0.33`, Dashboard `17.0.5`, Backup `17.0.13` and Recordings `17.0.6`. Existing older or unqualified registrations stop before an SLL transaction starts; update them through native Module Admin and retry. SLL does not run an automatic `upgradeall`. These reviewed floors cover the vendor advisories cited below and do not certify the entire host as vulnerability-free:
 
@@ -117,11 +135,35 @@ Local signing checks the filesystem that holds the signing lock, temporary
 files, each keyring and the module signature. The signer queries FreePBX for the
 keyring location and verifies its metadata during an ownership repair.
 
+An interrupted 0.2.0-beta local signing operation can leave a file named
+`.module.sig.sls-<id>/next` inside Dashboard or Framework. During inspection,
+the installer verifies the live signature and the pending signature with the
+PBX’s protected public key. Both must cover every file in the previously
+approved inventory. The installer also checks the installed files against that
+inventory. A normal upgrade repeats these checks under the signing lock after
+creating its durable transaction. It moves the entire pending directory into
+private recovery storage and verifies the module again. The live signature
+keeps its existing bytes and inode.
+
+Recovery retains the original directory and a receipt under
+`/var/lib/sls-mass-notify-trust/signature-quarantine/`. If the trust store is on
+a different filesystem, the installer can use a protected sibling of the web
+root named `.sll-signature-quarantine`. The evidence survives rollback. If the
+installer reports an unverified signature, another file in the directory, or
+a missing protected location on the same filesystem, preserve the directory
+and the review report for independent inspection.
+
 Operational state headroom, configuration and prior-static snapshots, journal
 metadata, voice replacement space, new live trust-generation and manifest
 allowances remain reserved. Inode admission includes the full environment
 directory/alias count and temporary construction trees. Initial preparation keeps its existing reservations, and the
 late check still measures available space on each actual target filesystem.
+
+Both capacity checks report the stage `hardware admission` and the category
+`resource_admission_failed`. The second check uses the authenticated package
+and the free space available after staging. On a partitioned PBX, use the
+filesystem and required bytes or inodes named in the terminal diagnostic.
+The protected installer log also records the measured inventory.
 
 An authenticated upgrade can reuse the unchanged pinned Piper environment only
 after exact prior/candidate data contracts, protected structure, ABI and bounded
@@ -174,6 +216,8 @@ Before approving a Framework change in **Admin → Module Admin**, compare the p
 
 For a scheduled update or `fwconsole ma` upgrade, check the target version and backup first. These paths run without the Module Admin confirmation page. After updating, SLL maintenance checks the installed files against authenticated packages and the site’s approved changes before refreshing local signatures. If a previously approved custom file disappears or changes, examine the affected paths and restore the approved bytes from backup or review the new site inventory. An administrator can retry signed-package reconciliation with `sudo slsconsole reconcile-stock --online`, or provide independently signed offline packages with `--upstream-packages DIRECTORY`. A successful explicit review schedules signature verification for the next maintenance run, including after restoring approved files on the same Framework version.
 
+When Module Admin changes Framework versions, it may omit `.gitattributes`, `.langignore` and `.vscode/settings.json`. SLL checks their previous enrolled entries against the signed package. It accepts an omission when the entry was vendor stock and the new package permits that layout. If SLL reports a site customization, preserve the existing review evidence and compare it with your approved site inventory.
+
 ## Read-only diagnostics
 
 After installation, run:
@@ -183,6 +227,8 @@ sudo slsconsole doctor
 sudo slsconsole doctor --json
 ```
 
+The installation profile uses the saved Public PBX Host. For the same hostname check from the CLI, run `sudo slsconsole doctor --json --public-host pbx.example.org` with your configured hostname. Both the served PHP endpoint and the administrative GUI require an independently qualified Apache route. The connection stays on loopback. If the web account cannot read the native inventory, the profile reports `apache_inventory_unavailable`. The root CLI can collect the inventory without granting additional file access to the web account.
+
 The doctor reports the detected Asterisk version and the PHP version, handler,
 required extensions/functions and service-account check observed through the
 local API route. An active collector service is checked separately from its
@@ -190,8 +236,7 @@ current authenticated AMI heartbeat. Root inspection verifies the saved release
 signature, installed SLL inventory and reviewed Framework/Dashboard inventories;
 it reports the release version and artifact/inventory hashes.
 
-The installer also checks the local FreePBX web response before mutation and
-after activation. A vendor ionCube loader error returned with HTTP 200 fails
+After verifying the package signature, the installer checks the PHP security requirements and the local FreePBX administrative page. The terminal and protected installer log identify a missing vendor loader, an unexpected page, an oversized response, a timeout, or an unavailable listener under platform validation. The installer checks the page again after activation. A vendor ionCube loader error returned with HTTP 200 fails
 readiness. When changing a PBX to FPM, configure its native vendor loaders for
 that SAPI as well as CLI PHP; SLL does not change those global PHP settings.
 Redirects and access-controlled routes are reported as limited observations,
@@ -266,6 +311,8 @@ helper. A missing or damaged carrier or an unqualified route yields HTTP 000
 in the installer verification log. Review that transaction and the native
 Apache route for the reported path before retrying.
 
+If the installer reports `apache_config_reader_unverified`, the staged or installed settings reader could not be verified against the signed installer. Obtain the matching authenticated installer and archive, keep the log and rerun verification. The installer checks this before using a saved hostname to select an Apache route.
+
 On a fresh host, use the publisher-authenticated installer's `--inspect` mode
 for signed package and stock inventory checks. Inspection may download evidence
 into private temporary storage; it does not enroll live trust or activate code.
@@ -325,7 +372,7 @@ Recovery authenticates the saved installer, package and executable helpers
 against publisher evidence. The withdrawn H `0.1.9-beta` installer historically supplied recovery
 helpers for earlier unfinished transactions, including an earlier withdrawn package
 with the same version. That history does not authorize its use for the currently
-blocked target. The published reserved-tag `0.1.9-beta` installer retains corrected recovery logic
+blocked target. The published `0.2.0-beta` installer retains corrected recovery logic
 and can provide its own independently authenticated carrier. Carrier installer and package are authenticated separately and
 retained in a private `recovery-carrier.*` directory. The original signed
 artifacts, approvals and operational baseline remain the restoration authority.
@@ -596,7 +643,7 @@ artifact hashes, pinned voices, complete compatible wheel resolution and officia
 stock package signatures. `--print-environment` prints shell-quoted installer
 paths for the reviewed bundle. The installer repeats its own verification.
 
-The unpublished 0.2.0-beta preparation tool requires both Framework and Dashboard
+The 0.2.0-beta preparation tool requires both Framework and Dashboard
 stock packages. Pass `--framework-version VERSION --dashboard-version VERSION`
 to check the bundle against the exact versions needed by a target PBX. Without
 both requirements, successful verification describes the supplied packages; it
@@ -668,7 +715,7 @@ Earlier installers can stop with `Previous runtime changed after preflight; no a
 
 Current installers recognize completed or partially completed quarantine only when the protected `runtime-cache-recovery/inventory.json` matches the original approval and the saved cache bytes match their recorded hashes. Each check still verifies authenticated source files and rejects unknown runtime files, unsafe recovery entries and changed caches. Quarantined bytecode never receives execution or rollback approval. Completed quarantine evidence is left intact.
 
-Keep the publisher-authenticated installer and package recorded in the retained transaction. The published reserved-tag `0.1.9-beta` repair installer can supply its own authenticated recovery carrier as described in [Interrupted installations](#interrupted-installations); it does not replace older signed evidence or approve arbitrary live files. Do not substitute retired uppercase V0.1.9-beta or withdrawn v0.1.10-beta downloads. After recovery, run the intended target release as a new installation. Missing or changed quarantine evidence requires review rather than manual cache deletion or new live-file approvals.
+Keep the publisher-authenticated installer and package recorded in the retained transaction. The `0.2.0-beta` repair installer can supply its own authenticated recovery carrier as described in [Interrupted installations](#interrupted-installations); it does not replace older signed evidence or approve arbitrary live files. Do not substitute retired uppercase V0.1.9-beta or withdrawn v0.1.10-beta downloads. After recovery, run the intended target release as a new installation. Missing or changed quarantine evidence requires review rather than manual cache deletion or new live-file approvals.
 
 ## Included offline removal
 
@@ -707,3 +754,16 @@ check report unreadable storage after installation. Authenticated repair uses
 its existing protected cache quarantine and keeps the original bytes as review
 evidence. Do not widen permissions or execute quarantined bytecode. Verify the
 resource result in General Settings as well as `slsconsole doctor` after repair. The doctor also runs its resource helper as the PBX account when started by root; its broader installer inventory checks retain their root-only authority.
+
+### Reading an installation failure on 0.2.1-beta
+
+The installer prints the failing operation, exit code and a recovery hint to its protected log. When a transaction exists, its root-only `transaction.json` keeps the first failure under `incident`. This record contains a fixed category, journal stage and exit code. A failed subsequent manual recovery has its own `recovery_incident` entry. A verified rollback retains this small journal entry after removing disposable staging files. Failures before the transaction begins have a log entry only. Share the category and exit status with support. Keep the transaction and the full log private.
+
+The installer checks final active and pending settings before writing a durable `committed` journal. If a protected setting changes between activation and this check, the installer preserves the live settings and snapshots, records `install_commit_requires_review`, and exits with an error. Use the recorded transaction for authenticated recovery review. If storage fails while writing the commit, the installer checks the visible journal and retries its directory sync. When durability cannot be established, keep all evidence and review the actual journal before taking further action. Once the installer confirms the commit, a cleanup error retains the evidence.
+
+The native Dashboard dependency may be installed from authenticated FreePBX packages before the SLL transaction starts. Debian packages, package-manager metadata and verified speech assets can also remain after failure. Resolving an interrupted package operation belongs to the Debian administrator. SLL rollback covers the recorded module, owned integration files, scoped FreePBX registration and backup enrollment, eligible configuration and approved maintenance. It preserves additional recording audio and System Recording rows when live references require them, as well as live delivery history. Check the rollback result before retrying. A `recovery_failed` transaction requires review and may leave SLL root maintenance disabled.
+
+The installer bounds native FreePBX commands to 20 minutes and Asterisk CLI requests to 20 seconds. Asterisk manager, SIP NOTIFY and dialplan reload warnings identify which live postconditions still have to pass. The installer also bounds APT operations to 20 minutes, service-manager requests to 90 seconds and Apache syntax and timezone queries to 20 seconds. A timeout during a package change can leave a package requiring native Debian repair. Consult the installer and package-manager logs before retrying.
+
+
+Transactional preparation compares the collector unit, SLL Apache file and logrotate rule with the original snapshot. Recognized previous collector units and Apache templates may be upgraded. A generated logrotate rule must carry matching `rotate` and `maxage` values between 1 and 365 and the complete published rule body. Recovery recognizes the exact intended retention recorded before configuration writes. If an administrator edits one of these files during the transaction, preserve the live file and the snapshot for review. For an older failed installation, recovery checks the original publisher helper before accepting its generated templates. A changed legacy retention rule additionally requires the original settings snapshot or evidence of an originally absent configuration.

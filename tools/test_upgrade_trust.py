@@ -203,6 +203,51 @@ class UpgradeTrustTests(unittest.TestCase):
         subprocess.run(['gpgconf', '--homedir', str(cls.gpg), '--kill', 'gpg-agent'], capture_output=True, timeout=10)
         cls.temporary.cleanup()
 
+    def test_real_legacy_signatures_require_site_key_and_entire_approved_file_table(self):
+        self.prepare()
+        prior=json.loads((self.workspace/'previous-web-approval.json').read_bytes())['dashboard']
+        inventory=self.root/'prior-dashboard.json'
+        inventory.write_text(json.dumps(prior));inventory.chmod(0o600)
+        self.trust.enroll_reviewed(self.args.trust_root,inventory,self.trust.digest(inventory.read_bytes()))
+        site=self.root/'site-public';site.mkdir(mode=0o700)
+        shutil.copyfile(self.gpg/'pubring.kbx',site/'pubring.kbx')
+        pin=site/'sls-signing-fingerprint'
+        fingerprint=self.upgrade.UPSTREAM_SIGNER
+        pin.write_text(fingerprint+'\n')
+        files=prior['files']
+        table=''.join(name+' = '+files[name]['sha256']+'\n' for name in sorted(files))
+        plain=('; FreePBX Module Signature File\n[config]\nversion=1\nhash=sha256\nsignedwith='+fingerprint[-16:]
+               +"\nsignedby='SLL Mass Notify Servers Local Signing <root@pbx.example>'\nrepo=local\n"
+               +'timestamp=1790000000.1234\n[hashes]\n'+table).encode()
+        def sign(text):
+            return subprocess.run(self.gpg_command+['--local-user',fingerprint+'!','--clearsign','--output','-'],
+                                  input=text,check=True,capture_output=True,timeout=20).stdout
+        envelope=sign(plain)
+        verify=self.trust.verified_site_signature
+        self.assertTrue(verify(envelope,files,home=site))
+        self.assertFalse(verify(envelope,{**files,'other.php':files['module.xml']},home=site))
+        self.assertFalse(verify(envelope.replace(b'1790000000',b'1790000001'),files,home=site))
+        self.assertFalse(verify(envelope+b'unsigned appendix',files,home=site))
+        pin.write_text('0'*40+'\n')
+        self.assertFalse(verify(envelope,files,home=site))
+        pin.write_text(fingerprint+'\n')
+        module=self.web/'admin/modules/dashboard';live=module/'module.sig';live.write_bytes(envelope)
+        stage=module/('.module.sig.sls-'+'a'*24);stage.mkdir(mode=0o700)
+        pending=sign(plain.replace(b'1790000000',b'1790000001'));(stage/'next').write_bytes(pending)
+        proposal=self.root/'upgrade-review-with-signature';self.args.workspace=proposal
+        pointer=self.args.trust_root/'dashboard.active.json';original_pointer=pointer.read_bytes()
+        with patch.object(self.trust,'verified_site_signature',side_effect=lambda body,entries:verify(body,entries,home=site)):
+            self.prepare()
+            self.assertEqual((stage/'next').read_bytes(),pending)
+            with self.assertRaises(self.trust.TrustError):
+                self.trust.check(self.args.trust_root,'dashboard',self.web)
+            result=self.trust.recover_staged_signatures(self.args.trust_root,self.web,
+                proposal/'staged-signature-review.json',apply=True,lock=self.root/'signing.lock')
+        self.assertEqual(result,1)
+        self.assertEqual(pointer.read_bytes(),original_pointer)
+        self.assertEqual(live.read_bytes(),envelope)
+        self.trust.check(self.args.trust_root,'dashboard',self.web)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='case-', dir=self.base)
         self.addCleanup(self.temp.cleanup)
@@ -1764,6 +1809,33 @@ class UpgradeTrustTests(unittest.TestCase):
         self.cron += b'* * * * * /usr/local/bin/sls_mass_notify/arbitrary.php\n'
         with self.assertRaisesRegex(self.upgrade.UpgradeError, 'needs independent review'): self.prepare()
         self.assert_preserved()
+
+    def test_complete_reviewed_framework_composer_scope_survives_upgrade_and_recovery(self):
+        self.prepare()
+        inventory = json.loads((self.workspace / 'framework.json').read_bytes())
+        inventory['source']['complete_framework_composer_tree'] = True
+        root = self.web / 'admin/libraries/Composer'
+        for name in ('composer.json', 'composer.lock', 'vendor/autoload.php'):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            target = path.relative_to(self.web).as_posix()
+            inventory['files']['amp_conf/htdocs/' + target] = {'target': target, 'sha256': self.trust.digest(name.encode())}
+        path = self.root / 'independently-reviewed-composer.json'
+        digest = self.upgrade.write_json(path, inventory)
+        self.environment.update(SLS_MASS_NOTIFY_FRAMEWORK_INVENTORY=str(path), SLS_MASS_NOTIFY_FRAMEWORK_INVENTORY_SHA256=digest)
+        self.args.workspace = self.root / 'complete-tree'
+        self.prepare()
+        (root / 'vendor/new-package.txt').write_bytes(b'not in the approved package set')
+        with patch.object(self.upgrade, 'WEB', self.web), self.assertRaisesRegex(self.trust.TrustError, 'Composer'):
+            self.upgrade.verify_previous(self.args.workspace)
+        self.args.workspace = self.root / 'complete-tree-preflight'
+        with self.assertRaisesRegex(self.upgrade.UpgradeError, 'Unreviewed PBX differences'):
+            self.prepare()
+        next_inventory = json.loads(json.dumps(inventory))
+        del next_inventory['source']['complete_framework_composer_tree']
+        self.upgrade.carry_reviewed_overlays(inventory, inventory, next_inventory)
+        self.assertIs(next_inventory['source'].get('complete_framework_composer_tree'), True)
 
     def test_local_overlay_preserved_when_explicit_independent_inventory_matches(self):
         self.prepare()

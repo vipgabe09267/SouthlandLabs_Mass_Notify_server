@@ -14,6 +14,45 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class InstallerProfileSelection(unittest.TestCase):
+    def test_fresh_phone_inventory_waits_only_for_a_starting_native_service(self):
+        script=r'''
+source "$1"
+CONFIG_FILE="$2/no-config"
+LOG_FILE="$2/install.log"
+fixture_dir="$2"
+service="$3"
+outcome="$4"
+bootstrap_resource_capacity() {
+    echo no >> "$fixture_dir/probes"
+    if [ "$(wc -l < "$fixture_dir/probes")" -eq 1 ] || [ "$outcome" = still_unavailable ]; then
+        echo '{"errors":[{"code":"phone_inventory_unavailable","message":"Device inventory unavailable"}]}'
+        return 3
+    fi
+    echo '{"deployment_profile":"standard","profile_selection":{"standard_memory_eligible":true,"lite_memory_eligible":false},"errors":[],"requested_phone_limit":25,"auto_phone_selection":{"detected_phone_contacts":0,"rounded_phone_capacity":25}}'
+}
+installer_freepbx_startup_state() {
+    if [ ! -e "$fixture_dir/observed" ]; then touch "$fixture_dir/observed"; echo "$service"; else echo active; fi
+}
+select_install_temp_root() { return 0; }
+sleep() { :; }
+set +e
+preflight_hardware_requirements
+status=$?
+printf '%s\n' "$INSTALL_SOLUTION"
+exit "$status"
+'''
+        for initial, outcome, probes, status in [('activating','ready',2,0),
+                ('active','still_unavailable',1,3),('activating','still_unavailable',2,3),
+                ('inactive','still_unavailable',1,3)]:
+            with self.subTest(initial=initial,outcome=outcome), tempfile.TemporaryDirectory() as folder:
+                result=subprocess.run(['bash','-c',script,'fixture',str(ROOT/'tools/install_release.sh'),
+                    folder,initial,outcome],capture_output=True,text=True,timeout=15)
+                self.assertEqual(result.returncode,status,result.stdout+result.stderr)
+                self.assertEqual(len((Path(folder)/'probes').read_text().splitlines()),probes)
+                if status:
+                    self.assertIn('DEVICE',result.stdout)
+                    self.assertNotIn('headroom verified',result.stdout)
+
     def run_selection(self, memory=2, option='', answer=None, lite_error=None, existing=False, piped_output=False):
         with tempfile.TemporaryDirectory(prefix='sll-profile-choice-') as temporary:
             folder = Path(temporary)

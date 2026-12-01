@@ -29,12 +29,29 @@ on:
           - 0.1.6-beta
           - 0.1.7-beta
           - 0.1.8-beta
+          - 0.1.9-beta
+          - 0.2.0-beta
 permissions:
   contents: read
 jobs:
   freepbx-vm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - group: lifecycle
+            scenarios: install repair uninstall purge inactive-cron
+          - group: signals
+            scenarios: term int hup
+          - group: preparation
+            scenarios: package-staging-power-loss preparation-power-loss dependency-power-loss runtime-preparation-power-loss
+          - group: activation
+            scenarios: registration-power-loss integration-power-loss cron-power-loss final-verification-power-loss
+          - group: recovery
+            scenarios: power-loss recovery-power-loss commit-power-loss
     env:
       LIBGUESTFS_BACKEND: direct
       LIBGUESTFS_MEMSIZE: '512'
@@ -89,19 +106,21 @@ jobs:
         env:
           QUAL_IMAGE_SHA: ${{ inputs.image_sha256 }}
           QUAL_BASELINE: ${{ inputs.baseline }}
+          QUAL_GROUP: ${{ matrix.group }}
+          QUAL_SCENARIOS: ${{ matrix.scenarios }}
         run: |
-          scenarios='install repair uninstall purge inactive-cron term int hup power-loss preparation-power-loss'
-          if [ "$QUAL_BASELINE" = fresh ]; then scenarios="$scenarios missing-dashboard"; fi
+          scenarios="$QUAL_SCENARIOS"
+          if [ "$QUAL_GROUP" = lifecycle ] && [ "$QUAL_BASELINE" = fresh ]; then scenarios="$scenarios missing-dashboard"; fi
           sudo --preserve-env=LIBGUESTFS_BACKEND,LIBGUESTFS_MEMSIZE python3 tools/qualify_installer_vm.py \
             --allow-disposable-vm --image /tmp/sls-qualification-image --image-sha256 "$QUAL_IMAGE_SHA" \
             --bundle /tmp/sls-qualification-bundle --baseline "$QUAL_BASELINE" \
             --scenarios $scenarios --report /tmp/sls-vm-qualification.json
           sudo cat /tmp/sls-vm-qualification.json
-      - name: Retain qualification results and sanitized guest logs
+      - name: Retain qualification results and classified journal outcomes
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4, pinned
         with:
-          name: sls-freepbx-installer-qualification
+          name: sls-freepbx-installer-qualification-${{ matrix.group }}
           path: |
             /tmp/sls-vm-qualification.json
             /tmp/sls-vm-qualification-evidence/

@@ -1,6 +1,18 @@
 # Qualification boundaries
 
 
+## 0.2.1-beta
+
+The published package passed its upgrade from 0.2.0-beta and all 16 installation health checks on the acceptance PBX. Disposable FreePBX 17 systems covered fresh installation, custom admin ports, offline recovery after a power cut, and uninstall. The isolated build ran 485 suites. The [installer audit](INSTALLER_0.2.1_AUDIT.md) records conditional skips, hardware coverage and site limitations.
+
+| Release file | SHA-256 |
+| --- | --- |
+| install_bootstrap.sh | `4cb772cb82f3c2c7ce7754efcc25d3cf265ce50b388b3f00b5dd042a05b20aa1` |
+| install_release.sh | `ddeb8ec51466bef2b11d67cd852b79d82a2ef16a366d070feadfc4467bb19435` |
+| release-manifest.json | `9b9721fc30c60ca1d24698135cd20bb47d1f18e902fb54057ffd9c90b9935f42` |
+| release-manifest.sig | `4a33228c9dc512fc19b7aff615c3e6be40aeb263ef99d50760b5571e326b2e3d` |
+| slsmassnotifyserver-0.2.1-beta.tgz | `845ab33c2b1147289d66c6c5242389961479c0b7d460192c3ee3bd98fd5017dc` |
+
 ## Published 0.2.0-beta
 
 The published `0.2.0-beta` release is tagged `v0.2.0-beta` at source commit `7a3e57c91ef8fc1be409311f64d58aa7c4dff56f`. All 482 registered regression suites passed. The isolated build reproduced the exact signed package installed on the test PBX. [Release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.0-beta).

@@ -6,6 +6,7 @@ final class SlsAtomicJson
 {
     private const MARKER = "SLS_JSON_V1\n";
     private const DECODE_LIMIT = 4 * 1024 * 1024;
+    private const SERVICE_STATUS = '/var/lib/asterisk/SLS_Mass_Notifications_Plugin/status.json';
 
     /** @param resource $handle */
     private static function writeAll($handle, string $bytes, string $failure): void
@@ -55,6 +56,29 @@ REGEX;
         if ($keys!==$decodedKeys) { throw new RuntimeException('json_storage_duplicate_key'); }
     }
 
+    /** FreePBX Backup may select the Asterisk UID without setting its primary group. */
+    private static function nativeStatusStaging(string $path, string $directory, array $parent, int $euid): ?array
+    {
+        if ($path !== self::SERVICE_STATUS || $euid === 0) { return null; }
+        $account = posix_getpwnam('asterisk');
+        if (!is_array($account) || $euid !== $account['uid'] || posix_getegid() === $account['gid']) { return null; }
+        $staging = $directory . '/.sll-native-restore';
+        clearstatcache(true, $staging);
+        $named = @lstat($staging);
+        if (!$named || ($named['mode'] & 0177777) !== 0042700 || $named['dev'] !== $parent['dev']
+            || $named['uid'] !== $euid || $named['gid'] !== $account['gid'] || realpath($staging) !== $staging) {
+            throw new RuntimeException('json_storage_native_group_unavailable');
+        }
+        $handle = @fopen($staging, 'r');
+        $opened = $handle ? fstat($handle) : false;
+        if (!$opened || $opened['dev'] !== $named['dev'] || $opened['ino'] !== $named['ino']
+            || $opened['mode'] !== $named['mode'] || $opened['uid'] !== $euid || $opened['gid'] !== $account['gid']) {
+            if ($handle) { fclose($handle); }
+            throw new RuntimeException('json_storage_native_group_unavailable');
+        }
+        return ['directory' => $staging, 'gid' => $account['gid'], 'handle' => $handle];
+    }
+
     public static function transaction(string $path, array $defaults, callable $work, int $maximum = 1048576, bool $requireExisting = true, bool $requireObject = false, bool $allowEmptyUninitialized = false)
     {
         if ($maximum < 2 || $maximum > 64 * 1024 * 1024) { throw new InvalidArgumentException('json_storage_capacity_invalid'); }
@@ -90,6 +114,7 @@ REGEX;
         clearstatcache(true, $lockPath);
         $lock = $open($lockPath, @lstat($lockPath) ? 'r+b' : 'c+b');
         $temporary = null; $temp = null; $temporaryIdentity = null;
+        $statusStaging = null;
         try {
             $verifyLease = static function () use ($lock, $lockPath, $directory, $parent, $safe): void {
                 clearstatcache(true, $lockPath); clearstatcache(true, $directory);
@@ -159,9 +184,16 @@ REGEX;
                     ? "{}\n"
                     : json_encode($next, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
                 if (strlen($bytes) > $maximum) { throw new RuntimeException('json_storage_capacity'); }
-                $temporary = $directory . '/.' . basename($path) . '.' . bin2hex(random_bytes(12)) . '.tmp';
+                $statusStaging = self::nativeStatusStaging($path, $directory, $parent, $euid);
+                $temporaryDirectory = $statusStaging['directory'] ?? $directory;
+                $temporary = $temporaryDirectory . '/.' . basename($path) . '.' . bin2hex(random_bytes(12)) . '.tmp';
                 $temp = $open($temporary, 'x+b');
                 $temporaryIdentity = fstat($temp);
+                if ($statusStaging && (!$temporaryIdentity || $temporaryIdentity['dev'] !== $parent['dev']
+                    || $temporaryIdentity['uid'] !== $euid || $temporaryIdentity['gid'] !== $statusStaging['gid']
+                    || ($temporaryIdentity['mode'] & 07777) !== 0640)) {
+                    throw new RuntimeException('json_storage_native_group_unavailable');
+                }
                 self::writeAll($temp, $bytes, 'json_storage_write_failed');
                 if (!fflush($temp) || !fsync($temp)) {
                     throw new RuntimeException('json_storage_write_failed');
@@ -188,6 +220,7 @@ REGEX;
                     throw new RuntimeException('json_storage_commit_uncertain');
                 }
                 $temporary = null;
+                if ($statusStaging && !fsync($statusStaging['handle'])) { throw new RuntimeException('json_storage_commit_uncertain'); }
             }
             $directoryHandle = @fopen($directory, 'r');
             try {
@@ -203,6 +236,7 @@ REGEX;
             }
             return $result;
         } finally {
+            if ($statusStaging !== null) { fclose($statusStaging['handle']); }
             if (is_resource($temp)) { fclose($temp); }
             if ($temporary !== null && is_array($temporaryIdentity)) {
                 clearstatcache(true, $temporary); $current = @lstat($temporary);

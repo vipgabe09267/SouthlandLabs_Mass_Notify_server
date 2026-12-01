@@ -4,6 +4,7 @@
 import argparse
 import base64
 import contextlib
+import errno
 import fcntl
 import json
 import math
@@ -12,6 +13,7 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import struct
 import sys
 import time
 
@@ -228,7 +230,81 @@ def encode_config(settings, keyring_path=None):
     return encode_with_keyring(settings, read_keyring(keyring_path))
 
 
-def _atomic_write(path, raw, uid, gid):
+def _backup_reader(gid):
+    # The deployed keyring belongs to the configured PBX service group. Never
+    # grant a named principal on behalf of another caller or an unrelated group.
+    if gid <= 0:
+        return None
+    account = pwd.getpwnam("asterisk")
+    return account.pw_uid if account.pw_uid > 0 and account.pw_gid == gid else None
+
+
+def _backup_access(fd, reader, *, directory=False, install=False, new_file=False):
+    """Grant the existing service identity its normal rights after FreePBX drops only its UID."""
+    if reader is None:
+        return False
+    attr = "system.posix_acl_access"
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP)
+    try:
+        previous = os.getxattr(fd, attr)
+    except OSError as exc:
+        if exc.errno in unsupported:
+            return False
+        if exc.errno != errno.ENODATA:
+            raise
+        previous = None
+
+    # Linux POSIX ACL xattr ABI. Group and named user get the same rights.
+    # The mask may have been narrowed by an administrator's chmod to 0600.
+    permission = 5 if directory else 4
+    owner = 7 if directory else 6
+    undefined = 0xffffffff
+    def encode(owner_mode, mask):
+        entries = ((1, owner_mode, undefined), (2, permission, reader), (4, permission, undefined),
+                   (16, mask, undefined), (32, 0, undefined))
+        return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *item) for item in entries)
+
+    info = os.fstat(fd)
+    current = stat.S_IMODE(info.st_mode)
+    if (info.st_uid != 0 or (directory and (not stat.S_ISDIR(info.st_mode) or current & 0o022))
+            or (not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or current & 0o7027))):
+        raise ConfigCryptoError("The protected backup key access metadata is unsafe.")
+    if new_file and (info.st_size or current & 0o077):
+        raise ConfigCryptoError("The newly staged encryption key must start empty and private.")
+    desired = encode(owner, permission)
+    if previous is not None and not new_file and previous != encode((current >> 6) & 7, (current >> 3) & 7):
+        raise ConfigCryptoError("Review the existing access list on the root-controlled encryption key or its directory. Local access was preserved.")
+    if not install or previous == desired:
+        return previous == desired
+    try:
+        os.setxattr(fd, attr, desired, os.XATTR_CREATE if previous is None else os.XATTR_REPLACE)
+    except OSError as exc:
+        if exc.errno in unsupported and previous is None:
+            return False
+        raise
+    if os.getxattr(fd, attr) != desired:
+        raise ConfigCryptoError("The filesystem did not retain the required access list on the protected key.")
+    os.fsync(fd)
+    return True
+
+
+def _repair_key_access(fd, gid, reader, *, directory=False):
+    before = os.fstat(fd)
+    mode = 0o750 if directory else 0o640
+    _backup_access(fd, reader, directory=directory)
+    if before.st_gid != gid:
+        os.fchown(fd, 0, gid)
+    # Installing an ACL sets its effective group mask atomically. On a
+    # group-only filesystem the ordinary mode supplies the same group rights.
+    ready = _backup_access(fd, reader, directory=directory, install=True)
+    if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+        os.fchmod(fd, mode)
+    if before.st_gid != gid or stat.S_IMODE(before.st_mode) != mode:
+        os.fsync(fd)
+    return ready
+
+
+def _atomic_write(path, raw, uid, gid, *, key_reader=None):
     with _parent(path) as (parent, name):
         try:
             previous = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -240,6 +316,10 @@ def _atomic_write(path, raw, uid, gid):
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         try:
             os.fchown(descriptor, uid, gid)
+            # The exclusively created file is empty and mode 0600. Set its
+            # exact access before making any inherited ACL effective or writing keys.
+            if key_reader is not None:
+                _backup_access(descriptor, key_reader, install=True, new_file=True)
             os.fchmod(descriptor, 0o640)
             with os.fdopen(os.dup(descriptor), "wb") as stream:
                 stream.write(raw)
@@ -269,6 +349,7 @@ def initialize_keyring(path, gid, now=None):
     path = Path(path)
     now = int(time.time()) if now is None else now
     parent = path.parent
+    reader = _backup_reader(gid)
     with _parent(parent, root_controlled=True) as (ancestor, name):
         try:
             os.mkdir(name, 0o750, dir_fd=ancestor)
@@ -280,10 +361,7 @@ def initialize_keyring(path, gid, now=None):
         metadata = os.fstat(directory)
         if metadata.st_uid != 0 or metadata.st_mode & 0o022:
             raise ConfigCryptoError("The encryption key directory is not protected against unauthorized writes.")
-        if metadata.st_gid != gid or stat.S_IMODE(metadata.st_mode) != 0o750:
-            os.fchown(directory, 0, gid)
-            os.fchmod(directory, 0o750)
-            os.fsync(directory)
+        _backup_access(directory, reader, directory=True)
     with _lock(parent / "config-keyring.lock", 0, gid):
         try:
             ring = read_keyring(path)
@@ -292,7 +370,7 @@ def initialize_keyring(path, gid, now=None):
                 raise
             key_id, key = _new_key(now)
             ring = {"format": KEYRING_FORMAT, "active": key_id, "keys": {key_id: key}}
-            _atomic_write(path, (json.dumps(ring, separators=(",", ":")) + "\n").encode("ascii"), 0, gid)
+            _atomic_write(path, (json.dumps(ring, separators=(",", ":")) + "\n").encode("ascii"), 0, gid, key_reader=reader)
         # Correct private root-only permissions without replacing existing keys.
         # Validation above must succeed before a repair grants runtime read access.
         with _parent(path, root_controlled=True) as (directory, name):
@@ -303,10 +381,15 @@ def initialize_keyring(path, gid, now=None):
                 if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0 or opened.st_nlink != 1
                         or opened.st_mode & 0o027 or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
                     raise ConfigCryptoError("The protected encryption key file changed during permission repair.")
-                if opened.st_gid != gid or stat.S_IMODE(opened.st_mode) != 0o640:
-                    os.fchown(descriptor, 0, gid)
-                    os.fchmod(descriptor, 0o640)
-                    os.fsync(descriptor)
+                current_parent = os.fstat(directory)
+                if (current_parent.st_dev, current_parent.st_ino) != (metadata.st_dev, metadata.st_ino):
+                    raise ConfigCryptoError("The encryption key directory changed during permission repair.")
+                file_ready = _repair_key_access(descriptor, gid, reader)
+                directory_ready = _repair_key_access(directory, gid, reader, directory=True)
+                if reader is not None and not (file_ready and directory_ready):
+                    print("This filesystem uses group-only key access. Start native FreePBX backups "
+                          "with the asterisk user's normal primary group (runuser -u asterisk -- fwconsole backup).",
+                          file=sys.stderr)
             finally:
                 os.close(descriptor)
         return ring
@@ -378,7 +461,8 @@ def maintain(data, keyring_path, uid, gid, *, rotate=False, now=None):
             key_id, key = _new_key(now)
             ring["keys"][key_id] = key
             ring["active"] = key_id
-            _atomic_write(keyring_path, (json.dumps(ring, separators=(",", ":")) + "\n").encode("ascii"), 0, gid)
+            _atomic_write(keyring_path, (json.dumps(ring, separators=(",", ":")) + "\n").encode("ascii"),
+                          0, gid, key_reader=_backup_reader(gid))
             rotated = True
         candidates = [data / name for name in ("mass-notifications.config", "mass-notifications.pending.config",
                       "mass-notifications-settings.json", "mass-notifications-settings.pending.json")]

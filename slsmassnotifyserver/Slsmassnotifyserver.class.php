@@ -65,6 +65,9 @@ final class SlsConfigurationWriteException extends \RuntimeException
 	public function settingsWereReplaced() { return $this->replaced; }
 }
 
+/** Native module data was readable but one of the required menu entries was missing or misplaced. */
+final class SlsFrameworkMenuDataException extends \UnexpectedValueException {}
+
 #[\AllowDynamicProperties]
 class Slsmassnotifyserver implements \BMO
 {
@@ -97,7 +100,7 @@ class Slsmassnotifyserver implements \BMO
 	use SlsEnterpriseCluster;
 	use SlsEnterpriseLabs;
 	use SlsEnterpriseIntegrations;
-	const MODULE_VERSION = '0.2.0-beta';
+	const MODULE_VERSION = '0.2.1-beta';
 	const INCIDENT_JOB_CONTRACT = 1;
 	const EVENTS_LOG = '/var/log/sls_mass_notify_events.jsonl';
 	const LEGACY_EVENTS_LOG = '/var/log/nws_weather_alert_events.jsonl';
@@ -180,6 +183,7 @@ class Slsmassnotifyserver implements \BMO
 
 	/** File fingerprints captured while a request builds a settings update. */
 	private $settingsReadFingerprints = [];
+	private $nativeRestoreStagingDir = null;
 	/** Normalized settings cached for the lifetime of the current PHP request. */
 	private $normalizedSettingsCache = [];
 	/** Random default credentials are generated once per request and copied on return. */
@@ -607,6 +611,67 @@ class Slsmassnotifyserver implements \BMO
 
 	/** Restore a fully validated native FreePBX module snapshot. */
 	public function restoreFreePbxBackupSnapshot(array $manifest, array $files, $backupTmpDir, $transactionId)
+	{
+		$previous = $this->nativeRestoreStagingDir;
+		$this->nativeRestoreStagingDir = $this->nativeRestoreStagingDirectory();
+		try {
+			return $this->restoreValidatedFreePbxBackup($manifest, $files, $backupTmpDir, $transactionId);
+		} finally {
+			$this->nativeRestoreStagingDir = $previous;
+		}
+	}
+
+	/** FreePBX Backup can setuid to asterisk while retaining the invoking process's groups. */
+	private function nativeRestoreStagingDirectory(): ?string
+	{
+		$account = posix_getpwnam('asterisk');
+		if (!is_array($account) || !in_array(posix_geteuid(), [0, $account['uid']], true)) {
+			throw new \RuntimeException(_('Native restore requires the FreePBX service account.'));
+		}
+		if (posix_geteuid() === 0 || posix_getegid() === $account['gid'] || in_array($account['gid'], (array)posix_getgroups(), true)) {
+			return null;
+		}
+		$staging = self::PLUGIN_DATA_DIR . '/.sll-native-restore';
+		$failure = _('Native restore could not establish private staging with the Asterisk service group. Run Repair Installation and retry the restore with the Asterisk service account and its normal groups.');
+		clearstatcache(true);
+		$before = @lstat($staging);
+		if (!is_array($before) || ($before['mode'] & 0177777) !== 0042700
+			|| $before['uid'] !== $account['uid'] || $before['gid'] !== $account['gid'] || realpath($staging) !== $staging) {
+			throw new \RuntimeException($failure);
+		}
+		foreach ([self::PLUGIN_DATA_DIR, self::PLUGIN_DATA_DIR . '/config-backups', self::TONES_DIR] as $parent) {
+			$info = @lstat($parent);
+			if (!is_array($info) || ($info['mode'] & 0170022) !== 0040000 || $info['uid'] !== $account['uid']
+				|| $info['gid'] !== $account['gid'] || $info['dev'] !== $before['dev'] || realpath($parent) !== $parent) {
+				throw new \RuntimeException($failure);
+			}
+		}
+		// Verify actual inheritance before preparing a rollback or publishing a live file.
+		$path = $staging . '/.group-check-' . bin2hex(random_bytes(16));
+		$mask = umask(0077);
+		try { $handle = @fopen($path, 'x+b'); } finally { umask($mask); }
+		if (!$handle) { throw new \RuntimeException($failure); }
+		$opened = fstat($handle);
+		try {
+			clearstatcache(true);
+			$after = @lstat($staging);
+			$named = @lstat($path);
+			if (!is_array($opened) || !is_array($named) || !is_array($after)
+				|| $after['dev'] !== $before['dev'] || $after['ino'] !== $before['ino'] || $after['mode'] !== $before['mode']
+				|| $after['uid'] !== $before['uid'] || $after['gid'] !== $before['gid'] || $named['nlink'] !== 1
+				|| ($opened['mode'] & 0177777) !== 0100600 || $opened['nlink'] !== 1 || $opened['size'] !== 0
+				|| $opened['uid'] !== $account['uid'] || $opened['gid'] !== $account['gid']
+				|| $opened['dev'] !== $before['dev'] || $opened['dev'] !== $named['dev'] || $opened['ino'] !== $named['ino']) {
+				throw new \RuntimeException($failure);
+			}
+		} finally {
+			$this->unlinkNamedFileIfIdentity($path, $opened);
+			fclose($handle);
+		}
+		return $staging;
+	}
+
+	private function restoreValidatedFreePbxBackup(array $manifest, array $files, $backupTmpDir, $transactionId)
 	{
 		if (is_link(self::PLUGIN_DATA_DIR) || is_link(self::TONES_DIR)) {
 			throw new \RuntimeException(_('The protected restore directories must not be symbolic links.'));
@@ -2091,15 +2156,16 @@ class Slsmassnotifyserver implements \BMO
 		catch (\DomainException $error) { return ['success' => false, 'message' => $error->getMessage(), 'errors' => []]; }
 		try { $settings['announcement_sms'] = $this->readAnnouncementSmsForm($input, $settings['announcement_sms'] ?? $this->defaultAnnouncementSms()); }
 		catch (\DomainException $error) { return ['success' => false, 'message' => $error->getMessage(), 'errors' => []]; }
-		$desktopClientInput = $input['desktop_clients'] ?? $settings['desktop_clients'] ?? [];
-		if (!empty($input['desktop_clients_json'])) {
+		$desktopForm = !empty($input['sls_general_form_present']) || !empty($input['desktop_clients_present']);
+		$desktopClientInput = $input['desktop_clients'] ?? ($desktopForm ? [] : ($settings['desktop_clients'] ?? []));
+		if (($input['desktop_clients_json'] ?? '') !== '') {
 			$clientJson = $input['desktop_clients_json'];
 			$decodedClients = is_string($clientJson) && strlen($clientJson) <= 1024 * 1024 ? json_decode($clientJson, true, 16) : null;
-			if (!is_array($decodedClients) || !array_is_list($decodedClients) || count($decodedClients) > 1000) {
+			if (!is_array($decodedClients) || !str_starts_with(ltrim($clientJson), '[') || !array_is_list($decodedClients) || count($decodedClients) > 1000) {
 				return ['success' => false, 'message' => _('Desktop client data is invalid or exceeds the 1000-client limit. Reload the page before saving.'), 'errors' => []];
 			}
 			$desktopClientInput = $decodedClients;
-		} elseif (!empty($input['desktop_clients_present']) && empty($input['desktop_clients_complete'])) {
+		} elseif ($desktopForm && empty($input['desktop_clients_complete'])) {
 			return ['success' => false, 'message' => _('The server received an incomplete desktop client form. Enable JavaScript and reload the page; no clients were changed.'), 'errors' => []];
 		}
 		$existingClientIds = [];
@@ -2111,6 +2177,31 @@ class Slsmassnotifyserver implements \BMO
 				$existingClientIds[$existingId] = (string)($existingClient['client_id'] ?? '');
 				$existingClientUsernames[$existingId] = $this->normalizeDesktopUsername($existingClient['username'] ?? '');
 				$existingClientSecrets[$existingId] = (string)($existingClient['password_enc'] ?? '');
+			}
+		}
+		if ($desktopForm) {
+			// A stale or partial form must not implicitly revoke a different desktop.
+			$deletions = $input['desktop_clients_deleted'] ?? '[]';
+			$deletions = is_string($deletions) && strlen($deletions) <= 70000 ? json_decode($deletions, false, 3) : null;
+			$remainingIds = $existingClientIds;
+			if (!is_array($deletions) || count($deletions) > 1000 || !is_array($desktopClientInput)) {
+				return ['success'=>false,'message'=>_('The desktop client list is incomplete. Reload General Settings and try again.'),'errors'=>[]];
+			}
+			foreach ($deletions as $id) {
+				if (!is_string($id) || !isset($remainingIds[$id])) {
+					return ['success'=>false,'message'=>_('A desktop selected for deletion has changed. Reload the client list and confirm the deletion again.'),'errors'=>[]];
+				}
+				unset($remainingIds[$id]);
+			}
+			foreach ($desktopClientInput as $row) {
+				$id = is_array($row) ? ($row['id'] ?? '') : null;
+				if (!is_string($id) || ($id !== '' && !isset($remainingIds[$id]))) {
+					return ['success'=>false,'message'=>_('The desktop client list has changed. Reload General Settings and review the clients before saving.'),'errors'=>[]];
+				}
+				unset($remainingIds[$id]);
+			}
+			if ($remainingIds) {
+				return ['success'=>false,'message'=>_('A saved desktop was omitted without confirming its deletion. Reload General Settings and review the clients before saving.'),'errors'=>[]];
 			}
 		}
 		foreach ((array)$desktopClientInput as $index => $desktopClient) {
@@ -4916,7 +5007,12 @@ class Slsmassnotifyserver implements \BMO
 		if ($existing !== false && !$safeExisting($existing)) {
 			throw new \RuntimeException(_('The protected runtime destination is not a safe private regular file.'));
 		}
-		$temporary = $path . '.tmp.' . bin2hex(random_bytes(16));
+		$temporaryDirectory = $directory;
+		if (($this->nativeRestoreStagingDir ?? null) !== null
+			&& in_array($directory, [self::PLUGIN_DATA_DIR, self::PLUGIN_DATA_DIR . '/config-backups'], true)) {
+			$temporaryDirectory = $this->nativeRestoreStagingDir;
+		}
+		$temporary = $temporaryDirectory . '/' . basename($path) . '.tmp.' . bin2hex(random_bytes(16));
 		$mask = umask(0077);
 		try { $handle = @fopen($temporary, 'x+b'); }
 		finally { umask($mask); }
@@ -4977,6 +5073,7 @@ class Slsmassnotifyserver implements \BMO
 					throw new \RuntimeException(_('The protected runtime directory could not be synchronized.'));
 				}
 			} finally { fclose($directoryHandle); }
+			if ($temporaryDirectory !== $directory) { $this->syncNativeDirectory($temporaryDirectory); }
 			return true;
 		} finally {
 			fclose($handle);
@@ -6157,13 +6254,17 @@ class Slsmassnotifyserver implements \BMO
 		if ($desktopLimit === false || $phoneLimit === false) {
 			return ['success'=>false,'message'=>_('The saved desktop or phone capacity is invalid. Review General Settings before exporting its installation profile.')];
 		}
+		$publicHost = $settings['public_pbx_host'] ?? '';
+		if (!is_string($publicHost) || strlen($publicHost)>253 || !preg_match('/^[A-Za-z0-9.-]*$/D',$publicHost)) {
+			return ['success'=>false,'message'=>_('Review the saved Public PBX Host before exporting the installation profile.')];
+		}
 		$helper=self::RUNTIME_DIR . '/sls_install_doctor.py';
 		$meta=@lstat($helper);
 		if (!$meta || ($meta['mode'] & 0170000) !== 0100000 || $meta['uid'] !== 0 || ($meta['mode'] & 0022) || $meta['nlink'] !== 1) {
 			return ['success'=>false,'message'=>_('The protected installation doctor is unavailable. Install the complete signed candidate or use its read-only CLI doctor before upgrading.')];
 		}
 		$environment=['PATH'=>'/usr/sbin:/usr/bin:/sbin:/bin','LANG'=>'C.UTF-8','LC_ALL'=>'C.UTF-8'];
-		$process=@proc_open(['/usr/bin/timeout','--kill-after=1','10','/usr/bin/python3','-I',$helper,'--json','--desktop-limit',(string)$desktopLimit,'--phone-limit',(string)$phoneLimit],
+		$process=@proc_open(['/usr/bin/timeout','--kill-after=1','10','/usr/bin/python3','-I',$helper,'--json','--desktop-limit',(string)$desktopLimit,'--phone-limit',(string)$phoneLimit,'--public-host',$publicHost],
 			[0=>['file','/dev/null','r'],1=>['pipe','w'],2=>['file','/dev/null','w']],$pipes,null,$environment,['bypass_shell'=>true]);
 		if (!is_resource($process)) { return ['success'=>false,'message'=>_('The installation doctor could not start. Check PHP process execution permissions.')]; }
 		$raw=stream_get_contents($pipes[1],131073);fclose($pipes[1]);$code=proc_close($process);
@@ -8752,6 +8853,8 @@ def secure_directory(directory_fd, relative=''):
             raise RuntimeError('runtime entry has unexpected ownership')
         if stat.S_ISLNK(metadata.st_mode):
             raise RuntimeError('runtime tree contains a symbolic link: ' + repr(child_relative)[:220])
+        if profile == 'data' and child_relative == '.sll-native-restore' and not stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError('native restore staging must be a directory')
         if profile == 'data' and child_relative == 'piper/venv':
             # The compatibility venv is deliberately root-owned and contains a
             # root-owned wrapper link into the executable runtime. Web/Asterisk
@@ -8768,6 +8871,11 @@ def secure_directory(directory_fd, relative=''):
                 approved_entry(verified, metadata)
                 if not stat.S_ISDIR(verified.st_mode):
                     raise RuntimeError('runtime directory changed type')
+                if profile == 'data' and child_relative == '.sll-native-restore':
+                    if (verified.st_uid != account.pw_uid or verified.st_gid != account.pw_gid
+                            or stat.S_IMODE(verified.st_mode) != 0o2700 or verified.st_dev != os.fstat(directory_fd).st_dev):
+                        raise RuntimeError('invalid private native restore directory; run Repair Installation')
+                    continue
                 secure_directory(child_fd, child_relative)
                 os.fchown(child_fd, account.pw_uid, account.pw_gid)
                 os.fchmod(child_fd, directory_mode(child_relative))
@@ -9322,9 +9430,7 @@ PY;
 	{
 		\SLS\MassNotify\RuntimeState::running($settings);
 		$settings = $this->migrateConfigCompatibility($settings);
-		if (($settings['desktop_minimum_version'] ?? '') === '') {
-			$settings['desktop_minimum_version'] = \SLS\MassNotify\DesktopFleet::DEFAULT_MINIMUM;
-		}
+		$settings['desktop_minimum_version'] = \SLS\MassNotify\DesktopFleet::effectiveMinimum($settings['desktop_minimum_version'] ?? '');
 		$hasSystemNotificationEmails = array_key_exists('system_notification_emails', $settings);
 		$legacyLiveEmailRecipients = $this->normalizeEmailRecipientList($settings['_legacy_live_email_recipients'] ?? []);
 		if (!$hasSystemNotificationEmails) {
@@ -11774,6 +11880,7 @@ executables = {
     'sls_phone_inventory.py',
     'sls_install_doctor.py',
     'sls_web_readiness.py',
+    'sls_apache_probe_inventory.py',
     'sls_update_status.py',
     'sls_atomic_json.php',
     'sls_atomic_json.py',
@@ -12680,7 +12787,7 @@ PY;
 		$items = $info[$module]['items'] ?? [];
 		foreach ([$module, $module . '_operations', $module . '_other', $module . '_nws'] as $page) {
 			if (($items[$page]['category'] ?? null) !== 'Mass Notify') {
-				throw new \RuntimeException(_('FreePBX has not registered the Mass Notify navigation entries.'));
+				throw new SlsFrameworkMenuDataException(_('FreePBX has not registered the Mass Notify navigation entries.'));
 			}
 		}
 	}
@@ -15479,6 +15586,7 @@ PY;
 			throw new \RuntimeException(_('A protected restored file could not be verified after activation.'));
 		}
 		$this->syncNativeDirectory(dirname($destination));
+		if (dirname($source) !== dirname($destination)) { $this->syncNativeDirectory(dirname($source)); }
 	}
 
 	private function activateAsteriskAudioFile($source, $destination)
@@ -15668,7 +15776,8 @@ PY;
 		$tempRoot = rtrim((string)sys_get_temp_dir(), DIRECTORY_SEPARATOR);
 		$pluginRoot = rtrim(self::PLUGIN_DATA_DIR, DIRECTORY_SEPARATOR);
 		$approved = ($parent === $tempRoot && preg_match('/^(?:slsmassnotify-backup-|slsmassnotify-rollback-)[A-Za-z0-9._-]+$/D', $base))
-			|| ($parent === $pluginRoot && preg_match('/^\.freepbx-restore-stage-[A-Za-z0-9._-]+$/D', $base));
+			|| (in_array($parent, [$pluginRoot, $pluginRoot . '/.sll-native-restore'], true)
+				&& preg_match('/^\.freepbx-restore-stage-[A-Za-z0-9._-]+$/D', $base));
 		if ($path === '' || !$approved || !is_dir($parent) || is_link($parent) || realpath($parent) !== $parent) {
 			return;
 		}
@@ -16180,12 +16289,14 @@ PY;
 			$this->validateNativeScheduleLedger((string)$scheduleRaw);
 		}
 		$transactionId = $this->normalizeNativeBackupTransactionId($transactionId);
-		$stageRoot = self::PLUGIN_DATA_DIR . '/.freepbx-restore-stage-' . $transactionId . '-' . bin2hex(random_bytes(16));
+		$stageRoot = ($this->nativeRestoreStagingDir ?? self::PLUGIN_DATA_DIR) . '/.freepbx-restore-stage-' . $transactionId . '-' . bin2hex(random_bytes(16));
 		$rollbackRoot = rtrim(sys_get_temp_dir(), DIRECTORY_SEPARATOR)
 			. DIRECTORY_SEPARATOR . 'slsmassnotify-rollback-' . $transactionId . '-' . bin2hex(random_bytes(16));
-		if (!@mkdir($stageRoot, 0700, true) || is_link($stageRoot) || !@mkdir($rollbackRoot, 0700, true) || is_link($rollbackRoot)) {
+		if (!@mkdir($stageRoot, 0700)) {
+			throw new \RuntimeException(_('Unable to create protected restore staging directories.'));
+		}
+		if (!@mkdir($rollbackRoot, 0700)) {
 			$this->removeNativeBackupDirectory($stageRoot);
-			$this->removeNativeBackupDirectory($rollbackRoot);
 			throw new \RuntimeException(_('Unable to create protected restore staging directories.'));
 		}
 		try {
@@ -16504,7 +16615,9 @@ PY;
 				$failures[] = $destination;
 				continue;
 			}
-			$temporary = dirname($destination) . '/.' . basename($destination) . '.restore-rollback-' . bin2hex(random_bytes(16));
+			$directory = dirname($destination);
+			$temporaryDirectory = $this->nativeRestoreStagingDir ?? $directory;
+			$temporary = $temporaryDirectory . '/.' . basename($destination) . '.restore-rollback-' . bin2hex(random_bytes(16));
 			$temporaryIdentity = null;
 			try {
 				$this->writeNativeSnapshotFile($temporary, $contents, 0600);
@@ -16520,7 +16633,8 @@ PY;
 					|| !@rename($temporary, $destination)) {
 					throw new \RuntimeException(_('A protected rollback file could not be activated.'));
 				}
-				$this->syncNativeDirectory(dirname($destination));
+				$this->syncNativeDirectory($directory);
+				if ($temporaryDirectory !== $directory) { $this->syncNativeDirectory($temporaryDirectory); }
 			} catch (\Throwable $error) {
 				$this->unlinkNamedFileIfIdentity($temporary, $temporaryIdentity);
 				$failures[] = $destination;
@@ -16696,6 +16810,7 @@ PY;
 			self::RUNTIME_DIR . '/sls_desktop_feed_cache.py' => true,
 			self::RUNTIME_DIR . '/sls_php_security.py' => true,
 			self::RUNTIME_DIR . '/sls_web_readiness.py' => true,
+			self::RUNTIME_DIR . '/sls_apache_probe_inventory.py' => true,
 			self::RUNTIME_DIR . '/sls_bounded_stream.py' => true,
 			self::RUNTIME_DIR . '/sls_phone_admission.py' => true,
 			self::RUNTIME_DIR . '/sls_voicemail.py' => true,
@@ -16832,6 +16947,7 @@ PY;
             __DIR__.'/bin/sls_mass_notify/sls_desktop_feed_cache.py'=>self::RUNTIME_DIR.'/sls_desktop_feed_cache.py',
 			__DIR__ . '/bin/sls_mass_notify/sls_php_security.py' => self::RUNTIME_DIR . '/sls_php_security.py',
 			__DIR__ . '/bin/sls_mass_notify/sls_web_readiness.py' => self::RUNTIME_DIR . '/sls_web_readiness.py',
+			__DIR__ . '/bin/sls_mass_notify/sls_apache_probe_inventory.py' => self::RUNTIME_DIR . '/sls_apache_probe_inventory.py',
 			__DIR__ . '/bin/sls_mass_notify/sls_bounded_stream.py' => self::RUNTIME_DIR . '/sls_bounded_stream.py',
 			__DIR__ . '/bin/sls_mass_notify/sls_phone_admission.py' => self::RUNTIME_DIR . '/sls_phone_admission.py',
 			__DIR__ . '/bin/sls_mass_notify/sls_voicemail.py' => self::RUNTIME_DIR . '/sls_voicemail.py',
@@ -17263,32 +17379,12 @@ PY;
 				throw new \RuntimeException(_('Post-restore repair verification found an invalid runtime, scheduler, or Apache integration.'));
 			}
 		}
-		$probeHost = strtolower(trim((string)($settings['public_pbx_host'] ?? '')));
-		$apiChecks = [
-			'/api/sipnotify/desktop' => ['401', '429'],
-			'/api/sipnotify/desktop/stream' => ['401', '429'],
-			'/api/sls-mass-notify/' => ['401', '403', '405', '429'],
-			'/api/sls-mass-notify/sms-callback.php' => ['405'],
-		];
-		foreach ($apiChecks as $path => $allowedCodes) {
-			$targets = SlsLocalWebProbe::targets($probeHost);
-			$probeDeadline = microtime(true) + 25;
+		$apiChecks = ['/api/sipnotify/desktop', '/api/sipnotify/desktop/stream',
+			'/api/sls-mass-notify/', '/api/sls-mass-notify/sms-callback.php'];
+		foreach ($apiChecks as $path) {
 			$accepted = false;
-			foreach ($targets as $target) {
-				$remainingSeconds = (int)ceil($probeDeadline - microtime(true));
-				if ($remainingSeconds < 1) {
-					break;
-				}
-				$curlCommand = '/usr/bin/curl -ksS --noproxy ' . escapeshellarg('*')
-					. ' --connect-timeout 5 --max-time ' . min(15, $remainingSeconds) . ' -o /dev/null -w ' . escapeshellarg('%{http_code}');
-				if ($target['resolve'] !== '') {
-					$curlCommand .= ' --resolve ' . escapeshellarg($target['resolve']);
-				}
-				$probeOutput = [];
-				$probeStatus = 1;
-				@exec($curlCommand . ' ' . escapeshellarg($target['url'] . $path) . ' 2>/dev/null', $probeOutput, $probeStatus);
-				$probeCode = trim(implode('', $probeOutput));
-				if ($probeStatus === 0 && in_array($probeCode, $allowedCodes, true)) {
+			foreach ($this->nativeLocalApiProbeResponses($settings, $path, ['Accept: application/json'], 5) as $response) {
+				if (SlsLocalWebProbe::installerResponseMatches($path,(int)$response['status'],(string)$response['body'],'')) {
 					$accepted = true;
 					break;
 				}
@@ -17369,28 +17465,14 @@ PY;
 		if ($username === '' || $password === '') {
 			throw new \RuntimeException(_('Post-restore verification could not decrypt an enabled Desktop client credential.'));
 		}
-		$desktopVerified = false;
-		foreach ($this->nativeLocalApiProbeResponses(
-			$settings,
-			'/api/sipnotify/desktop/stream?stream_seconds=1',
-			[
-				'Authorization: Basic ' . base64_encode($username . ':' . $password),
-				'Accept: text/event-stream',
-			],
-			8
-		) as $response) {
-			$headers = implode("\n", (array)$response['headers']);
-			$body = (string)$response['body'];
-			if ((int)$response['status'] === 200
-				&& stripos($headers, 'Content-Type: text/event-stream') !== false
-				&& strpos($body, 'event: authenticated') !== false
-				&& strpos($body, '"transport":"live_sse"') !== false) {
-				$desktopVerified = true;
-				break;
-			}
-		}
-		if (!$desktopVerified) {
-			throw new \RuntimeException(_('Post-restore verification could not complete the Desktop live authentication handshake.'));
+		require_once __DIR__.'/DesktopTransportProbe.php';
+		$authorization = 'Authorization: Basic ' . base64_encode($username . ':' . $password);
+		$responses = fn(string $path, string $accept): iterable => $this->nativeLocalApiProbeResponses(
+			$settings, $path, [$authorization, 'Accept: ' . $accept], 8
+		);
+		$transport = SlsDesktopTransportProbe::verify($desktopClient, $responses);
+		if ($transport !== 0 && $transport !== 4) {
+			throw new \RuntimeException(_('Post-restore verification could not authenticate the configured Desktop client over its supported transport.'));
 		}
 	}
 

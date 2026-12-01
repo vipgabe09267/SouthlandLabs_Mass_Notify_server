@@ -5,6 +5,7 @@ These engineering allocations do not certify delivery throughput. Desktop
 transport retains its separate stream limit and requires JSON-poll fallback.
 """
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import math
@@ -343,6 +344,61 @@ def storage_requirements(measured=None, missing_voices=None, allocation_units=No
 
 _FRESH_KIND = 'sll-fresh-release-storage-proof-v1'
 _FRESH_FILE = 'resource-relationship-proof.json'
+# The standalone capacity bootstrap cannot import transaction code before
+# package authentication. The release tests compare these closed vocabularies
+# against the durable transaction writer.
+_JOURNAL_STAGES = {'initialization', 'hardware admission', 'platform validation', 'release download and validation',
+          'publisher and stock approval', 'FreePBX ownership protection',
+          'legacy configuration and runtime permissions', 'authenticated prerequisite validation',
+          'previous phone collector recovery', 'notification worker coordination',
+          'configuration coordination', 'dependency installation', 'timezone validation',
+          'protected runtime preparation', 'module activation', 'runtime integration',
+          'post-install verification', 'interrupted installation recovery'}
+_JOURNAL_INCIDENT_CATEGORIES = frozenset("""
+install_command_failed installer_stage_recording_failed install_recovery_config_conflict resource_admission_failed debian_package_manager_busy
+enterprise_worker_active notification_idle_snapshot_failed
+install_rollback_failed php_security_preflight_failed freepbx_web_preflight_failed
+freepbx_vendor_loader_unavailable freepbx_web_response_not_identified freepbx_web_response_oversized
+freepbx_web_probe_timeout freepbx_web_probe_unavailable freepbx_web_http_500 freepbx_web_http_503
+legacy_permission_recovery_failed previous_collector_recovery_failed worker_coordination_failed
+protected_config_validation_failed update_script_syntax_error install_commit_requires_review
+active_config_integrity_failed pending_config_integrity_failed runtime_signature_failed
+served_php_verification_failed worker_health_failed voice_verification_failed
+pbx_web_verification_failed module_integration_failed timezone_verification_failed
+retained_history_verification_failed protected_runtime_verification_failed
+module_payload_failed factory_defaults_failed dashboard_integration_failed
+framework_menu_failed module_registry_failed backup_enrollment_failed
+asterisk_capability_failed dialplan_verification_failed spool_verification_failed
+recording_verification_failed apache_integration_failed piper_runtime_failed
+runtime_files_failed media_delivery_failed ami_health_failed collector_health_failed
+endpoint_routes_failed api_authentication_failed desktop_rate_storage_unavailable scheduler_health_failed
+runtime_script_failed native_prerequisite_failed worker_health_record_failed
+apache_inventory_unavailable apache_inventory_invalid apache_no_qualified_route apache_config_reader_unverified
+apache_rewrite_unqualified apache_hostname_mismatch apache_listener_unreachable
+apache_probe_redirected apache_probe_forbidden apache_probe_not_found
+apache_probe_invalid_json apache_probe_identity_mismatch apache_probe_runtime_failed
+apache_probe_version_mismatch apache_probe_timeout apache_probe_conflict
+apache_probe_http_error apache_probe_conflicting_responses apache_probe_invalid_schema apache_probe_response_limit
+""".split())
+_JOURNAL_FIELDS = {'schema','directory','phase','created_at','updated_at','settings','stage','stage_at'}
+
+
+def _terminal_journal_fields(value):
+    allowed = _JOURNAL_FIELDS | {'incident','recovery_incident'}
+    if type(value) is not dict or set(value) - allowed:
+        return False
+    for name in ('incident','recovery_incident'):
+        if name not in value:
+            continue
+        entry = value[name]
+        if (type(entry) is not dict or set(entry) != {'stage','category','exit_code'}
+                or type(entry['stage']) is not str or entry['stage'] not in _JOURNAL_STAGES
+                or type(entry['category']) is not str or entry['category'] not in _JOURNAL_INCIDENT_CATEGORIES
+                or type(entry['exit_code']) is not int or not 1 <= entry['exit_code'] <= 255):
+            return False
+    return True
+
+
 _FRESH_SETTINGS = frozenset(('RECOVERY_DIR', 'INSTALL_BOOTSTRAP_DIR', 'UPGRADE_TRUST_DIR',
     'CONFIG_SNAPSHOT', 'CONFIG_HASH_BEFORE', 'PENDING_CONFIG_STATE', 'PENDING_CONFIG_PATH',
     'PENDING_CONFIG_SNAPSHOT', 'PENDING_CONFIG_HASH', 'MODULE_BACKUP_DIR', 'STAGING_DIR',
@@ -488,8 +544,10 @@ def _fresh_review_binding(review, candidate):
 
 
 def _fresh_journal(value, path, phase):
-    allowed = {'schema','directory','phase','created_at','updated_at','settings','stage','stage_at'}
-    if (not isinstance(value, dict) or set(value) - allowed or type(value.get('schema')) is not int
+    # Only terminal incidents describe a harmless previous diagnostic. An
+    # already failed active/prepared generation cannot issue a capacity proof.
+    fields_ok = _terminal_journal_fields(value) if phase == 'abandoned' else type(value) is dict and not set(value) - _JOURNAL_FIELDS
+    if (not fields_ok or type(value.get('schema')) is not int
             or value['schema'] != 1 or value.get('directory') != str(path) or value.get('phase') != phase
             or type(value.get('created_at')) is not int or type(value.get('updated_at')) is not int
             or not 0 <= value['created_at'] <= value['updated_at'] <= 2**63 - 1):
@@ -504,10 +562,7 @@ def _fresh_journal(value, path, phase):
         if settings[name]: raise ValueError('previous snapshot or mutation')
     if settings['PENDING_CONFIG_STATE'] not in ('', 'absent'): raise ValueError('previous pending configuration')
     if 'stage' in value or 'stage_at' in value:
-        stages = {'initialization','hardware admission','platform validation','release download and validation',
-                  'publisher and stock approval','FreePBX ownership protection','legacy configuration and runtime permissions',
-                  'authenticated prerequisite validation','previous phone collector recovery','notification worker coordination','configuration coordination'}
-        if value.get('stage') not in stages or type(value.get('stage_at')) is not int or not value['created_at'] <= value['stage_at'] <= value['updated_at']:
+        if value.get('stage') not in _JOURNAL_STAGES or type(value.get('stage_at')) is not int or not value['created_at'] <= value['stage_at'] <= value['updated_at']:
             raise ValueError('transaction reached unqualified mutation')
     return settings
 
@@ -780,8 +835,7 @@ def _install_storage_history(prefix, exclude=None):
             os.close(fd)
         raw, _ = _fresh_read(path / 'transaction.json')
         value = _fresh_json(raw)
-        allowed = {'schema', 'directory', 'phase', 'created_at', 'updated_at', 'settings', 'stage', 'stage_at'}
-        if (not isinstance(value, dict) or set(value) - allowed or type(value.get('schema')) is not int
+        if (not _terminal_journal_fields(value) or type(value.get('schema')) is not int
                 or value['schema'] != 1 or value.get('directory') != str(path)
                 or value.get('phase') not in ('abandoned', 'rolled_back')
                 or type(value.get('created_at')) is not int or type(value.get('updated_at')) is not int
@@ -1269,7 +1323,7 @@ def capture_prepared_upgrade_storage_proof(review, candidate_source, native_stat
 
 def _upgrade_current_journal(raw, current, review):
     value = _fresh_json(raw)
-    allowed = {'schema', 'directory', 'phase', 'created_at', 'updated_at', 'settings', 'stage', 'stage_at'}
+    allowed = _JOURNAL_FIELDS
     if (type(value) is not dict or set(value) - allowed or type(value.get('schema')) is not int
             or value['schema'] != 1 or value.get('directory') != str(current) or value.get('phase') != 'prepared'
             or type(value.get('created_at')) is not int or type(value.get('updated_at')) is not int
@@ -2035,37 +2089,62 @@ def probe_compute():
 
 
 def filesystem_types():
-    mounts = []
+    mounts = {}
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         before, after = line.split(' - ', 1)
-        mount = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match.group(1), 8)), before.split()[4])
+        identity = before.split()
+        mount_id = int(identity[0])
         fields = after.split()
-        options = frozenset(before.split()[5].split(',') + fields[2].split(','))
-        mounts.append((mount.rstrip('/') or '/', fields[0], options))
-    return sorted(mounts, key=lambda item: len(item[0]), reverse=True)
+        options = frozenset(identity[5].split(',') + fields[2].split(','))
+        if mount_id in mounts:
+            raise ResourceProbeError('filesystem_topology_changed', 'The mount inventory changed. Retry storage admission after mounts settle.')
+        mounts[mount_id] = (fields[0], options)
+    return mounts
+
+
+@contextmanager
+def mounted_filesystem(path):
+    """Keep the visible mount pinned until its kernel record has been read."""
+    descriptor = os.open(path, os.O_PATH | os.O_CLOEXEC)
+    try:
+        with open(f'/proc/self/fdinfo/{descriptor}', encoding='ascii') as stream:
+            mount_ids = [int(line.split()[1]) for line in stream if line.startswith('mnt_id:')]
+        if len(mount_ids) != 1:
+            raise ResourceProbeError('filesystem_topology_changed', 'The active filesystem could not be identified. Retry storage admission after mounts settle.')
+        yield mount_ids[0], os.fstat(descriptor).st_dev, os.fstatvfs(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def storage_observations(paths):
+    with ExitStack() as descriptors:
+        destinations = []
+        for path in paths:
+            existing = Path(path)
+            while not existing.exists():
+                existing = existing.parent
+            mount_id, device, usage = descriptors.enter_context(mounted_filesystem(existing))
+            destinations.append((path, mount_id, device, usage))
+        mounts = filesystem_types()
+        for path, mount_id, device, usage in destinations:
+            if mount_id not in mounts:
+                raise ResourceProbeError('filesystem_topology_changed', 'A destination mount changed during storage admission. Retry after mounts settle.')
+            kind, options = mounts[mount_id]
+            yield path, device, usage, kind, options
 
 
 def probe_filesystems(free_budgets=None, inode_budgets=None):
     free_budgets = FREE_BUDGETS if free_budgets is None else free_budgets
-    mounts = filesystem_types()
     devices = {}
-    for path in dict.fromkeys((*PERSISTENT_PATHS, *free_budgets)):
-        existing = Path(path)
-        while not existing.exists():
-            existing = existing.parent
-        actual = str(existing.resolve())
-        metadata = existing.stat()
-        usage = os.statvfs(existing)
-        matched = next((entry for entry in mounts if actual == entry[0] or actual.startswith(entry[0].rstrip('/') + '/')), ('', '', frozenset()))
-        kind = matched[1]
-        options = matched[2] if len(matched) > 2 else frozenset()
+    paths = dict.fromkeys((*PERSISTENT_PATHS, *free_budgets))
+    for path, device, usage, kind, options in storage_observations(paths):
         # OverlayFS explicitly mounted volatile does not promise durable upper
         # state. Keep the real filesystem type in diagnostics and reject only
         # the exact option, without assuming every container overlay is unsafe.
         persistent = (path not in ('/tmp', '/var/tmp') and kind not in {'tmpfs', 'ramfs', 'devtmpfs'}
                       and not (kind == 'overlay' and 'volatile' in options))
-        record = devices.setdefault(metadata.st_dev, {
-            'device': str(metadata.st_dev), 'paths': [], 'total_bytes': usage.f_blocks * usage.f_frsize,
+        record = devices.setdefault(device, {
+            'device': str(device), 'paths': [], 'total_bytes': usage.f_blocks * usage.f_frsize,
             'available_bytes': usage.f_bavail * usage.f_frsize, 'required_free_bytes': 0, 'persistent': False,
             'read_only': False, 'inodes_exhausted': False,
             'filesystem_type': kind, 'required_inodes': 0,

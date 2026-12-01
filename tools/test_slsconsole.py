@@ -90,6 +90,16 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.calls,[])
         self.assertEqual(self.read(),self.original)
 
+    def test_doctor_passes_only_a_supplied_display_hostname_to_the_read_only_helper(self):
+        import types,sys
+        seen=[]
+        doctor=types.SimpleNamespace(main=lambda:seen.append(sys.argv[:]) or 0)
+        with patch.object(sys,'argv',['slsconsole','doctor','--json','--public-host','pbx.example.test']), \
+             patch.object(CONSOLE,'protected_file'),patch.object(CONSOLE,'load',return_value=doctor) as loader:
+            self.assertEqual(CONSOLE.main(),0)
+        self.assertEqual(seen[0][1:],['--json','--public-host','pbx.example.test'])
+        loader.assert_called_once_with('sls_install_doctor')
+
     def test_failed_reboot_remains_stopped_and_never_restarts_pbx(self):
         self.failure='restart'
         with self.assertRaisesRegex(RuntimeError,'collector failed'):self.console.execute('reboot')
