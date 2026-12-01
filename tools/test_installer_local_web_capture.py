@@ -74,15 +74,17 @@ class RootRouteCapture(unittest.TestCase):
                 self.assertEqual(self.unnamed_routes(native,base+directive+'\n</VirtualHost>\n','pbx')['api'],[])
 
     def test_per_directory_configuration_matches_the_reviewed_route(self):
-        # A bind mount inside the isolated test namespace replaces the API
-        # directory; unlinking files here cannot change the host.
         with tempfile.TemporaryDirectory(dir='/run',prefix='sls-apache-override-') as tmp:
             root=Path(tmp); root.chmod(0o755)
-            mount=Path('/var/www/html/api/sls-mass-notify')
-            mount.mkdir(parents=True,exist_ok=True)
+            # A fresh Apache host has a document root but no SLL API directory.
+            # Build the entire route in the fixture before exposing it to PHP.
+            api=root/'api'/'sls-mass-notify'
+            api.mkdir(parents=True)
+            api.parent.chmod(0o755); api.chmod(0o755)
+            mount=Path('/var/www/html')
             subprocess.run(['mount','--bind',tmp,str(mount)],check=True)
             try:
-                access=root/'.htaccess'
+                access=api/'.htaccess'
                 access.write_bytes((ROOT/'slsmassnotifyserver/api/sls-mass-notify/.htaccess').read_bytes()); access.chmod(0o644)
                 self.assertTrue(self.unnamed_routes()['api'])
                 access.write_text('DirectoryIndex custom.php')
