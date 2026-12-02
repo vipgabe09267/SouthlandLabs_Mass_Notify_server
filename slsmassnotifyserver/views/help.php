@@ -99,7 +99,7 @@ $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? [])
 
 
 	<details class="sls-help-section"><summary><?php echo _('Installer and recovery'); ?></summary><div class="sls-help-section-body">
-	<p><?php echo _('The 0.2.2-beta development revision improves installer preservation and prerequisite checks. It is not a published release. Installation still requires a publisher-verified package and the documented supported profile.'); ?></p>
+	<p><?php echo _('The 0.2.2-beta development revision supports Apache virtual hosts that preserve the proxy Host header and strip the X-Client-Verify and X-Client-S-DN request headers. It is not a published release. Installation still requires a publisher-verified package and the documented supported profile.'); ?></p>
 	<ul>
 		<li><?php echo _('Official FreePBX full and open-source-only installations use the same supported Asterisk account requirements. Numeric account IDs may differ. A remote console and the actual daemon are checked separately; the installer does not change the running daemon identity.'); ?></li>
 		<li><?php echo _('Installation stops before integration changes when ownership of a mutable native file cannot be preserved by the PBX account. Preserve the reported file and review the supported layout before retrying; do not change ownership broadly to bypass the check.'); ?></li>
