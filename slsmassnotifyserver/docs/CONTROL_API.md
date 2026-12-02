@@ -1,8 +1,8 @@
 # SLL Mass Notify Server Control API
 
-The unpublished 0.2.1-beta installer candidate uses this API contract.
+0.2.2-beta is an unpublished development candidate.
 
-This document describes the published `0.2.0-beta` release. [Release notes](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.0-beta).
+This document describes the published **0.2.1-beta** release. [Release notes](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.1-beta).
 
 The API contract remains additive: notification
 payload schema **1** and desktop SSE protocol **2** are unchanged. Labs features

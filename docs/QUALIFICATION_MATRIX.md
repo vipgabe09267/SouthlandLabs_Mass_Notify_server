@@ -1,5 +1,7 @@
 # Qualification boundaries
 
+0.2.2-beta is an unpublished development candidate.
+
 
 ## 0.2.1-beta
 

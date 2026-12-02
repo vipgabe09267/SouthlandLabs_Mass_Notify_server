@@ -140,6 +140,32 @@ class RootRouteCapture(unittest.TestCase):
         self.assertIn('if ($path === "/admin/config.php")',wrapper)
         self.assertIn('SLS_ADMIN_WEB_ROUTES="$result"',wrapper)
 
+    def test_alias_with_vhost_proxy_and_client_certificate_header_cleanup(self):
+        native = '*:443 pbx (/fixture/admin.conf:1)\n alias admin.example.test'
+        site = ('Listen 443\n<VirtualHost *:443>\nServerName pbx\nServerAlias admin.example.test\n'
+                'SSLEngine on\nDocumentRoot /var/www/html\n')
+        cleanup = 'RequestHeader unset X-Client-Verify\nRequestHeader unset X-Client-S-DN'
+        proxy = 'ProxyPreserveHost On'
+        sanitizer = ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_apache_probe_inventory.py'
+        for directives, count in [
+                ('', 2), (proxy, 2), (cleanup, 2), (proxy+'\n'+cleanup, 2),
+                ('<Location /epm/>\n'+proxy+'\n</Location>', 2),
+                (proxy+'\nProxyPass / http://other.invalid/', 0),
+                (cleanup+'\nRequire all denied', 0),
+                ('RequestHeader unset Authorization', 0),
+                ('RequestHeader unset X-Client-Verify early', 0),
+                ('RequestHeader set X-Client-Verify SUCCESS', 0)]:
+            raw = site + directives + '\n</VirtualHost>'
+            projected = json.loads(subprocess.check_output(
+                ['/usr/bin/python3','-I',str(sanitizer)], text=True,
+                input=native+'\n# In file: /fixture/admin.conf\n'+raw))
+            for config in (raw, projected['config']):
+                with self.subTest(directives=directives, sanitized=config!=raw):
+                    routes = self.unnamed_routes(native, config, 'admin.example.test', '/admin/config.php')
+                    for kind in ('api', 'media'):
+                        self.assertEqual(len(routes[kind]), count)
+                        self.assertTrue(all(row['host']=='admin.example.test' for row in routes[kind]))
+
     def test_admin_static_500_response_preserves_route_authority(self):
         address = '127.0.0.1:50443'
         vhosts = address + ' pbx (/fixture/admin.conf:1)'
@@ -405,11 +431,13 @@ echo json_encode($summary);' "$4"
             settings.write_text(json.dumps({'public_pbx_host':'pbx','operator_access':{'portal_enabled':True}}))
             settings.chmod(0o644)
             native=root/'apache2.conf'
-            modules=('mpm_prefork','authz_core','rewrite','alias','proxy')
+            modules=('mpm_prefork','authz_core','rewrite','alias','proxy','headers')
+            config = fixture['config'].replace('<VirtualHost *:50121>', '<VirtualHost *:50121>\n'
+                'ProxyPreserveHost On\nRequestHeader unset X-Client-Verify\nRequestHeader unset X-Client-S-DN')
             admin_policy = ('\n<Location /admin/config.php>\nProxyErrorOverride On 500\n'
                             'ErrorDocument 500 "Fixed private admin error message."\n</Location>\n')
             native.write_text('ServerRoot '+tmp+'\nErrorLog /dev/null\nPidFile '+tmp+'/pid\n'+''.join(
-                'LoadModule '+name+'_module /usr/lib/apache2/modules/mod_'+name+'.so\n' for name in modules)+fixture['config']+admin_policy)
+                'LoadModule '+name+'_module /usr/lib/apache2/modules/mod_'+name+'.so\n' for name in modules)+config+admin_policy)
             shell=r"""source "$1"
 LOG_FILE="$2/log"; CONFIG_FILE="$2/missing"
 exec {INSTALL_LOG_FD}>>"$LOG_FILE"
@@ -579,7 +607,7 @@ local_web_probe "$3" "$4" '^200$'
             self.assertNotEqual(result.returncode,0); self.assertEqual(result.stdout,'000\n')
             self.assertEqual(len(calls),2)
 
-    def unnamed_routes(self, vhosts=None, config=None, host=None):
+    def unnamed_routes(self, vhosts=None, config=None, host=None, path=None):
         fixture=json.loads((ROOT/'tools/fixtures/freepbx17-manual-unnamed-apache-route.json').read_text())
         tree=ast.parse((ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_privileged_install.py').read_text())
         apache=next(ast.literal_eval(node.value) for node in tree.body
@@ -594,7 +622,7 @@ echo json_encode([
 ],JSON_THROW_ON_ERROR);
 '''
         result=subprocess.run(['/usr/bin/php','-r',php,str(ROOT/'slsmassnotifyserver/LocalWebProbe.php')],
-            input=json.dumps({'host':fixture['public_host'] if host is None else host, 'path':fixture['media_path'],
+            input=json.dumps({'host':fixture['public_host'] if host is None else host, 'path':path or fixture['media_path'],
                               'vhosts':fixture['vhosts'] if vhosts is None else vhosts,
                               'config':(fixture['config'] if config is None else config)+'\n'+apache}),
             capture_output=True,text=True,timeout=5,check=True)

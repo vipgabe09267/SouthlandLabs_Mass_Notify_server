@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "published_version": "0.2.0-beta",
-  "candidate_version": "0.2.1-beta",
+  "published_version": "0.2.1-beta",
+  "candidate_version": "0.2.2-beta",
   "candidate_status": "unpublished",
   "purpose": "Repository documentation state; not publisher trust or authorization to install."
 }

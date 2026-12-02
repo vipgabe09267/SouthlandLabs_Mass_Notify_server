@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2-beta (unpublished)
+
+- Fixed Apache route validation for PBX virtual hosts that preserve the proxy Host header and strip incoming X-Client-Verify and X-Client-S-DN headers.
+
 ## 0.2.1-beta
 
 - Fixed an installer check that rejected Sangoma’s standard form-size rule on custom FreePBX admin ports. The installer now checks the admin route before activating SLL and verifies the running PHP site afterward.

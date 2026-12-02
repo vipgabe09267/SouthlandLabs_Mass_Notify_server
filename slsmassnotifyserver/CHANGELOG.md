@@ -1,22 +1,16 @@
 # Changelog
 
-## 0.2.1-beta — unpublished
+## 0.2.2-beta (unpublished)
 
-The installer recognizes Sangoma’s standard form-size restriction on custom administrative ports. Admin health checks identify SLL to FreePBX themes that require a User-Agent header and report the HTTP status if the admin page returns a server error. They also support a static HTTP 500 error message on the admin page. It checks the proposed Apache routes before activation and verifies the served SLL version and PHP runtime afterward. Failed transactions retain the failing step for support. On hardened PHP installations, the runtime check identifies disabled functions needed to save authentication counters.
+- Fixed Apache route validation for PBX virtual hosts that preserve the proxy Host header and strip incoming X-Client-Verify and X-Client-S-DN headers.
 
-Upgrades can recover a Dashboard or Framework signing operation interrupted on 0.2.0-beta. The installer verifies both signatures, preserves the pending file for review and checks the complete module before continuing.
+## 0.2.1-beta
 
-Framework updates can omit unmodified Git, translation and editor metadata shipped by an earlier vendor package. SLL now recognizes that layout change during installation and stock reconciliation. Customized files still require review. On sites with a reviewed Composer dependency tree, SLL rechecks directory entries before signing so a concurrent package update can be detected even when the filesystem records both operations with the same timestamp.
-
-Native FreePBX backups can read the protected settings when FreePBX starts the job with the Asterisk user but omits its service group. The key remains root-owned. Backups on group-only filesystems include instructions for running the job with its normal service group. Native restore stages new files with the Asterisk group and verifies both ownership and permissions when publishing or rolling back. The repair worker can report progress after native FreePBX ownership maintenance sets the Asterisk runtime directory to mode 0775.
-
-Deleting a desktop client in General Settings now asks for confirmation by name and username. Save General Settings and apply the change to revoke that client’s access.
-
-Installation and native restore now recognize the opening desktop stream on stock FreePBX. When a PHP-FPM pool directs clients to poll, both checks verify the authenticated polling response.
-
-After a power loss, an expired, empty desktop request counter can recover on the next authenticated request. The installer also identifies counter storage failures separately when the desktop API returns HTTP 503.
-
-Desktop readiness now requires app version `1.0.15-beta` or later. An upgrade keeps a higher administrator minimum. Older clients can still receive notifications and appear as **Update required** in Help.
+- Fixed an installer check that rejected Sangoma’s standard form-size rule on custom FreePBX admin ports. The installer now checks the admin route before activating SLL and verifies the running PHP site afterward.
+- Upgrades can recover an interrupted 0.2.0-beta Dashboard or Framework signing operation. A failed install records the step that stopped it.
+- Fixed backup and restore permissions on systems where FreePBX starts the job without the usual Asterisk service group.
+- Desktop client removal now confirms the name and username. Save and apply the change to revoke that enrollment. The installer also verifies authenticated polling on PHP-FPM sites that use it.
+- Desktop readiness checks now require app **1.0.15-beta** or later. Older clients can still receive alerts and appear as **Update required** in Help.
 
 ## 0.2.0-beta
 

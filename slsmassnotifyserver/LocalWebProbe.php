@@ -5,7 +5,7 @@ namespace FreePBX\modules;
 final class SlsLocalWebProbe
 {
 	private const CURRENT_DESKTOP_INDEX_SHA256 = '0a05d9849532131312df40ac5cfb42ca7669b79e04a64303915acfa068b1a750';
-	private const CURRENT_CONTROL_INDEX_SHA256 = 'b732725aa85db432f332d2a54c20681d3d402826ffc58e4965b1c1aeb00757ff';
+	private const CURRENT_CONTROL_INDEX_SHA256 = '63af6e843a9064f8f441f0a5b72c60d1c7ffde863a7d53066532ffeb887c1e09';
 
 	public static function mediaAccess(array $settings, ?iterable $observations = null): array
 	{
@@ -123,7 +123,7 @@ final class SlsLocalWebProbe
 			$wrapper = "<?php\n// Southland Servers Mass Notifications Server by the Southland Servers Group\n"
 				. "require __DIR__ . '/sls-mass-notify/index.php';\n";
 			// Current API dispatcher and signed predecessor indexes needed for recovery.
-			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, 'a49dfb656228bedeea8c36529419c96394214b0d68a8cdab84a1d9f06b4eb512',
+			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, 'b732725aa85db432f332d2a54c20681d3d402826ffc58e4965b1c1aeb00757ff', 'a49dfb656228bedeea8c36529419c96394214b0d68a8cdab84a1d9f06b4eb512',
 				'96f18216454c27c22650b6f8d187ee9a0e97e9b133ea126eb3520d83918b7cde',
 				'41fedcb511ae952bf26d414a38244771c6309486b68e4df72512a1ef6f4bd809',
 				'd68f3ad291af0d4340c3141c447e3488cde313935a185a087500e1e1cca5c9d1',
@@ -571,6 +571,12 @@ final class SlsLocalWebProbe
 				if ($path==='/admin/config.php' && (
 					($name==='proxyerroroverride' && preg_match('/^on[ \t]+500$/iD',$value))
 					|| ($name==='errordocument' && preg_match('/^500[ \t]+(?:default|"[A-Za-z][A-Za-z0-9 .,!?-]{0,255}")$/D',$value))
+				)) { continue; }
+				// These vhost options select no backend and add no client identity.
+				// Relevant proxy mappings and handlers are checked independently.
+				if ($record !== null && !$sections && (
+					($name==='proxypreservehost' && strtolower($value)==='on')
+					|| ($name==='requestheader' && preg_match('/^unset[ \t]+X-Client-(?:Verify|S-DN)$/iD',$value))
 				)) { continue; }
 				if (in_array($name,['fallbackresource','directoryindexredirect','authmerging','accessfilename','action','script','setinputfilter','requestheader','proxypassinterpolateenv','proxypreservehost','proxyerroroverride','vhostalias','virtualdocumentroot','virtualdocumentrootip','substitute','forcetype','order','deny','allow','satisfy'],true)) {
 					if (!(($name==='fallbackresource' && strtolower($value)==='disabled')

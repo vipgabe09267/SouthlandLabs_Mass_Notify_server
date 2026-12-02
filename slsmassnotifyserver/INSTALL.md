@@ -1,6 +1,6 @@
 # Installation Notes
 
-The published release is **0.2.0-beta**. Choose the fresh installation or upgrade command for your PBX. [Installation commands](README.md#install-or-update).
+The published release is **0.2.1-beta**. Choose the fresh installation or upgrade command for your PBX. [Installation commands](README.md#install-or-update).
 
 ## Requirements
 
@@ -21,13 +21,13 @@ Runtime audio also needs free `/tmp` space independently of installer scratch. W
 
 The installer detects these capabilities and installs only missing Debian packages. When the PBX is already complete, it skips both package installation and the package-index refresh.
 
-## 0.2.0-beta installer changes
+## Installer changes
 
 The installer supports the Debian 12 / FreePBX 17 support boundary. Discovery distinguishes native Asterisk server processes from remote consoles and checks the effective PBX Apache route, PHP handler, runtime user and primary group. Mixed mod_php/FPM routes must satisfy both profiles. Actual FPM patch versions are checked before mutation. Unsupported handlers, genuine root-run Asterisk daemons and shared files whose ownership cannot be preserved are reported before activation.
 
 Fresh Framework comparison recognizes only the independently authenticated omitted-tooling layouts for 17.0.33, 17.0.33.1 through 17.0.33.5, and 17.0.34. Present tooling and runtime files still require their approved bytes. A differing `GPG.class.php` needs independent review of that exact version and file; this change does not approve the reporter's unknown file.
 
-When a Framework change is selected in FreePBX Module Admin, v0.2.0-beta displays the tested stock versions on the confirmation page. Compare the proposed version and back up any custom Framework files before updating. For command-line and scheduled updates, see [Framework updates](docs/INSTALLER_OPERATIONS.md#freepbx-framework-updates).
+When a Framework change is selected in FreePBX Module Admin, SLL displays the tested stock versions on the confirmation page. Compare the proposed version and back up any custom Framework files before updating. For command-line and scheduled updates, see [Framework updates](docs/INSTALLER_OPERATIONS.md#freepbx-framework-updates).
 
 Those qualified native layouts can retain `amp_conf/etc/init.d/freepbx.init` in the Framework module tree. The installer accepts only the known file already present with exact bytes from the same authenticated vendor package, a canonical root/native account role, safe nonexecutable permissions and no extended access ACL. Tighter permissions remain valid. It creates no init script and leaves existing reviewed inventories intact; changed files and unsupported metadata still require review.
 
@@ -43,7 +43,7 @@ The profile and integration descriptions below document the released design. Sta
 
 The updater resolves a release tag to its commit, verifies the publisher’s Ed25519 signature on `release-manifest.json`, checks both the installer and TGZ hashes, and hands the already verified local archive to the installer. Each release must publish `release-manifest.json` and `release-manifest.sig` alongside the TGZ. A fresh download still requires trusting the initial installer and its embedded public key. FreePBX’s locally generated module signatures serve a separate purpose.
 
-For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.0-beta.tgz` to `v0.2.0-beta`. Use the matching manifest and signature from the release.
+For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.1-beta.tgz` to `v0.2.1-beta`. Use the matching manifest and signature from the release.
 
 Unsupported nonstandard FreePBX runtime layouts fail early with the required path/capability instead of being rewritten speculatively. A custom-built Asterisk that already provides a required capability is accepted; a missing unmanaged provider requires administrator repair. The installer does not replace custom Asterisk binaries, alter SIP peers, disable device security, or upgrade unrelated installed FreePBX modules.
 
@@ -305,4 +305,4 @@ The supported adapter remains Debian 12, FreePBX 17 and the documented runtime p
 
 ### Version transitions
 
-Use the signed 0.2.0-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
+Use the signed 0.2.1-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).

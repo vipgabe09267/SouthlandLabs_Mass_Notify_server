@@ -166,13 +166,13 @@ if [ -n "${SLS_MASS_NOTIFY_MODULE:-}" ] \
     "SLS_MASS_NOTIFY_MODULE is fixed to the FreePBX raw module name '$MODULE'; refusing an alternate value." >&2
   exit 2
 fi
-INSTALLER_RELEASE_VERSION="0.2.1-beta"
+INSTALLER_RELEASE_VERSION="0.2.2-beta"
 TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz}"
 URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="845ab33c2b1147289d66c6c5242389961479c0b7d460192c3ee3bd98fd5017dc"
+EXPECTED_TGZ_SHA256="9751a55ce12a51a97b014e48916a87a8f3621c35961aa9696aeeea3d8a043af5"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -2308,7 +2308,7 @@ if not marker: raise SystemExit("Native Apache effective route authority is unav
 config=config.partition("\n")[2]
 allowed={"listen","servername","serveralias","documentroot","alias","aliasmatch","scriptalias","redirect","redirectmatch","sslengine","sethandler","addhandler","proxypass","proxypassmatch","balancermember","rewriterule"}
 blocked_values={"action","script","setinputfilter","requestheader","virtualdocumentroot","virtualdocumentrootip","substitute","forcetype","order","allow","deny","satisfy"}
-controlled={"allowoverride":{"all","none"},"directoryindexredirect":{"off"},"fallbackresource":{"disabled"},"authmerging":{"off"},"accessfilename":{".htaccess"},"proxypreservehost":{"off"},"proxypassinterpolateenv":{"off"},"require":{"all granted","all denied","local"}}
+controlled={"allowoverride":{"all","none"},"directoryindexredirect":{"off"},"fallbackresource":{"disabled"},"authmerging":{"off"},"accessfilename":{".htaccess"},"proxypreservehost":{"off","on"},"proxypassinterpolateenv":{"off"},"require":{"all granted","all denied","local"}}
 lines=[]
 pending_conditions=False
 def selector(token):
@@ -2365,6 +2365,9 @@ for line in config.splitlines():
     if name in controlled:
         argument=" ".join(parts[1:]).lower()
         lines.append(name+" "+(argument if argument in controlled[name] else "UNKNOWN"));continue
+    if name=="requestheader" and [word.lower() for word in parts[1:]] in (
+            ["unset","x-client-verify"], ["unset","x-client-s-dn"]):
+        lines.append("requestheader unset "+parts[2].lower());continue
     if name in blocked_values:
         lines.append(name+" UNKNOWN");continue
     if name in {"addtype","removetype"}:
@@ -2456,7 +2459,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '353e0204ae18f6db8d51011660f75fdc057be4fb2e1ff66a5a3231cba54899f5'):
+                        or hashlib.sha256(source).hexdigest() != '865132a79f37fc6d5ada7f3ec416eb3d2ab676874cf8bb5793c29920ade4bd7a'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.

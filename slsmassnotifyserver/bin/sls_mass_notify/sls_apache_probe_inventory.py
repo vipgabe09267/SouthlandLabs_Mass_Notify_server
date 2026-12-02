@@ -9,7 +9,7 @@ if not marker: raise SystemExit("Native Apache effective route authority is unav
 config=config.partition("\n")[2]
 allowed={"listen","servername","serveralias","documentroot","alias","aliasmatch","scriptalias","redirect","redirectmatch","sslengine","sethandler","addhandler","proxypass","proxypassmatch","balancermember","rewriterule"}
 blocked_values={"action","script","setinputfilter","requestheader","virtualdocumentroot","virtualdocumentrootip","substitute","forcetype","order","allow","deny","satisfy"}
-controlled={"allowoverride":{"all","none"},"directoryindexredirect":{"off"},"fallbackresource":{"disabled"},"authmerging":{"off"},"accessfilename":{".htaccess"},"proxypreservehost":{"off"},"proxypassinterpolateenv":{"off"},"require":{"all granted","all denied","local"}}
+controlled={"allowoverride":{"all","none"},"directoryindexredirect":{"off"},"fallbackresource":{"disabled"},"authmerging":{"off"},"accessfilename":{".htaccess"},"proxypreservehost":{"off","on"},"proxypassinterpolateenv":{"off"},"require":{"all granted","all denied","local"}}
 lines=[]
 pending_conditions=False
 def selector(token):
@@ -66,6 +66,9 @@ for line in config.splitlines():
     if name in controlled:
         argument=" ".join(parts[1:]).lower()
         lines.append(name+" "+(argument if argument in controlled[name] else "UNKNOWN"));continue
+    if name=="requestheader" and [word.lower() for word in parts[1:]] in (
+            ["unset","x-client-verify"], ["unset","x-client-s-dn"]):
+        lines.append("requestheader unset "+parts[2].lower());continue
     if name in blocked_values:
         lines.append(name+" UNKNOWN");continue
     if name in {"addtype","removetype"}:
