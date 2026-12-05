@@ -891,7 +891,16 @@ if [ "$integration_drift" -eq 1 ]; then
     integration_ok=0
   elif run_without_maintenance_lock /usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN /usr/sbin/runuser -u asterisk -- \
     /usr/bin/timeout --signal=TERM --kill-after=10 300 /usr/bin/env SLS_MASS_NOTIFY_DEFER_SIGNING=1 \
-    /usr/bin/php -r 'require "/etc/freepbx.conf"; \FreePBX::Create()->Slsmassnotifyserver->repairUpdateSensitiveIntegration(); exit(0);' >&"$LOG_FD" 2>&1; then
+    /usr/bin/php -r '
+$complete = false;
+register_shutdown_function(static function () use (&$complete) {
+    if (!$complete) { exit(1); }
+});
+require "/etc/freepbx.conf";
+if (\FreePBX::Create()->Slsmassnotifyserver->repairUpdateSensitiveIntegration() !== true) { exit(1); }
+$complete = true;
+exit(0);
+' >&"$LOG_FD" 2>&1; then
     # Widget/menu files are web-account data. Do not invoke root FreePBX
     # bootstrap or a global ownership sweep to repair these two UI hooks.
     for module in dashboard framework; do

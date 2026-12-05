@@ -10,7 +10,7 @@ A root-started native backup also preserves group-read access to the operational
 
 After a single-module restore, check the SLL restore status and run Repair Installation from General Settings to finish integration. Confirm the repair completed and the installed health checks passed. A zero exit from the FreePBX single-module command can accompany an error in a module restore handler. A pending restore marker with a preparing state requires recovery review before repair. Keep any recovery paths named by the module. [FreePBX Backup single-module restore handler](https://github.com/FreePBX/backup/blob/release/17.0/Handlers/Restore/Single.php).
 
-The published release is **0.2.1-beta**. Use the signed installer for tag `v0.2.1-beta`. For recovery, retain the failed transaction and the original authenticated assets. [Release downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.0-beta).
+The published release is **0.2.2-beta**. Use the signed installer for tag `v0.2.2-beta`. For recovery, retain the failed transaction and the original authenticated assets. [Release downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta).
 
 The user reports that 0.1.10-beta installed successfully, passed 16 doctor checks and preserved MFA/settings/keys after the administrator explicitly accepted 21 missing history records. This is user-reported, not independent target qualification of the new 0.1.9-beta artifacts. The naming correction retains existing MFA/history behavior. Do not overwrite settings, reset MFA or replace the ledger; preserve the recorded administrator decision with the transaction evidence. L passed 424/424 independent isolated suites with required browser/schema checks and both bounded native cases: fresh 0.1.9 installation and explicit authenticated 0.1.10-to-0.1.9 PHP-FPM/HTTPS correction. Public assets and exact-tag provenance were verified. See [qualification boundaries](QUALIFICATION_MATRIX.md).
 
@@ -210,6 +210,13 @@ permission error or partial read leaves existing entries untouched and stops
 installation with a specific message. Only the exact current-user “no crontab”
 result is treated as an empty initial configuration.
 
+Debian can display a carriage return as the literal text `\r` and a backspace as
+`\b` in `crontab -l`. The installer checks the original bytes when it sees
+either sequence. It preserves CRLF line endings and literal backslashes. A
+backspace or a carriage return embedded within a line stops the update for
+administrator review. If another writer changes the table during preparation,
+wait for that writer to finish and retry using the current table.
+
 ## FreePBX Framework updates
 
 Before approving a Framework change in **Admin → Module Admin**, compare the proposed version with the SLL advisory on the confirmation page. The v0.2.0-beta installer supports FreePBX 17 with Framework 17.0.33 or later. Stock package checks cover 17.0.33, 17.0.33.1 through 17.0.33.5, and 17.0.34. A new package or a customized installation can need independent review. Keep a verified backup of site branding and other Framework changes.
@@ -243,6 +250,14 @@ Redirects and access-controlled routes are reported as limited observations,
 without following redirects or supplying web credentials. They still require
 an administrator's authenticated browser check. Response bodies are bounded
 and excluded from diagnostics and installer logs.
+
+A Dashboard recipient review uses the current FreePBX sign-in. If the PBX returns
+a sign-in or access page, keep the draft tab open to copy your text. Sign in
+to FreePBX in another tab and reopen the
+Dashboard. An administrator can check the account's SLL Mass Notify section
+permission if access is still denied. A failed recipient review has not sent
+the announcement. If the final Send button was already pressed and the result
+is unconfirmed, check Notification Logs and the saved job before submitting again.
 
 The report also includes prerequisites, Apache configuration, requested resource
 allocation and the latest recorded installer phase and stage. Its default probe
@@ -701,7 +716,7 @@ Copied or restored central settings may be owned by root rather than Asterisk, o
 
 The authenticated worker keeper holds the configuration mutex until completion or recovery; it validates the current directory and mutex before and after acquisition. Unsafe files are rejected without blocking on FIFOs or adopting hard links. Active editors have a bounded wait. Failure markers identify publisher approval, legacy permission recovery, previous collector recovery or worker/configuration coordination separately. Review the first specific error in the protected installer log. Successful final verification clears the installation marker; manual permission changes alone do not establish a successful installation.
 
-A managed entry in `/etc/asterisk/freepbx_chown.conf` excludes only `/var/lib/asterisk/SLS_Mass_Notifications_Plugin` from recursive permission normalization. Existing unrelated settings remain intact. Conflicting custom SLL permission directives require administrator review. Managed changes have private recovery evidence; concurrent administrator edits are not silently overwritten.
+The installer excludes the private data directory `/var/lib/asterisk/SLS_Mass_Notifications_Plugin` and the generated-media directory `/var/www/html/sls_mass_notify` from FreePBX’s recursive permission changes in `/etc/asterisk/freepbx_chown.conf`. It restores the generated-media directory to `0755` and existing images to `0644`, then verifies the directory as the Asterisk service account. Both exclusions share a rollback snapshot. Conflicting SLL permission directives or later administrator edits require review.
 
 After recovery, the installer verifies the approved collector service and a fresh authenticated heartbeat before acquiring notification-worker guards. It can start an approved, enabled inactive collector; disabled, masked or custom service states require review. Do not delete a ledger, loosen runtime checks or repeatedly restart FreePBX to bypass a failed readiness check. Preserve the specific diagnostic and installer recovery locations instead.
 

@@ -30,7 +30,7 @@ if not driver or not browser_path or not Path(browser_path).is_file():
     raise SystemExit(1 if os.environ.get('SLS_UI_REQUIRED') == '1' else 0)
 sys.path.insert(0, driver)
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 except ImportError:
     print('SKIPPED optional browser audit: the configured local Python driver is unavailable. No browser checks ran.')
     raise SystemExit(1 if os.environ.get('SLS_UI_REQUIRED') == '1' else 0)
@@ -278,7 +278,8 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         drills=[{'id':cls.drill_id,'name':'Assigned exercise','enabled':True,'template_id':cls.template_id,'due_at':'2027-01-01T00:00:00Z',
                  'objectives':['Observe the test alert'],'status':'launched_unreviewed','can_launch':True,'runs':[run]}]
         cls.plan_id='plan_'+'a'*24;cls.image_id='img_'+'a'*64
-        view={'templates':[{'id':cls.template_id,'name':'Browser template','title':'Fixture notice','message':'Fixture exercise','fields':[],'language_variants':[]}],
+        view={'can_schedule':True,'templates':[{'id':cls.template_id,'name':'Browser template','title':'Notice · {{room}}','message':'Check {{room}}','fields':[{'key':'room','label':'Room'}],
+                            'language_variants':[{'locale':'es','label':'Español','title':'Aviso · {{room}}','message':'Revise {{room}}','reviewed':True,'review_note':'Fixture wording'}]}],
               'incidents':[incident],'enterprise':{'enabled':True,'approvals':[review,expired],'drills':drills,'floorplans':[{'id':cls.plan_id,'name':'Private assigned plan'}],'warnings':[]}}
         (cls.root/'browser-operations.json').write_text(json.dumps(view))
         image=subprocess.check_output(['php','-r','$i=imagecreatetruecolor(2,2);ob_start();imagepng($i);echo base64_encode(ob_get_clean());'],text=True)
@@ -1004,6 +1005,128 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         url=self.browser_url+'/mass-notify/'
         page.goto(url)
         self.assertEqual(page.locator('#sls-operations').count(),1,page.content()[:1500])
+        page.locator('[data-template]').click()
+        page.get_by_label('Room',exact=True).fill('  Lab $&  ')
+        with self.subTest(flow='incident preview preserves literal field text'):
+            self.assertEqual(page.locator('#ops-modal .ops-preview').inner_text(),'Notice · Lab $&\n\nCheck Lab $&')
+        language=page.get_by_label('Reviewed language')
+        with self.subTest(flow='saved language label is visible'):
+            self.assertEqual(language.locator('option[value="es"]').inner_text(),'Español')
+        language.select_option('es')
+        with self.subTest(flow='translated incident preview'):
+            self.assertEqual(page.locator('#ops-modal .ops-preview').inner_text(),'Aviso · Lab $&\n\nRevise Lab $&')
+        page.locator('#ops-modal [data-close]').first.click()
+        # Hold a legitimate preview while the operator edits the message.
+        preview_requests=[]
+        preview_url=url+'?view=operations'
+        preview_receipt={'success':True,'preview':True,'delivery_started':False}
+        approval_receipt={'success':True,'awaiting_approval':True,'delivery_started':False,
+                          'state':'awaiting_approval','review_id':'review_'+'c'*32,
+                          'expires_at':'2099-02-01T08:05:00Z',
+                          'message':'Awaiting approval from two distinct authorized people. No delivery has started.'}
+        page.route(preview_url,lambda route:preview_requests.append(route))
+        try:
+            page.get_by_label('Title',exact=True).fill('Private fixture')
+            message=page.locator('#ops-compose [name="message"]')
+            message.fill('Original wording')
+            page.locator('#ops-compose summary').filter(has_text='Phone extensions').click()
+            page.locator('[data-channel="extensions"]').first.check()
+            review_button=page.get_by_role('button',name='Review recipients')
+            review_button.click()
+            message.fill('Revised wording')
+            self.assertEqual(len(preview_requests),1)
+            preview_requests.pop().fulfill(json=preview_receipt)
+            expect(review_button).to_be_enabled()
+            expect(message).to_be_focused()
+            with self.subTest(flow='obsolete preview cannot enable submission'):
+                self.assertTrue(page.locator('#ops-preview').is_hidden())
+                self.assertTrue(page.locator('#ops-submit').is_disabled())
+            review_button.focus()
+            page.keyboard.press('Enter')
+            expect(review_button).to_be_disabled()
+            page.keyboard.press('Enter')
+            self.assertEqual(len(preview_requests),1)
+            preview_requests.pop().fulfill(json=preview_receipt)
+            page.locator('#ops-preview').filter(has_text='Revised wording').wait_for()
+            with self.subTest(flow='keyboard focus stays on Review'):
+                expect(review_button).to_be_focused(timeout=1000)
+            with self.subTest(flow='polite status includes selected count'):
+                status=page.locator('#ops-compose-status[role="status"][aria-live="polite"]')
+                self.assertIn('1 destination selected',status.inner_text())
+            self.assertTrue(page.locator('#ops-submit').is_enabled())
+            review_button.click()
+            expect(review_button).to_be_disabled()
+            message.focus()
+            preview_requests.pop().fulfill(json=preview_receipt)
+            expect(review_button).to_be_enabled()
+            expect(message).to_be_focused()
+            # The fixture intercepts every submit before it can reach PHP.
+            from urllib.parse import parse_qs
+            submit_button=page.locator('#ops-submit')
+            for mode, action in [('send','send'),('schedule','save_schedule')]:
+                with self.subTest(pending_submission=mode):
+                    if mode=='schedule':
+                        page.get_by_label('Delivery timing').select_option('schedule')
+                        page.get_by_label('Schedule name').fill('Evening exercise')
+                        page.locator('[name=run_at]').fill('2099-02-01T08:00')
+                    original='Approved '+mode+' wording'
+                    message.fill(original)
+                    review_button.click()
+                    expect(review_button).to_be_disabled()
+                    preview_requests.pop().fulfill(json=preview_receipt)
+                    expect(submit_button).to_be_enabled()
+                    submit_button.click()
+                    expect(submit_button).to_be_disabled()
+                    pending=preview_requests.pop()
+                    post=parse_qs(pending.request.post_data)
+                    self.assertEqual(post['slsmassnotifyserver_action'],[action])
+                    self.assertEqual(json.loads(post['payload'][0])['message'],original)
+                    message.fill('Next '+mode+' draft')
+                    expect(review_button).to_be_disabled()
+                    expect(submit_button).to_be_disabled()
+                    self.assertEqual(preview_requests,[])
+                    confirmed=approval_receipt if mode=='send' else {'success':True,'message':'Schedule saved.'}
+                    pending.fulfill(json=confirmed)
+                    expect(status).to_contain_text(confirmed['message'])
+                    expect(review_button).to_be_enabled(timeout=1000)
+                    expect(submit_button).to_be_disabled()
+                    expect(status).to_contain_text('Earlier')
+                    expect(status).to_contain_text('edited draft')
+                    review_button.click()
+                    expect(review_button).to_be_disabled()
+                    revised=preview_requests.pop()
+                    self.assertEqual(json.loads(parse_qs(revised.request.post_data)['payload'][0])['message'],'Next '+mode+' draft')
+                    revised.fulfill(json=preview_receipt)
+                    expect(submit_button).to_be_enabled()
+            page.get_by_label('Delivery timing').select_option('send')
+            message.fill('Verify this same synthetic draft')
+            for kind in ['known rejection','missing confirmation']:
+                with self.subTest(send_response=kind):
+                    review_button.click()
+                    expect(review_button).to_be_disabled()
+                    pending=preview_requests.pop()
+                    self.assertEqual(parse_qs(pending.request.post_data)['slsmassnotifyserver_action'],['preview'])
+                    pending.fulfill(json=preview_receipt)
+                    expect(submit_button).to_be_enabled()
+                    submit_button.click()
+                    expect(submit_button).to_be_disabled()
+                    pending=preview_requests.pop()
+                    self.assertEqual(parse_qs(pending.request.post_data)['slsmassnotifyserver_action'],['send'])
+                    if kind=='known rejection':
+                        pending.fulfill(status=422,json={'success':False,'delivery_started':False,
+                                                        'message':'Fixture dispatcher rejected the recipients.'})
+                        expect(status).to_contain_text('Fixture dispatcher rejected the recipients.')
+                        expect(review_button).to_be_enabled()
+                    else:
+                        pending.fulfill(json={'success':True})
+                        expect(status).to_contain_text(re.compile('history',re.I))
+                        expect(review_button).to_be_disabled()
+                        expect(submit_button).to_be_disabled()
+                        review_button.evaluate('button => button.click()')
+                        self.assertEqual(preview_requests,[])
+                    expect(message).to_have_value('Verify this same synthetic draft')
+        finally:
+            page.unroute(preview_url)
         expired='review_'+'b'*32
         for action in ['approve','submit']:
             self.assertTrue(page.locator('[data-approval="'+expired+'"][data-approval-action="'+action+'"]').is_disabled())
@@ -1025,7 +1148,9 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         self.assertEqual(input_,{'run_id':self.run_id,'completed':[True],'note':'Browser fixture observation'})
         page.get_by_text('Assigned exercise',exact=False).first.click()
         page.locator('[data-drill-start]').click()
-        self.assertIn('DRILL / TEST',page.locator('#ops-modal-body').inner_text())
+        page.get_by_label('Room',exact=True).fill('  Lab $&  ')
+        with self.subTest(flow='drill preview preserves literal field text'):
+            self.assertEqual(page.locator('#ops-modal .ops-preview').inner_text(),'DRILL / TEST\nNotice · Lab $&\n\nCheck Lab $&')
         with page.expect_navigation():page.locator('#ops-modal-submit').click()
         action,input_=json.loads((self.root/'browser-action.json').read_text());self.assertEqual(action,'drill_start')
         self.assertEqual(input_['assignment_id'],self.drill_id);self.assertRegex(input_['request_id'],r'^[a-f0-9]{32}$')

@@ -1,8 +1,17 @@
 # Changelog
 
-## 0.2.2-beta (unpublished)
+## 0.2.2-beta
 
+- Fixed image announcements that stopped before SIP NOTIFY after FreePBX reset permissions on the generated-media directory. The installer protects the directory and checks its permissions. Failed phone image preparation now leaves a receipt showing that nothing was sent to that phone. Desktop announcements can still publish the message text if the image cannot be prepared.
+- Fixed truncated handset text when an announcement contained a comma, double quote or backslash. The SIP sender now preserves the XML body through Asterisk’s manager interface.
+- The Dashboard and operator portal explain how to recover when FreePBX returns a sign-in page during recipient review. The Dashboard preserves the draft and directs operators to Notification Logs if a final submission was unconfirmed. Alert forms stop at redirects to prevent a second POST.
+- The Dashboard checks the user's FreePBX section permission before offering the composer. Background status checks preserve foreground setup and save confirmations.
+- Installer verification requires FreePBX to finish the Dashboard, module registration, signature, recording and backup checks. It verifies the installed Dashboard templates for both fresh and configured systems. Automatic Dashboard repair and removal also require confirmation that their native hook and signature checks completed.
+- Lightning restart recovery reports the recorded external delivery outcome from a single retry-state snapshot when workers contend for the lock.
 - Fixed Apache route validation for PBX virtual hosts that preserve the proxy Host header and strip incoming X-Client-Verify and X-Client-S-DN headers.
+- The installer and Doctor now send the same Host header on standard HTTP and HTTPS ports.
+- Installation and recovery preserve unrelated cron records, including CRLF comments and literal backslashes. They check for concurrent schedule edits before replacing a crontab. A backward clock adjustment during journal creation no longer prevents recovery.
+- The operator portal discards a pending recipient preview if the draft changes. Keyboard users keep their place during review, and the status message announces the number of selected destinations. Edits made while a send or schedule request is pending can be reviewed as a new draft when it finishes. Incident and drill previews now preserve literal field text, and language choices show their saved labels.
 
 ## 0.2.1-beta
 

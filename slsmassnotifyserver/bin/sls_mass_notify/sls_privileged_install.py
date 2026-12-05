@@ -1045,7 +1045,12 @@ class PrivilegedInstall:
                             or result.returncode==0 and result.stderr
                             or result.returncode==1 and (result.stdout or result.stderr.strip()!=b'no crontab for root')):
                         raise InstallError('unable to read root crontab safely')
-                    return result.stdout
+                    def raw_reader():
+                        inspected=self.run(['/usr/bin/env','LC_ALL=C','VISUAL=/usr/bin/cat','EDITOR=/usr/bin/cat',
+                                            '/usr/bin/crontab','-u','root','-e'],timeout=15,allowed=(0,1))
+                        if lease is not None:lease.check()
+                        return inspected
+                    return recovery.native_cron_listing(result.stdout,raw_reader)
                 before=read()
                 kept=b''.join(line for line in before.splitlines(keepends=True)
                               if not recovery.sls_cron_job(line.rstrip(b'\r\n'),'root'))
@@ -1053,6 +1058,8 @@ class PrivilegedInstall:
                 after=kept+b'\n'.join(line.encode() for line in CRON_LINES)+b'\n'
                 if len(after)>1024*1024:raise InstallError('root cron replacement exceeds its bounded inspection size')
                 if apply and before!=after:
+                    if read()!=before:
+                        raise InstallError('root crontab changed before installation; preserve the current table and retry')
                     if lease is not None:lease.check()
                     result=self.run(['/usr/bin/crontab','-u','root','-'],input=after)
                     if result.returncode or result.stdout or result.stderr:

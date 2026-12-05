@@ -123,12 +123,20 @@ class PrivilegedInstall(unittest.TestCase):
         with self.assertRaises(INSTALL.InstallError):self.action.timezone()
         self.assertEqual(self.services.calls,[])
     def test_prepare_preserves_state_and_uses_only_authenticated_source(self):
+        media = INSTALL.WEB + '/sls_mass_notify'
+        self.fs.mkdir(media, 0o775, user=True)
+        self.fs.write(media + '/retained-image.png', b'prior generated image', 0o664, user=True)
+        prior_image = self.fs.path(media + '/retained-image.png').stat()
         self.fs.write(INSTALL.DATA + '/history.json', b'prior delivery receipts', 0o600)
         self.fs.write(INSTALL.WEB + '/admin/modules/slsmassnotifyserver/bin/evil.sh', b'never execute web code', 0o755, user=True)
         self.fs.write(INSTALL.DATA + '/sounds/tones/default.wav', b'administrator custom audio', 0o644, user=True)
         self.fs.mkdir(INSTALL.RUNTIME + '/piper', 0o755)
         self.fs.write(INSTALL.RUNTIME + '/piper/installed', b'preserved dependency', 0o644)
         self.action.prepare()
+        self.assertEqual(stat.S_IMODE(self.fs.path(media).stat().st_mode), 0o755)
+        image = self.fs.path(media + '/retained-image.png')
+        self.assertEqual((image.stat().st_ino, stat.S_IMODE(image.stat().st_mode), image.read_bytes()),
+                         (prior_image.st_ino, 0o644, b'prior generated image'))
         self.assertEqual(self.fs.read(INSTALL.CONFIG), self.configuration)
         self.assertEqual(self.fs.read(INSTALL.DATA + '/history.json'), b'prior delivery receipts')
         self.assertEqual(self.fs.metadata(INSTALL.DATA + '/history.json').st_uid, self.fs.account.pw_uid)
@@ -630,6 +638,46 @@ class PrivilegedInstall(unittest.TestCase):
         self.action.root_cron(apply=True)
         self.assertEqual(self.services.cron,b'\n'.join(unrelated+[line.encode() for line in INSTALL.CRON_LINES])+b'\n')
 
+    def test_root_cron_keeps_a_direct_edit_made_after_the_initial_read(self):
+        original = self.services.cron
+        edit = b'15 4 * * * /usr/bin/true # site job\n'
+        def edit_after_read(args, **options):
+            result = self.services(args, **options)
+            if len(self.services.calls) == 1 and args[-1] == '-l':
+                self.services.cron += edit
+            return result
+        self.action.run = edit_after_read
+        with self.assertRaisesRegex(INSTALL.InstallError, 'changed'):
+            self.action.root_cron(apply=True)
+        self.assertEqual(self.services.cron, original + edit)
+        self.assertFalse(any(args[-1] == '-' for args, _ in self.services.calls))
+        self.action.root_cron(apply=True)
+        self.assertIn(edit, self.services.cron)
+
+    def test_distinct_raw_cron_tables_with_the_same_listing_block_a_stale_write(self):
+        before = b'# site comment\r\n'
+        after = b'# site comment\\r\n'
+        self.services.cron = before
+        editor = ['/usr/bin/env', 'LC_ALL=C', 'VISUAL=/usr/bin/cat', 'EDITOR=/usr/bin/cat',
+                  '/usr/bin/crontab', '-u', 'root', '-e']
+        def native(args, **options):
+            if args == editor:
+                copy = self.services.cron
+                if copy == before:
+                    self.services.cron = after
+                return subprocess.CompletedProcess(args, 0, copy, b'No modification made\n')
+            result = self.services(args, **options)
+            if args[-1] == '-l':
+                result.stdout = result.stdout.replace(b'\r', b'\\r')
+            return result
+        self.action.run = native
+        with self.assertRaisesRegex(INSTALL.InstallError, 'changed'):
+            self.action.root_cron(apply=True)
+        self.assertFalse(any(args[-1] == '-' for args, _ in self.services.calls))
+        self.assertEqual(self.services.cron, after)
+        self.action.root_cron(apply=True)
+        self.assertEqual(self.services.cron, after + b''.join(job.encode() + b'\n' for job in INSTALL.CRON_LINES))
+
     def test_root_cron_refuses_unknown_execution_and_failed_readback(self):
         original=self.services.cron
         self.services.cron+=b'* * * * * /usr/local/bin/sls_mass_notify/unreviewed.sh\n'
@@ -668,7 +716,8 @@ class PrivilegedInstall(unittest.TestCase):
             return actual(args,**keywords)
         self.action.cron_lock=guard;self.action.run=checked
         self.action.root_cron(apply=True)
-        self.assertEqual(seen,['-l','-','-l']);self.assertFalse(active)
+        # Initial inventory, compare-before-write, replacement, then readback.
+        self.assertEqual(seen,['-l','-l','-','-l']);self.assertFalse(active)
 
     def test_protected_verification_refuses_an_extra_legacy_root_job(self):
         self.action.prepare();self.action.activate()

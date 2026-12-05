@@ -102,8 +102,9 @@ class PublisherTrustTests(unittest.TestCase):
         signer=importlib.util.module_from_spec(spec);spec.loader.exec_module(signer)
         signer.ROOT=self.root/'source';(signer.ROOT/'slsmassnotifyserver').mkdir(parents=True);(signer.ROOT/'tools').mkdir();(signer.ROOT/'dist').mkdir()
         (signer.ROOT/'slsmassnotifyserver/module.xml').write_text('<module><version>0.1.7-beta</version></module>')
-        (signer.ROOT/'tools/install_release.sh').write_text('inert fixture installer')
-        (signer.ROOT/'dist/slsmassnotifyserver-0.1.7-beta.tgz').write_bytes(b'inert fixture package')
+        package = b'inert fixture package'
+        (signer.ROOT/'dist/slsmassnotifyserver-0.1.7-beta.tgz').write_bytes(package)
+        (signer.ROOT/'tools/install_release.sh').write_text(f'EXPECTED_TGZ_SHA256="{hashlib.sha256(package).hexdigest()}"\n')
         public=self.root/'signer-public.pem';public.write_bytes(self.keys[0][1])
         verify=signer.verifier.verify
         def private_verify(*args):return verify(*args,public_key=public,trust_directory=self.root/'signer-trust')

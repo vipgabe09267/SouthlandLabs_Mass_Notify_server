@@ -2270,19 +2270,21 @@ SLSMANAGEDFILES
 verify_stock_module() {
   local stock_module="$1"
   run_bounded_as_asterisk "SLS_VERIFY_MODULE=$stock_module" /usr/bin/php -d pcre.jit=0 -r '
+$verified = false;
+register_shutdown_function(static function () use (&$verified) { if (!$verified) { exit(1); } });
 $bootstrap_settings = ["freepbx_auth" => false, "skip_astman" => true];
 require "/etc/freepbx.conf";
 $gpg = \FreePBX::GPG();
 $gpg->timeout = 30;
 $result = $gpg->verifyModule((string)getenv("SLS_VERIFY_MODULE"));
-$valid = is_array($result)
+$verified = is_array($result)
     && array_key_exists("status", $result)
     && is_int($result["status"])
     && $result["status"] === 129
     && array_key_exists("details", $result)
     && is_array($result["details"])
     && count($result["details"]) === 0;
-exit($valid ? 0 : 1);
+exit($verified ? 0 : 1);
 '
 }
 
@@ -2781,6 +2783,8 @@ restore_stock_modules() {
 refresh_dashboard_hook_index() {
   run_bounded_as_asterisk /usr/bin/php -d pcre.jit=0 <<'PHP'
 <?php
+$complete = false;
+register_shutdown_function(static function () use (&$complete) { if (!$complete) { exit(1); } });
 $bootstrap_settings = ['freepbx_auth' => false, 'skip_astman' => true];
 require '/etc/freepbx.conf';
 $hooksFile = '/var/www/html/admin/modules/dashboard/classes/DashboardHooks.class.php';
@@ -2792,7 +2796,11 @@ require_once $hooksFile;
 $dashboard = \FreePBX::Dashboard();
 $visualOrder = $dashboard->getConfig('visualorder');
 $hooks = \DashboardHooks::genHooks(is_array($visualOrder) ? $visualOrder : []);
-foreach ((array)$hooks as $page) {
+if (!is_array($hooks)) {
+    file_put_contents("php://stderr", "Dashboard did not return an updated hook index.\n");
+    exit(1);
+}
+foreach ($hooks as $page) {
     foreach ((array)($page['entries'] ?? []) as $entry) {
         if (($entry['rawname'] ?? '') === 'SlsMassNotifyAnnouncement') {
             file_put_contents("php://stderr", "Removed Mass Notify Dashboard hook is still discoverable.\n");
@@ -2800,7 +2808,11 @@ foreach ((array)$hooks as $page) {
         }
     }
 }
-$dashboard->setConfig('allhooks', $hooks);
+if ($dashboard->setConfig('allhooks', $hooks) !== true) {
+    file_put_contents("php://stderr", "Dashboard declined to save its updated hook index.\n");
+    exit(1);
+}
+$complete = true;
 exit(0);
 PHP
 }
@@ -2918,7 +2930,7 @@ remove_sls_chown_exclusion() {
   local helper="$RECOVERY_SIGNER_DIR/sls_legacy_permissions.py"
   if [ -f "$helper" ] && [ ! -L "$helper" ]; then
     /usr/bin/python3 -I "$helper" --chown-config /etc/asterisk/freepbx_chown.conf remove-chown
-  elif grep -Fq 'BEGIN SLS MASS NOTIFY DATA PERMISSIONS' /etc/asterisk/freepbx_chown.conf 2>/dev/null; then
+  elif grep -Eq 'BEGIN SLS MASS NOTIFY (DATA|GENERATED MEDIA) PERMISSIONS' /etc/asterisk/freepbx_chown.conf 2>/dev/null; then
     log 'The installed release does not approve a helper for this newer chown exclusion. Preserve the native configuration for review.'
     return 1
   fi

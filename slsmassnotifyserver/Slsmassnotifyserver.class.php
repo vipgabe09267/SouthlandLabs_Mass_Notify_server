@@ -13231,7 +13231,9 @@ PY;
 		$this->withNativeCronLock(function () use ($jobs, $account) {
 			$current = $this->readNativeUserCrontab(); $filtered = [];
 			foreach ($current as $line) {
-				if (!SlsManagedCron::owns((string)$line, $account)) { $filtered[] = $line; }
+				// Preserve the original terminator on every unrelated entry.
+				$command = str_ends_with($line, "\r") ? substr($line, 0, -1) : $line;
+				if (!SlsManagedCron::owns($command, $account)) { $filtered[] = $line; }
 			}
 			foreach ($jobs as $job) { $filtered[] = $this->slsCronLine($job); }
 			if ($filtered === $current) { return; }
@@ -13247,23 +13249,43 @@ PY;
 		}, $account);
 	}
 
+	private function captureNativeUserCrontab(bool $inspectRaw): array
+	{
+		$environment = ['PATH'=>'/usr/bin:/bin', 'LC_ALL'=>'C', 'VISUAL'=>'/usr/bin/cat', 'EDITOR'=>'/usr/bin/cat'];
+		$process = proc_open(['/usr/bin/timeout', '--kill-after=1', '5', '/usr/bin/crontab', $inspectRaw ? '-e' : '-l'],
+			[0=>['file','/dev/null','r'], 1=>['pipe','w'], 2=>['pipe','w']], $pipes, null, $environment);
+		if (!is_resource($process)) { throw new \RuntimeException(_('Unable to start the native crontab reader.')); }
+		$result = $this->collectBoundedProcessOutput($process, $pipes, 1048576, 4096, 7);
+		if ($result['output_too_large'] || $result['read_failed'] || $result['timed_out']) {
+			throw new \RuntimeException(_('The PBX runtime crontab read was oversized or incomplete. Existing cron entries were preserved.'));
+		}
+		return $result;
+	}
+
 	private function readNativeUserCrontab(): array
 	{
-		// PHP exec() trims every output line. Encode bounded raw bytes so unrelated
-		// comments, blank lines and escaped trailing spaces survive the merge.
-		$encoded = []; $code = 1;
-		exec('LC_ALL=C /bin/bash -o pipefail -c ' . escapeshellarg('/usr/bin/timeout --kill-after=1 5 /usr/bin/crontab -l 2>&1 | /usr/bin/head -c 1048577 | /usr/bin/base64 -w0'), $encoded, $code);
-		$raw = base64_decode(implode('', $encoded), true);
-		if (!is_string($raw) || strlen($raw) > 1048576 || substr_count($raw, "\n") > 16384
-			|| strpos($raw, "\0") !== false || strpos($raw, "\r") !== false || ($raw !== '' && substr($raw, -1) !== "\n")) {
-			throw new \RuntimeException(_('The PBX runtime crontab is oversized, incomplete or unrepresentable. Existing cron entries were preserved.'));
-		}
-		if ($code === 1) {
+		$listing = $this->captureNativeUserCrontab(false);
+		$raw = $listing['stdout'];
+		if ($listing['exit_code'] === 1 && $raw === '') {
 			$account = function_exists('posix_getpwuid') ? posix_getpwuid(posix_geteuid()) : false;
-			if (is_array($account) && $raw === 'no crontab for ' . $account['name'] . "\n") { return []; }
+			if (is_array($account) && $listing['stderr'] === 'no crontab for ' . $account['name'] . "\n") { return []; }
 		}
-		if ($code !== 0) {
+		if ($listing['exit_code'] !== 0 || $listing['stderr'] !== '') {
 			throw new \RuntimeException(_('The current PBX runtime crontab could not be read completely. No cron entries were replaced. Check crontab permissions and the cron service before retrying installation.'));
+		}
+		// Debian lists CR and backspace as literal escape sequences. Its editor
+		// receives the original bytes. cat leaves the private edit copy untouched.
+		if (str_contains($raw, '\\r') || str_contains($raw, '\\b')) {
+			$editor = $this->captureNativeUserCrontab(true);
+			if ($editor['exit_code'] !== 0 || $editor['stderr'] !== "No modification made\n"
+				|| strtr($editor['stdout'], ["\r"=>'\\r', "\x08"=>'\\b']) !== $raw) {
+				throw new \RuntimeException(_('The original crontab bytes could not be verified against the listing. Existing cron entries were preserved.'));
+			}
+			$raw = $editor['stdout'];
+		}
+		if (substr_count($raw, "\n") > 16384 || preg_match('/[\x00\x08]|\r(?!\n)/', $raw)
+			|| ($raw !== '' && !str_ends_with($raw, "\n"))) {
+			throw new \RuntimeException(_('The PBX runtime crontab is oversized, incomplete or unrepresentable. Existing cron entries were preserved.'));
 		}
 		return $raw === '' ? [] : explode("\n", substr($raw, 0, -1));
 	}
@@ -13281,7 +13303,7 @@ PY;
 	private function installNativeUserCrontab(array $lines): void
 	{
 		foreach ($lines as $line) {
-			if (!is_string($line) || strpos($line, "\0") !== false || strpos($line, "\n") !== false || strpos($line, "\r") !== false) {
+			if (!is_string($line) || preg_match('/[\x00\x08\n]|\r(?!\z)/', $line)) {
 				throw new \RuntimeException(_('A crontab line is invalid. Existing cron entries were preserved.'));
 			}
 		}

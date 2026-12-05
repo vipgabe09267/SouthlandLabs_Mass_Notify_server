@@ -186,6 +186,21 @@ class DatabaseRecoveryTests(unittest.TestCase):
   result=self.run_php(RESTORE,json.dumps(snapshot));self.assertEqual(result.returncode,0,result.stderr)
   self.assertEqual((self.root/'trace').read_text(),'dashboard-hooks\n')
 
+ def test_dashboard_refresh_early_exit_keeps_recovery_pending_and_retryable(self):
+  snapshot=self.snapshot()
+  updated=json.loads(self.state.read_text());updated['modules'][0]['version']='candidate'
+  self.state.write_text(json.dumps(updated))
+  self.harness.write_text(HARNESS.replace('static function genHooks($order){return [];}', 'static function genHooks($order){exit(0);}'))
+  first=self.run_php(RESTORE,json.dumps(snapshot))
+  self.assertNotEqual(first.returncode,0)
+  restored=json.loads(self.state.read_text())
+  self.assertEqual(next(row['version'] for row in restored['modules'] if row['modulename']=='slsmassnotifyserver'),'old')
+  self.assertFalse((self.root/'trace').exists())
+  self.harness.write_text(HARNESS)
+  retry=self.run_php(RESTORE,json.dumps(snapshot))
+  self.assertEqual(retry.returncode,0,retry.stderr)
+  self.assertEqual((self.root/'trace').read_text(),'dashboard-hooks\n')
+
  def test_failed_upgrade_restores_the_exact_previous_ami_row(self):
   snapshot=self.intent(self.snapshot())
   current=json.loads(self.state.read_text());current['manager'][0]=self.manager_row('fixture-secret')

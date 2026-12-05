@@ -651,16 +651,19 @@ class PermissionRecoveryTests(unittest.TestCase):
         self.config_body(original)
         recovery.protect_chown(self.config,self.root/'recovery-chown-snapshot.json',self.approval,scope='recovery')
         protected_recovery_body=self.config.read_bytes()
-        self.protect()
+        recovery.protect_chown(self.config,self.snapshot,self.approval,scope='runtime')
         script = "require $argv[1]; $c=new \\FreePBX\\LoadConfig(new \\stdClass(),null,dirname($argv[2])); echo json_encode($c->getConfig(basename($argv[2]),dirname($argv[2])));"
         parsed = json.loads(subprocess.check_output(['php', '-r', script, str(native), str(self.config)], text=True))
-        self.assertEqual(parsed['blacklist']['directory'], ['/srv/other', '/srv/third', recovery.RECOVERY_ROOT, recovery.DATA])
+        self.assertEqual(parsed['blacklist']['directory'], ['/srv/other', '/srv/third', recovery.RECOVERY_ROOT, recovery.MEDIA_ROOT, recovery.DATA])
         self.assertEqual(parsed['custom']['file'], '/srv/test,root,root,0600')
         recovery.repair(self.data, self.approval)
         before = self.metadata(); unrelated = self.root / 'unrelated'; unrelated.mkdir(mode=0o700)
         item = unrelated / 'file'; item.write_bytes(b'ordinary'); item.chmod(0o600)
         private=self.root/'module-backups';private.mkdir(mode=0o700)
         private_file=private/'approved-old-code';private_file.write_bytes(b'private previous code');private_file.chmod(0o600)
+        media=self.root/'public-media';media.mkdir(mode=0o755);media.chmod(0o755)
+        image=media/'saved-render.png';image.write_bytes(b'fixture image');image.chmod(0o644)
+        for path in (media,image):os.chown(path,self.account.pw_uid,self.account.pw_gid)
         private_before={p:(p.stat().st_ino,p.stat().st_uid,p.stat().st_gid,stat.S_IMODE(p.stat().st_mode)) for p in (private,private_file)}
         # Invoke only the native normalization methods on this private tree;
         # never bootstrap FreePBX or execute fwconsole against the live PBX.
@@ -670,7 +673,7 @@ class PermissionRecoveryTests(unittest.TestCase):
             if (!str_starts_with($root, '/tmp/sls-legacy-permissions-') || $data !== $root.'/data') exit(4);
             $c=new \FreePBX\LoadConfig(new \stdClass(),null,$root);
             $parsed=$c->getConfig('freepbx_chown.conf',$root);
-            $map=[$argv[6]=>$data,$argv[8]=>$argv[7]];
+            $map=[$argv[6]=>$data,$argv[8]=>$argv[7],'/var/www/html/sls_mass_notify'=>$argv[9]];
             $dirs=array_map(fn($path)=>$map[$path]??$path,$parsed['blacklist']['directory']);
             $reflection=new \ReflectionClass(\FreePBX\Console\Command\Chown::class);
             $object=$reflection->newInstanceWithoutConstructor();
@@ -678,15 +681,17 @@ class PermissionRecoveryTests(unittest.TestCase):
             $blacklist->setValue($object,['files'=>[],'dirs'=>$dirs]);
             $object->output=new \Symfony\Component\Console\Output\NullOutput();
             $method=$reflection->getMethod('systemSetRecursivePermissions'); $method->setAccessible(true);
-            $method->invoke($object,$root,0755,'asterisk','asterisk','rdir');
-            $object->chmod(null,$root,0755,0000,true,true);
+            $method->invoke($object,$root,0775,'asterisk','asterisk','rdir');
+            $object->chmod(null,$root,0775,0000,true,true);
             $object->chown(null,$root,'asterisk',true); $object->chgrp(null,$root,'asterisk',true);
             echo json_encode(['ok'=>true]);
         '''
         self.assertTrue(json.loads(subprocess.check_output(['php', '-r', operation, str(autoload), str(native), str(chown),
-            str(self.root), str(self.data), recovery.DATA,str(private),recovery.RECOVERY_ROOT], text=True))['ok'])
+            str(self.root), str(self.data), recovery.DATA,str(private),recovery.RECOVERY_ROOT,str(media)], text=True))['ok'])
         self.assertEqual(self.metadata(), before)
-        self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(item.stat().st_mode), 0o664)
+        self.assertEqual((stat.S_IMODE(media.stat().st_mode),stat.S_IMODE(image.stat().st_mode)),(0o755,0o644))
+        self.assertEqual(image.read_bytes(),b'fixture image')
         for path,expected in private_before.items():
             self.assertEqual((path.stat().st_ino,path.stat().st_uid,path.stat().st_gid,stat.S_IMODE(path.stat().st_mode)),expected)
         self.assertEqual(private_file.read_bytes(),b'private previous code')
@@ -703,6 +708,26 @@ class PermissionRecoveryTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(),anchor_body)
         result=recovery.protect_chown(self.config,self.root/'anchor-second.json',self.approval,scope='recovery')
         self.assertFalse(result['changed']);self.assertEqual(self.config.read_bytes(),anchor_body)
+
+    def test_media_exclusion_rollback_and_uninstall_preserve_prior_rules(self):
+        originals = (b'; site-specific rules\n',
+                     b'[blacklist]\ndirectory=/var/www/html/sls_mass_notify\n',
+                     b'[blacklist]\ndirectory=/var/lib/asterisk\n')
+        for index, original in enumerate(originals):
+            with self.subTest(original=original):
+                self.config_body(original)
+                recovery.protect_chown(self.config,self.root/f'recovery-{index}',self.approval,scope='recovery')
+                permanent=self.config.read_bytes()
+                snapshot=self.root/f'runtime-{index}'
+                recovery.protect_chown(self.config,snapshot,self.approval,scope='runtime')
+                installed=self.config.read_bytes()
+                self.assertEqual(recovery.chown_transform(installed,scope='runtime'),installed)
+                self.assertTrue(recovery.restore_chown(self.config,snapshot)['restored'])
+                self.assertFalse(recovery.restore_chown(self.config,snapshot)['restored'])
+                self.assertEqual(self.config.read_bytes(),permanent)
+                self.config.write_bytes(installed)
+                recovery.remove_chown(self.config)
+                self.assertEqual(self.config.read_bytes(),permanent)
 
     def test_recovery_exclusion_conflicts_preserve_unrelated_administrator_rules(self):
         for body in (b'[custom]\nrdir='+b'/var/www/html/admin/modules/.sls-mass-notify-recovery'+b',asterisk,asterisk,0775\n',

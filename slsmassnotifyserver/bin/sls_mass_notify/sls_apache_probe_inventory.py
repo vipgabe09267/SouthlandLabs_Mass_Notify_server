@@ -63,12 +63,16 @@ for line in config.splitlines():
     if name=="directoryindex":
         reviewed={"index.php","index.html","index.htm","index.xhtml","index.cgi","index.pl"}
         lines.append(name+" "+(" ".join(parts[1:]) if parts[1:] and set(parts[1:])<=reviewed else "UNKNOWN")); continue
+    if name in {"proxypreservehost","requestheader"}:
+        # Apache retains quoted argument spelling in its effective inventory.
+        parts=[re.sub(r"^([\x22\x27])([A-Za-z0-9:-]+)\1$",r"\2",word) for word in parts]
     if name in controlled:
         argument=" ".join(parts[1:]).lower()
         lines.append(name+" "+(argument if argument in controlled[name] else "UNKNOWN"));continue
-    if name=="requestheader" and [word.lower() for word in parts[1:]] in (
-            ["unset","x-client-verify"], ["unset","x-client-s-dn"]):
-        lines.append("requestheader unset "+parts[2].lower());continue
+    if name=="requestheader" and len(parts)==3 and parts[1].lower()=="unset":
+        header=parts[2].lower().removesuffix(":")
+        if header in {"x-client-verify","x-client-s-dn"}:
+            lines.append("requestheader unset "+header);continue
     if name in blocked_values:
         lines.append(name+" UNKNOWN");continue
     if name in {"addtype","removetype"}:

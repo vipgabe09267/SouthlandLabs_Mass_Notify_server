@@ -41,7 +41,19 @@ if($route==='/jquery.js'){header('Content-Type: application/javascript');readfil
 if($route==='/modules/slsmassnotifyserver/views/audience_source_picker.js'){
  header('Content-Type: application/javascript');readfile(MODULE.'/views/audience_source_picker.js');return;
 }
-if($route==='/config.php'){header('Content-Type: application/json');echo '{"success":true,"state":"idle","active":false}';return;}
+if($route==='/fixture-login' || $route==='/config.php'){
+ file_put_contents(__DIR__.'/requests.jsonl',json_encode([$route,$_SERVER['REQUEST_METHOD'],$_POST,$_GET])."\n",FILE_APPEND);
+ if($route==='/fixture-login'){header('Content-Type: text/html');echo '<!DOCTYPE html><title>Private login fixture</title>';return;}
+ if($_SERVER['REQUEST_METHOD']==='POST'){
+  $responses=json_decode(file_get_contents(__DIR__.'/responses.json'),true);
+  $response=array_shift($responses);
+  file_put_contents(__DIR__.'/responses.json',json_encode($responses));
+  if(!$response){http_response_code(500);return;}
+  if(isset($response['location'])){header('Location: '.$response['location']);}
+  http_response_code($response['status']);header('Content-Type: '.$response['type']);echo $response['body'];return;
+ }
+ header('Content-Type: application/json');echo '{"success":true,"cooldowns":{"announcement":{"remaining":0}}}';return;
+}
 if($route!=='/'){http_response_code(404);return;}
 require MODULE.'/dashboard/sections/SlsMassNotifyAnnouncement.class.php';
 $section=new \FreePBX\modules\Dashboard\Sections\SlsMassNotifyAnnouncement();
@@ -106,6 +118,8 @@ textarea.form-control{height:auto}label{display:inline-block;max-width:100%;marg
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
+        (self.base / 'requests.jsonl').write_text('')
+        (self.base / 'responses.json').write_text('[]')
         self.context = self.browser.new_context(viewport={'width': 1440, 'height': 1000})
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
@@ -129,6 +143,160 @@ textarea.form-control{height:auto}label{display:inline-block;max-width:100%;marg
         if os.environ.get('SLS_HOME_UI_CAPTURE') == '1':
             png = self.page.screenshot(full_page=True)
             print('HOME_UI_SCREENSHOT ' + json.dumps({'name': label, 'png': base64.b64encode(png).decode()}), flush=True)
+
+    def compose(self):
+        self.load()
+        self.page.locator('details.sls-destination-panel summary').first.click()
+        self.page.locator('input[name="announcement_extensions[]"]').check()
+        self.page.locator('#dashboard_announcement_body').fill('A private draft for fixture recipients')
+        return self.page.locator('#dashboard-sls-mass-notify-announcement-submit')
+
+    def fixture_requests(self):
+        return [json.loads(line) for line in (self.base / 'requests.jsonl').read_text().splitlines()]
+
+    def review_response(self):
+        review = {'success': True, 'review': {'token': 'fixture-token',
+            'expires_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 600)),
+            'counts': {'phones': 1}, 'recipients': {'phones': ['1001']}, 'unavailable_phones': [],
+            'speech': {'mode': 'none', 'maximum_seconds': 30}}}
+        return {'status': 200, 'type': 'application/json', 'body': json.dumps(review)}
+
+    def test_expired_review_keeps_draft_and_explains_sign_in_without_showing_html(self):
+        for status in (200, 401, 403, 503):
+            with self.subTest(status=status):
+                html = '<!DOCTYPE html><html><head><title>Private PBX sign-in fixture</title></head></html>'
+                (self.base / 'responses.json').write_text(json.dumps([{'status': status, 'type': 'text/html', 'body': html}]))
+                (self.base / 'requests.jsonl').write_text('')
+                submit = self.compose()
+                submit.click()
+                result = self.page.locator('#dashboard-sls-mass-notify-announcement-result.sls-status-danger')
+                result.wait_for()
+                message = result.inner_text()
+                self.assertNotIn('Private PBX', message)
+                self.assertIn('No announcement was sent', message)
+                if status == 503:
+                    self.assertIn('HTTP 503', message)
+                else:
+                    self.assertIn('sign in', message.lower())
+                    self.assertIn('new tab', message.lower())
+                self.assertEqual(self.page.locator('#dashboard_announcement_body').input_value(), 'A private draft for fixture recipients')
+                self.assertTrue(self.page.locator('input[name="announcement_extensions[]"]').is_checked())
+                self.assertTrue(submit.is_enabled())
+                posts = [row for row in self.fixture_requests() if row[1] == 'POST']
+                self.assertEqual(len(posts), 1)
+                self.assertEqual(posts[0][3].get('display'), 'slsmassnotifyserver')
+                self.assertEqual(posts[0][2].get('announcement_preview'), '1')
+                self.assertEqual(posts[0][2].get('announcement_review'), '1')
+                self.assertNotIn('announcement_review_token', posts[0][2])
+                self.assertEqual(self.errors, [])
+
+    def test_unconfirmed_send_cannot_replay_on_redirect_or_unlock_on_cooldown(self):
+        for failed in ({'status': 307, 'type': 'text/html', 'body': '', 'location': '/fixture-login'},
+                       {'status': 308, 'type': 'text/html', 'body': '', 'location': '/fixture-login'},
+                       {'status': 200, 'type': 'text/html', 'body': '<!DOCTYPE html><title>Fixture sign-in</title>'},
+                       {'status': 200, 'type': 'application/json', 'body': '{}'},
+                       {'status': 200, 'type': 'application/json', 'body': '{"success":true,"cooldowns":{}}'},
+                       {'status': 200, 'type': 'application/json', 'body': '{"success":false,"state":"missing","message":"Announcement job is unavailable."}'},
+                       {'status': 200, 'type': 'application/json', 'body': '{"success":false,"state":"failed","message":"Announcement job is unreadable."}'},
+                       {'status': 200, 'type': 'application/json', 'body': json.dumps({
+                           'success': False, 'state': 'failed', 'job_id': 'job_' + '1' * 32, 'submission_uncertain': True,
+                           'receipts': [{'channel': 'desktop', 'target': 'fixture-desktop', 'state': 'received', 'detail': 'First recipient confirmed.'}]})}):
+            with self.subTest(response=failed):
+                (self.base / 'responses.json').write_text(json.dumps([self.review_response(), failed]))
+                (self.base / 'requests.jsonl').write_text('')
+                submit = self.compose()
+                submit.click()
+                self.page.locator('#sls-delivery-review').wait_for()
+                submit.click()
+                result = self.page.locator('#dashboard-sls-mass-notify-announcement-result')
+                self.page.wait_for_function("document.querySelector('#dashboard-sls-mass-notify-announcement-submit').getAttribute('aria-busy') === 'false'")
+                posts = [row for row in self.fixture_requests() if row[1] == 'POST']
+                self.assertEqual([row[0] for row in posts], ['/config.php', '/config.php'])
+                self.assertEqual(posts[1][2].get('announcement_review_token'), 'fixture-token')
+                self.assertNotIn('announcement_preview', posts[1][2])
+                self.assertIn('Notification Logs', result.inner_text())
+                if 'submission_uncertain' in failed['body']:
+                    self.assertIn('First recipient confirmed.', self.page.locator('#sls-announcement-receipts').text_content())
+                self.assertTrue(submit.is_disabled())
+                # Visibility return polls cooldown. Zero remaining cannot confirm receipt of the send.
+                with self.page.expect_response(lambda r: 'slsmassnotifyserver_action=cooldowns' in r.url):
+                    self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                self.page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+                self.assertTrue(submit.is_disabled())
+                self.assertEqual(self.errors, [])
+
+    def test_confirmed_predispatch_rejection_leaves_draft_available_for_review(self):
+        rejection = {'success': False, 'delivery_started': False, 'message': 'Fixture security token expired. Reload the Dashboard.'}
+        (self.base / 'responses.json').write_text(json.dumps([self.review_response(),
+            {'status': 403, 'type': 'application/json', 'body': json.dumps(rejection)}]))
+        submit = self.compose()
+        submit.click()
+        self.page.locator('#sls-delivery-review').wait_for()
+        submit.click()
+        result = self.page.locator('#dashboard-sls-mass-notify-announcement-result.sls-status-danger')
+        result.wait_for()
+        self.assertIn('No announcement was sent.', result.inner_text())
+        self.assertIn(rejection['message'], result.inner_text())
+        self.assertTrue(submit.is_enabled())
+        self.assertEqual(submit.inner_text().strip(), 'Review and Send')
+        self.assertEqual(len([row for row in self.fixture_requests() if row[1] == 'POST']), 2)
+
+    def test_two_person_approval_does_not_report_delivery(self):
+        approval = {'success': True, 'state': 'awaiting_approval', 'awaiting_approval': True,
+            'delivery_started': False, 'review_id': 'fixture-approval',
+            'message': 'Awaiting approval from two distinct authorized people. No delivery has started.'}
+        (self.base / 'responses.json').write_text(json.dumps([self.review_response(),
+            {'status': 200, 'type': 'application/json', 'body': json.dumps(approval)}]))
+        submit = self.compose()
+        submit.click()
+        self.page.locator('#sls-delivery-review').wait_for()
+        submit.click()
+        self.page.wait_for_function("document.querySelector('#dashboard-sls-mass-notify-announcement-submit').getAttribute('aria-busy') === 'false'")
+        result = self.page.locator('#dashboard-sls-mass-notify-announcement-result')
+        self.assertIn(approval['message'], result.inner_text())
+        self.assertIn('sls-status-info', result.get_attribute('class'))
+        self.assertEqual(len([row for row in self.fixture_requests() if row[1] == 'POST']), 2)
+
+    def test_definitive_send_failures_keep_the_server_verdict_and_receipts(self):
+        for verdict in ({'success': False, 'state': 'failed', 'delivery_started': False, 'message': 'Rejected before delivery.'},
+                        {'success': False, 'state': 'failed', 'job_id': 'job_' + '2' * 32, 'message': 'The desktop rejected this job.',
+                         'receipts': [{'channel': 'desktop', 'target': 'fixture-desktop', 'state': 'failed', 'detail': 'Recipient rejected.'}]}):
+            with self.subTest(verdict=verdict):
+                (self.base / 'responses.json').write_text(json.dumps([self.review_response(),
+                    {'status': 200, 'type': 'application/json', 'body': json.dumps(verdict)}]))
+                submit = self.compose()
+                submit.click()
+                self.page.locator('#sls-delivery-review').wait_for()
+                submit.click()
+                result = self.page.locator('#dashboard-sls-mass-notify-announcement-result.sls-status-warning')
+                result.wait_for()
+                self.assertIn(verdict['message'], result.inner_text())
+                self.assertTrue(submit.is_enabled())
+                if 'receipts' in verdict:
+                    self.assertIn('Recipient rejected.', self.page.locator('#sls-announcement-receipts').text_content())
+
+    def test_job_poll_keeps_tracking_until_the_same_job_confirms_a_result(self):
+        job = 'job_' + '1' * 32
+        wrong = 'job_' + '2' * 32
+        self.page.add_init_script("sessionStorage.setItem('sls-announcement-job'," + json.dumps(job) + ")")
+        poll = {'result': {'success': True, 'state': 'complete', 'job_id': wrong}}
+        def respond(route):
+            self.assertEqual(route.request.method, 'GET')
+            route.fulfill(status=200, content_type='application/json', body=json.dumps(poll['result']))
+        self.page.route('**/*slsmassnotifyserver_action=announcement_job*', respond)
+        self.load()
+        result = self.page.locator('#dashboard-sls-mass-notify-announcement-result')
+        result.wait_for()
+        submit = self.page.locator('#dashboard-sls-mass-notify-announcement-submit')
+        self.assertEqual(self.page.evaluate("sessionStorage.getItem('sls-announcement-job')"), job)
+        self.assertTrue(submit.is_disabled())
+        self.assertNotIn('Announcement submitted', result.inner_text())
+        poll['result'] = {'success': True, 'state': 'complete', 'job_id': job}
+        self.page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        self.page.wait_for_function("sessionStorage.getItem('sls-announcement-job') === null")
+        self.assertTrue(submit.is_enabled())
+        self.assertIn('Announcement submitted', result.inner_text())
+        self.assertEqual([row for row in self.fixture_requests() if row[1] == 'POST'], [])
 
     def assert_contained(self):
         self.assertEqual(self.external, [], 'Widget attempted an external request')

@@ -239,7 +239,10 @@ run() {
         for method in ('module_registry_exists','remove_freepbx_manager_users','remove_bundled_system_recordings','verify_stock_module','refresh_dashboard_hook_index','run_fwconsole'):
             with self.subTest(method=method):
                 result=subprocess.run(['/bin/bash','-c','source "$1"; "$2" dashboard','_',str(candidate),method],capture_output=True,text=True,timeout=5)
-                self.assertEqual(result.returncode,37,result.stderr)
+                # These verification callbacks turn an exit before native
+                # confirmation into a fixed failure, including our deliberate stop.
+                expected = 1 if method in ('verify_stock_module', 'refresh_dashboard_hook_index') else 37
+                self.assertEqual(result.returncode,expected,result.stderr)
                 self.assertIn('FIXTURE_UID='+str(self.account.pw_uid),result.stderr)
                 self.assertNotIn('FIXTURE_UID=0\n',result.stderr)
 

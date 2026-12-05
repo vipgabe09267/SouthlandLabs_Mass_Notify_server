@@ -30,6 +30,7 @@ function installWidgetTransport(target) {
     vm.runInContext(source.slice(source.indexOf('\tasync function widgetRequest('),source.indexOf("\troot.setAttribute('data-ready'")),target);
 }
 installWidgetTransport(context);
+vm.runInContext(source.slice(source.indexOf('\tfunction jobPending(data)'), source.indexOf('\tfunction renderDeliveryStatus(data)')), context);
 vm.runInContext(source.slice(start, end), context);
 const drain = () => new Promise(resolve => setImmediate(resolve));
 // Use the actual receipt renderer to check failure visibility and text-only output.
@@ -52,7 +53,7 @@ assert.strictEqual(panel.querySelector('details').open,true,'Failed destinations
 assert(panel.querySelector('details').querySelector('ul').children[0].textContent.includes('<img src=x'));
 const first = 'job_' + 'a'.repeat(32);
 const second = 'job_' + 'b'.repeat(32);
-const complete = {state: 'complete', success: true, created_at: new Date().toISOString(), receipt_poll_pending: true,
+const complete = {state: 'complete', success: true, job_id: first, created_at: new Date().toISOString(), receipt_poll_pending: true,
     receipts: [{channel:'desktop', state:'published'}]};
 (async () => {
     let cooldownRequests=0, cooldownResolve, now=1000000, interval;
@@ -72,7 +73,7 @@ const complete = {state: 'complete', success: true, created_at: new Date().toISO
     cooldownContext.document.hidden=false;listeners.visibilitychange();interval.fn();listeners.focusin();
     assert.strictEqual(cooldownRequests,1,'Parallel cooldown requests were allowed');
     cooldownResolve({cooldowns:{announcement:{remaining:17}}});await drain();
-    assert.strictEqual(cooldownContext.remaining,17);assert.strictEqual(cooldownContext.deliveryOutcomeUnknown,false);
+    assert.strictEqual(cooldownContext.remaining,17);assert.strictEqual(cooldownContext.deliveryOutcomeUnknown,true);
     now+=5000;listeners.focusin();assert.strictEqual(cooldownRequests,1,'Focus changes caused rapid polling');
     now+=5000;listeners.focusin();assert.strictEqual(cooldownRequests,2,'Focused controls did not refresh current cooldown');
     cooldownResolve({cooldowns:{announcement:{remaining:0}}});await drain();
@@ -92,7 +93,7 @@ const complete = {state: 'complete', success: true, created_at: new Date().toISO
     context.rememberJob(second);
     resolveFetch(complete); await drain();
     assert.strictEqual(context.activeJob, second, 'Late first-job response overwrote second send');
-    context.pollJob(); resolveFetch(complete); await drain();
+    context.pollJob(); resolveFetch({...complete,job_id:second}); await drain();
     assert.strictEqual(context.receiptJob, second);
     context.receiptDeadline = Date.now()-1;
     const bounded = requests; context.pollJob(); assert.strictEqual(requests, bounded, 'Receipt polling exceeded ten minutes');

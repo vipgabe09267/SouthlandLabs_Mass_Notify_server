@@ -210,6 +210,13 @@ permission error or partial read leaves existing entries untouched and stops
 installation with a specific message. Only the exact current-user “no crontab”
 result is treated as an empty initial configuration.
 
+Debian can display a carriage return as the literal text `\r` and a backspace as
+`\b` in `crontab -l`. The installer checks the original bytes when it sees
+either sequence. It preserves CRLF line endings and literal backslashes. A
+backspace or a carriage return embedded within a line stops the update for
+administrator review. If another writer changes the table during preparation,
+wait for that writer to finish and retry using the current table.
+
 ## FreePBX Framework updates
 
 Before approving a Framework change in **Admin → Module Admin**, compare the proposed version with the SLL advisory on the confirmation page. The v0.2.0-beta installer supports FreePBX 17 with Framework 17.0.33 or later. Stock package checks cover 17.0.33, 17.0.33.1 through 17.0.33.5, and 17.0.34. A new package or a customized installation can need independent review. Keep a verified backup of site branding and other Framework changes.
@@ -243,6 +250,14 @@ Redirects and access-controlled routes are reported as limited observations,
 without following redirects or supplying web credentials. They still require
 an administrator's authenticated browser check. Response bodies are bounded
 and excluded from diagnostics and installer logs.
+
+A Dashboard recipient review uses the current FreePBX sign-in. If the PBX returns
+a sign-in or access page, keep the draft tab open to copy your text. Sign in
+to FreePBX in another tab and reopen the
+Dashboard. An administrator can check the account's SLL Mass Notify section
+permission if access is still denied. A failed recipient review has not sent
+the announcement. If the final Send button was already pressed and the result
+is unconfirmed, check Notification Logs and the saved job before submitting again.
 
 The report also includes prerequisites, Apache configuration, requested resource
 allocation and the latest recorded installer phase and stage. Its default probe

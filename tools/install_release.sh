@@ -172,7 +172,7 @@ URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="41e250fb26289b4b4b1e54c623d0a0e22645324b62e2e893a645a1c62dd62504"
+EXPECTED_TGZ_SHA256="4a6a63fd028f8c2fbe6b2eb724b7fef858c3feae16448d6922b22dab7ff83f55"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -2362,12 +2362,16 @@ for line in config.splitlines():
     if name=="directoryindex":
         reviewed={"index.php","index.html","index.htm","index.xhtml","index.cgi","index.pl"}
         lines.append(name+" "+(" ".join(parts[1:]) if parts[1:] and set(parts[1:])<=reviewed else "UNKNOWN")); continue
+    if name in {"proxypreservehost","requestheader"}:
+        # Apache retains quoted argument spelling in its effective inventory.
+        parts=[re.sub(r"^([\x22\x27])([A-Za-z0-9:-]+)\1$",r"\2",word) for word in parts]
     if name in controlled:
         argument=" ".join(parts[1:]).lower()
         lines.append(name+" "+(argument if argument in controlled[name] else "UNKNOWN"));continue
-    if name=="requestheader" and [word.lower() for word in parts[1:]] in (
-            ["unset","x-client-verify"], ["unset","x-client-s-dn"]):
-        lines.append("requestheader unset "+parts[2].lower());continue
+    if name=="requestheader" and len(parts)==3 and parts[1].lower()=="unset":
+        header=parts[2].lower().removesuffix(":")
+        if header in {"x-client-verify","x-client-s-dn"}:
+            lines.append("requestheader unset "+header);continue
     if name in blocked_values:
         lines.append(name+" UNKNOWN");continue
     if name in {"addtype","removetype"}:
@@ -2459,7 +2463,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '865132a79f37fc6d5ada7f3ec416eb3d2ab676874cf8bb5793c29920ade4bd7a'):
+                        or hashlib.sha256(source).hexdigest() != '935e80300888b43e11ee3b9e5a1d51f2fdc58d21a32e42a7e45332a488aba8ce'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -2825,6 +2829,8 @@ print(json.dumps(list(dict.fromkeys((name, 'sls_mass_notify')))))
 PYAMINAMES
 )" || return 1
   SLS_RECOVERY_AMI_NAMES="$ami_names" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 require "/etc/freepbx.conf";
 $stmt = \FreePBX::Database()->prepare("SELECT * FROM modules WHERE modulename = ?");
 $stmt->execute(["slsmassnotifyserver"]);
@@ -2871,6 +2877,7 @@ $encoded = json_encode(["schema" => 3, "row" => $row ?: null, "recordings" => $r
     "ami_names" => $amiNames, "ami_rows" => $amiRows, "ami_table_present" => $amiTablePresent], JSON_THROW_ON_ERROR);
 if (strlen($encoded) > 1044480) { throw new \RuntimeException("Scoped installation recovery metadata exceeds its bounded private snapshot; no integration was changed"); }
 echo $encoded;
+$sllStatus = 0;
 exit(0);
 ' >"$RECOVERY_DIR/module-registration.json" || return 1
   chmod 0600 "$RECOVERY_DIR/module-registration.json" || return 1
@@ -2957,6 +2964,8 @@ restore_module_registration() {
   # Root supplies a read-only stdin descriptor; PHP runs as asterisk and never
   # receives access to the private recovery directory or executable snapshots.
   php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 require "/etc/freepbx.conf";
 $raw = stream_get_contents(STDIN, 1048577);
 if (strlen($raw) > 1048576) { throw new \RuntimeException("Oversized registration snapshot"); }
@@ -3228,6 +3237,7 @@ require_once "/var/www/html/admin/modules/dashboard/classes/DashboardHooks.class
 $dashboard = \FreePBX::Dashboard();
 $order = $dashboard->getConfig("visualorder");
 $dashboard->setConfig("allhooks", \DashboardHooks::genHooks(is_array($order) ? $order : []));
+$sllStatus = 0;
 exit(0);
 ' < <(registration_recovery_input) >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
 }
@@ -3782,6 +3792,8 @@ require_freepbx() {
     }
   done
   php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 $bootstrap_settings = ["freepbx_auth" => false, "skip_astman" => true];
 require "/etc/freepbx.conf";
 \FreePBX::Database()->query("SELECT 1");
@@ -3798,6 +3810,7 @@ if ($managerPort < 1 || $managerPort > 65535) {
     fwrite(STDERR, "FreePBX ASTMANAGERPORT is invalid.\n");
     exit(1);
 }
+$sllStatus = 0;
 exit(0);
 ' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
     log "FreePBX bootstrap or database access failed. See $LOG_FILE."
@@ -10759,23 +10772,28 @@ sync_module_version() {
 module_registered_at_expected_version() {
   [ -n "$CANDIDATE_RELEASE_VERSION" ] || return 1
   SLS_MASS_NOTIFY_MODULE="$MODULE" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 require "/etc/freepbx.conf";
 $module = getenv("SLS_MASS_NOTIFY_MODULE") ?: "slsmassnotifyserver";
 $stmt = \FreePBX::Database()->prepare("SELECT version, enabled FROM modules WHERE modulename = ?");
 $stmt->execute([$module]);
 $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
-exit(count($rows) === 1 && ($rows[0]["version"] ?? null) === $argv[1]
-    && in_array($rows[0]["enabled"] ?? null, [1, "1"], true) ? 0 : 1);
+$sllStatus = count($rows) === 1 && ($rows[0]["version"] ?? null) === $argv[1]
+    && in_array($rows[0]["enabled"] ?? null, [1, "1"], true) ? 0 : 1;
+exit($sllStatus);
 ' "$CANDIDATE_RELEASE_VERSION" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
 }
 
 install_native_module() {
   SLS_NATIVE_INSTALL_MODULE="$1" SLS_NATIVE_INSTALL_ACTION="${2:-install}" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 require "/etc/freepbx.conf";
 $module = getenv("SLS_NATIVE_INSTALL_MODULE");
-if (!in_array($module, ["slsmassnotifyserver", "framework", "dashboard", "backup", "recordings"], true)) { exit(2); }
+if (!in_array($module, ["slsmassnotifyserver", "framework", "dashboard", "backup", "recordings"], true)) { exit($sllStatus = 2); }
 $action = getenv("SLS_NATIVE_INSTALL_ACTION");
-if (!in_array($action, ["install", "enable"], true)) { exit(2); }
+if (!in_array($action, ["install", "enable"], true)) { exit($sllStatus = 2); }
 $report = static function ($result) {
     if (!is_array($result)) { return; }
     foreach (array_slice($result, 0, 10) as $message) {
@@ -10791,36 +10809,37 @@ $freepbx->Modules->loadAllFunctionsInc();
 $modules = \module_functions::create();
 $info = $modules->getinfo($module);
 $record = $info[$module] ?? null;
-if (!is_array($record) || !is_string($record["version"] ?? null) || $record["version"] === "") { exit(3); }
+if (!is_array($record) || !is_string($record["version"] ?? null) || $record["version"] === "") { exit($sllStatus = 3); }
 $expected = $record["version"];
 if (($record["status"] ?? null) === MODULE_STATUS_DISABLED) {
     $result = $modules->enable($module, false, false);
     if ($result !== true) {
-        fwrite(STDERR, "Native FreePBX module enable was refused.\n"); $report($result); exit(4);
+        fwrite(STDERR, "Native FreePBX module enable was refused.\n"); $report($result); exit($sllStatus = 4);
     }
     $info = $modules->getinfo($module); $record = $info[$module] ?? null;
 }
 if (!is_array($record) || !in_array($record["status"] ?? null,
     [MODULE_STATUS_ENABLED, MODULE_STATUS_NOTINSTALLED, MODULE_STATUS_NEEDUPGRADE], true)) {
-    fwrite(STDERR, "Native FreePBX module status cannot enter installation.\n"); exit(5);
+    fwrite(STDERR, "Native FreePBX module status cannot enter installation.\n"); exit($sllStatus = 5);
 }
 if ($action === "enable" && ($record["status"] ?? null) !== MODULE_STATUS_ENABLED) {
-    fwrite(STDERR, "The existing module needs administrator-managed installation before it can be enabled.\n"); exit(5);
+    fwrite(STDERR, "The existing module needs administrator-managed installation before it can be enabled.\n"); exit($sllStatus = 5);
 }
 if ($action === "install") {
     $result = $modules->install($module, false, false);
     if ($result !== true) {
         fwrite(STDERR, "Native FreePBX module installation was refused. Preserve the installer log and recovery evidence.\n");
-        $report($result); exit(6);
+        $report($result); exit($sllStatus = 6);
     }
 }
 $statement = \FreePBX::Database()->prepare("SELECT version, enabled FROM modules WHERE modulename = ?");
 $statement->execute([$module]); $rows = $statement->fetchAll(\PDO::FETCH_ASSOC);
 if (count($rows) !== 1 || ($rows[0]["version"] ?? null) !== $expected
     || !in_array($rows[0]["enabled"] ?? null, [1, "1"], true)) {
-    fwrite(STDERR, "Native FreePBX module registration did not match the completed installation.\n"); exit(7);
+    fwrite(STDERR, "Native FreePBX module registration did not match the completed installation.\n"); exit($sllStatus = 7);
 }
 echo "Native FreePBX module installation and registration verified.\n";
+$sllStatus = 0;
 exit(0);
 '
 }
@@ -11286,6 +11305,10 @@ verify_dashboard_integration() {
   }
 
   php -r '
+$verified = false;
+register_shutdown_function(static function () use (&$verified) {
+    if (!$verified) { exit(1); }
+});
 require "/etc/freepbx.conf";
 $dashboard = \FreePBX::Dashboard();
 $hooks = $dashboard->getConfig("allhooks");
@@ -11303,17 +11326,44 @@ if (!$found) {
     fwrite(STDERR, "Mass Notify announcement hook is absent from the persisted Dashboard index.\n");
     exit(1);
 }
-require_once "/var/www/html/admin/modules/dashboard/sections/SlsMassNotifyAnnouncement.class.php";
+require_once $argv[1];
 $section = new \FreePBX\modules\Dashboard\Sections\SlsMassNotifyAnnouncement();
-$html = $section->getContent("sls_mass_notify_announcement");
-if (strpos($html, "dashboard-sls-mass-notify-announcement") === false
-    || strpos($html, "Unable to load Mass Notify") !== false) {
-    fwrite(STDERR, "Mass Notify announcement panel did not render successfully.\n");
+$hasControl = static function ($html, string $selector): bool {
+    $document = new DOMDocument();
+    if (!is_string($html) || $html === "" ||
+        !$document->loadHTML($html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)) {
+        return false;
+    }
+    return (new DOMXPath($document))->evaluate("count(" . $selector . ")") === 1.0;
+};
+// The native CLI has no logged-in administrator. Exercise the real hook in
+// that state, then render both branches of the installed view with empty data.
+$restricted = "//*[contains(concat(\" \", normalize-space(@class), \" \"), \" sls-dashboard-access-restricted \")]";
+if (!$hasControl($section->getContent("sls_mass_notify_announcement"), $restricted)) {
+    fwrite(STDERR, "Mass Notify Dashboard did not render its access-restricted panel.\n");
     exit(1);
 }
-echo "Mass Notify Dashboard announcement panel verified (" . strlen($html) . " bytes).\n";
+$widget = "//*[@id=\"dashboard-sls-mass-notify-announcement\"]";
+$form = "//form[@id=\"dashboard-sls-mass-notify-announcement-form\" and @method=\"post\" and input[@name=\"slsmassnotifyserver_action\" and @value=\"send_announcement\"]]";
+foreach ([false, true] as $setupComplete) {
+    $html = load_view($argv[2], [
+        "setup_complete" => $setupComplete,
+        "source_picker_choices" => [],
+        "recipient_selection_view" => $argv[3] . "/recipient_selection.php",
+        "system_recording_options_view" => $argv[3] . "/system_recording_options.php",
+    ]);
+    $control = $setupComplete
+        ? $form . "//button[@id=\"dashboard-sls-mass-notify-announcement-submit\" and @type=\"submit\"]"
+        : "//button[@id=\"dashboard-sls-setup-open\" and @type=\"button\"]";
+    if (!$hasControl($html, $widget . $control)) {
+        fwrite(STDERR, "Mass Notify Dashboard " . ($setupComplete ? "announcement form" : "setup button") . " did not render successfully.\n");
+        exit(1);
+    }
+}
+echo "Mass Notify Dashboard restricted section, setup button and announcement form verified.\n";
+$verified = true;
 exit(0);
-' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+' "$dashboard_section" "$dashboard_view" "/var/www/html/admin/modules/$MODULE/views" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
     log "Dashboard announcement hook or panel rendering verification failed. See $LOG_FILE."
     exit 1
   }
@@ -11518,6 +11568,23 @@ if record:
   return 1
 }
 
+verify_generated_media_directory() {
+  sls_as_asterisk /usr/bin/python3 -I -c '
+import os, runpy, stat, sys
+path = sys.argv[1]
+if not os.path.isdir(path):
+    raise SystemExit("Generated-media directory is missing.")
+open_directory = runpy.run_path("/usr/local/bin/sls_mass_notify/sls_notify.py")["generated_asset_directory"]
+_, descriptor = open_directory(path)
+try:
+    info = os.fstat(descriptor)
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (os.geteuid(), os.getegid(), 0o755):
+        raise SystemExit("Generated-media directory must be asterisk-owned with mode 0755.")
+finally:
+    os.close(descriptor)
+' "$1"
+}
+
 snapshot_install_media() {
   # Probe output lives under a web-writable tree. Open one stable, bounded
   # descriptor as the producing UID before inspecting the image or its digest.
@@ -11705,6 +11772,8 @@ verify_touched_module_signatures() {
   local module_name
   for module_name in "$MODULE" dashboard framework; do
     SLS_MASS_NOTIFY_MODULE="$module_name" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 require "/etc/freepbx.conf";
 $module = getenv("SLS_MASS_NOTIFY_MODULE");
 $gpg = \FreePBX::GPG();
@@ -11721,6 +11790,7 @@ $valid = is_array($result)
 if (!$valid) {
     exit(1);
 }
+$sllStatus = 0;
 exit(0);
 ' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
       log "FreePBX signature verification did not return trusted/good for $module_name. See $LOG_FILE."
@@ -11843,6 +11913,8 @@ verify_install() {
   done
   verification_operation backup_enrollment_failed "Check the Backup module, native adapter and enrolled module-based backup jobs."
   if ! php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 require "/etc/freepbx.conf";
 $freepbx = \FreePBX::Create();
 if (!$freepbx->Modules->checkStatus("backup")) {
@@ -11852,20 +11924,21 @@ if (!$freepbx->Modules->checkStatus("backup")) {
 $available = $freepbx->Backup->getModules();
 if (!is_array($available) || !isset($available["slsmassnotifyserver"])) {
     fwrite(STDERR, "FreePBX did not discover the Mass Notify native backup adapter.\n");
-    exit(2);
+    exit($sllStatus = 2);
 }
 $health = $freepbx->Slsmassnotifyserver->getFreePbxBackupHealth();
 $jobs = $health["jobs"] ?? null;
 $enrolled = $health["enrolled"] ?? null;
 if (!is_int($jobs) || $jobs < 0 || $jobs !== $enrolled || ($health["state"] ?? "") !== "ok") {
     fwrite(STDERR, "Mass Notify backup enrollment verification failed.\n");
-    exit(3);
+    exit($sllStatus = 3);
 }
 if ($jobs === 0) {
     echo "Native FreePBX backup adapter verified; this PBX has no administrator-defined module backup jobs yet.\n";
 } else {
     echo "Native FreePBX backup adapter verified and enrolled in {$enrolled} module backup job(s).\n";
 }
+$sllStatus = 0;
 exit(0);
 ' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
     log "Native FreePBX backup integration verification failed. See $LOG_FILE."
@@ -12006,6 +12079,8 @@ exit(0);
       }
   done
   php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
 require "/etc/freepbx.conf";
 $required = [
     "custom/SLS_Mass_Notify_Paging_Tone_Opening",
@@ -12021,6 +12096,7 @@ foreach ($required as $filename) {
         exit(1);
     }
 }
+$sllStatus = 0;
 exit(0);
 ' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
     log "Bundled sounds were not registered with FreePBX System Recordings. See $LOG_FILE."
@@ -12162,6 +12238,10 @@ PY
     exit 1
   }
   verification_operation media_delivery_failed "Check the media directory, image renderer, qualified local route and configured access policy."
+  verify_generated_media_directory /var/www/html/sls_mass_notify || {
+    log "The notification publisher rejected the generated-media directory. Check its ownership, permissions and FreePBX chown exclusions."
+    exit 1
+  }
   media_probe="/var/www/html/sls_mass_notify/installer-render-check-$$.png"
   media_fetch="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-render-fetch.XXXXXX")"
   rm -f "$media_probe"

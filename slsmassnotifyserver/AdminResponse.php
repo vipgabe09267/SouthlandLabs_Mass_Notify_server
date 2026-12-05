@@ -20,6 +20,9 @@ final class AdminResponse
 
     public static function requireClearBuffers(): void
     {
+        // A Framework hook may have flushed the response before the module
+        // runs. The browser can no longer receive a clean action receipt.
+        if (headers_sent()) { exit; }
         if (self::clearBuffers()) { return; }
         if (!headers_sent()) {
             http_response_code(503);

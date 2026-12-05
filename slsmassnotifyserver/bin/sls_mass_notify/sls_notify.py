@@ -2042,6 +2042,9 @@ def send_notify(ami, target, xml_payload, phone_format="yealink", target_field="
             or not isinstance(coordination_deadline,(int,float)) or not math.isfinite(coordination_deadline)):
         raise ValueError('Invalid live-page coordination deadline')
     content_type = notify_content_type_for_format(phone_format)
+    # Asterisk parses AMI Variable headers as comma-separated arguments and
+    # removes unescaped double quotes and backslashes before building the SIP body.
+    content_value = xml_payload.replace('\\', '\\\\').replace('"', '\\"').replace(',', '\\,')
     attempts = []
     def coordination_budget():
         return {} if coordination_deadline is None else {'timeout':min(2,max(.05,coordination_deadline-time.monotonic()))}
@@ -2056,7 +2059,7 @@ def send_notify(ami, target, xml_payload, phone_format="yealink", target_field="
                 "Variable": [
                     f"Event={event_name}",
                     f"Content-Type={content_type}",
-                    f"Content={xml_payload}",
+                    f"Content={content_value}",
                 ],
             })
             _cluster_guard.finish(claim, uncertain=False, category='ami_response_received', **coordination_budget())
@@ -2298,6 +2301,10 @@ def strict_json_mapping(raw, maximum):
 
 class ScheduledStartExpired(SubmissionSuppressed):
     """No new submission was made at this guarded boundary."""
+
+
+class AnnouncementImagePreparationError(RuntimeError):
+    """The initial announcement image failed before any notification was submitted."""
 
 
 def lightning_submission_guard(context, phones, desktops):
@@ -3096,7 +3103,13 @@ def push_announcement(config, message, targets, print_results=True, api_publish=
     excluded = audio_only_visual_exclusions(config)
     requested_extensions = sorted(set(targets or []) - excluded)
     if image:
-        xml_payload = build_announcement_image_xml(config, message, title, background_color, background_image, timeout_seconds)
+        try:
+            xml_payload = build_announcement_image_xml(config, message, title, background_color, background_image, timeout_seconds)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            if not api_only:
+                raise AnnouncementImagePreparationError(str(exc)) from exc
+            logging.error("Phone image unavailable for desktop publication; retaining text XML: %s", exc)
+            xml_payload = build_announcement_xml(message, timeout_seconds, title)
     else:
         xml_payload = build_announcement_xml(message, timeout_seconds, title)
     if clear_visual_owner:
@@ -3471,6 +3484,10 @@ def main():
     except ScheduledStartExpired:
         print('SLS_SUBMISSION_REJECTED schedule_deadline_expired', flush=True)
         return 78
+    except AnnouncementImagePreparationError as exc:
+        logging.error("Announcement image preparation failed before submission: %s", exc)
+        print('SLS_SUBMISSION_REJECTED visual_media_preparation', flush=True)
+        return 79
     except Exception as exc:
         logging.error("Fatal startup error: %s", exc)
         print(f"ERROR: {exc}", file=sys.stderr)

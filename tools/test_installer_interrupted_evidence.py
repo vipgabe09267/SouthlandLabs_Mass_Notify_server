@@ -41,11 +41,11 @@ import importlib.util,os,pathlib,signal,sys
 spec=importlib.util.spec_from_file_location('child_permission',sys.argv[1])
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 replace=module.os.replace
-def die_after_publish(*args,**kwargs):
-    result=replace(*args,**kwargs)
+def die_during_publish(*args,**kwargs):
+    if sys.argv[5]=='after': replace(*args,**kwargs)
     os.kill(os.getpid(),signal.SIGKILL)
-module.os.replace=die_after_publish
-module.protect_chown(*map(pathlib.Path,sys.argv[2:]))
+module.os.replace=die_during_publish
+module.protect_chown(*map(pathlib.Path,sys.argv[2:5]),scope='runtime')
 '''
 
 
@@ -252,19 +252,30 @@ class ChownPublication(unittest.TestCase):
         config.write_bytes(original); os.chown(config, uid, gid); config.chmod(mode)
         return config, private / 'snapshot.json', approval, original
 
+    def test_interrupt_before_native_config_write_leaves_both_runtime_rules_unpublished(self):
+        with tempfile.TemporaryDirectory(dir='/run') as name:
+            config, snapshot, approval, original = self.paths(Path(name), 0, 0, 0o644)
+            result = subprocess.run([sys.executable, '-I', '-c', CHOWN_CHILD,
+                str(HELPERS / 'sls_legacy_permissions.py'), str(config), str(snapshot), str(approval), 'before'],
+                capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+            self.assertEqual(config.read_bytes(), original)
+            self.assertFalse(permission.restore_chown(config,snapshot)['restored'])
+
     def test_final_metadata_is_applied_before_native_config_becomes_visible(self):
         account = pwd.getpwnam('asterisk')
         for uid, gid, mode in [(0, 0, 0o644), (account.pw_uid, account.pw_gid, 0o664)]:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir='/run') as name:
                 config, snapshot, approval, original = self.paths(Path(name), uid, gid, mode)
                 result = subprocess.run([sys.executable, '-I', '-c', CHOWN_CHILD,
-                    str(HELPERS / 'sls_legacy_permissions.py'), str(config), str(snapshot), str(approval)],
+                    str(HELPERS / 'sls_legacy_permissions.py'), str(config), str(snapshot), str(approval), 'after'],
                     capture_output=True, text=True, timeout=8)
                 self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
                 info = config.stat()
                 self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)), (uid, gid, mode))
-                self.assertEqual(config.read_bytes(), permission.chown_transform(original))
+                self.assertEqual(config.read_bytes(), permission.chown_transform(original,scope='runtime'))
                 self.assertTrue(permission.restore_chown(config, snapshot)['ok'])
+                self.assertFalse(permission.restore_chown(config, snapshot)['restored'])
                 self.assertEqual(config.read_bytes(), original)
 
     def test_legacy_exact_root_private_afterimage_can_restore_from_protected_snapshot(self):

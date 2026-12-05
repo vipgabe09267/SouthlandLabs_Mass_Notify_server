@@ -41,11 +41,14 @@ NAMES = ('enterprise-worker.lock', 'announcement-activity.lock', 'mass-notificat
 CONFIG_KEYRING = Path('/etc/sls-mass-notify/config-keys.json')
 DATA = '/var/lib/asterisk/SLS_Mass_Notifications_Plugin'
 RECOVERY_ROOT = '/var/www/html/admin/modules/.sls-mass-notify-recovery'
+MEDIA_ROOT = '/var/www/html/sls_mass_notify'
 MAX_CHOWN = 512 * 1024
 CHOWN_BLOCK = ('\n; BEGIN SLS MASS NOTIFY DATA PERMISSIONS\n[blacklist]\n'
                'directory = ' + DATA + '\n; END SLS MASS NOTIFY DATA PERMISSIONS\n').encode()
 RECOVERY_CHOWN_BLOCK = ('\n; BEGIN SLS MASS NOTIFY MODULE RECOVERY PERMISSIONS\n[blacklist]\n'
     'directory = ' + RECOVERY_ROOT + '\n; END SLS MASS NOTIFY MODULE RECOVERY PERMISSIONS\n').encode()
+MEDIA_CHOWN_BLOCK = ('\n; BEGIN SLS MASS NOTIFY GENERATED MEDIA PERMISSIONS\n[blacklist]\n'
+    'directory = ' + MEDIA_ROOT + '\n; END SLS MASS NOTIFY GENERATED MEDIA PERMISSIONS\n').encode()
 
 
 class PermissionRecoveryError(RuntimeError):
@@ -504,11 +507,14 @@ def repair(data, approval, *, timeout=120):
 
 def chown_transform(raw, *, scope='data'):
     """Use the native LoadConfig section/repeated-key contract; keep original bytes."""
-    if scope not in ('data', 'recovery'):
+    if scope == 'runtime':
+        return chown_transform(chown_transform(raw), scope='media')
+    rules = {'data': (DATA, CHOWN_BLOCK, 'DATA'),
+             'recovery': (RECOVERY_ROOT, RECOVERY_CHOWN_BLOCK, 'MODULE RECOVERY'),
+             'media': (MEDIA_ROOT, MEDIA_CHOWN_BLOCK, 'GENERATED MEDIA')}
+    if scope not in rules:
         raise PermissionRecoveryError('Unknown SLL ownership exclusion scope')
-    target = DATA if scope == 'data' else RECOVERY_ROOT
-    block = CHOWN_BLOCK if scope == 'data' else RECOVERY_CHOWN_BLOCK
-    label = 'DATA' if scope == 'data' else 'MODULE RECOVERY'
+    target, block, label = rules[scope]
     if len(raw) > MAX_CHOWN or b'\x00' in raw:
         raise PermissionRecoveryError('FreePBX chown configuration is oversized or malformed')
     try: text = raw.decode('utf-8')
@@ -558,8 +564,11 @@ def chown_transform(raw, *, scope='data'):
     if scope == 'recovery' and raw.endswith(CHOWN_BLOCK + RECOVERY_CHOWN_BLOCK):
         return raw[:-len(CHOWN_BLOCK + RECOVERY_CHOWN_BLOCK)] + RECOVERY_CHOWN_BLOCK + CHOWN_BLOCK
     if excluded: return raw
-    if scope == 'recovery' and raw.endswith(CHOWN_BLOCK):
-        return raw[:-len(CHOWN_BLOCK)] + RECOVERY_CHOWN_BLOCK + CHOWN_BLOCK
+    if scope == 'recovery':
+        for suffix in (MEDIA_CHOWN_BLOCK + CHOWN_BLOCK, MEDIA_CHOWN_BLOCK):
+            if raw.endswith(suffix): return raw[:-len(suffix)] + block + suffix
+    if scope in ('recovery', 'media') and raw.endswith(CHOWN_BLOCK):
+        return raw[:-len(CHOWN_BLOCK)] + block + CHOWN_BLOCK
     return raw + block
 
 
@@ -657,14 +666,14 @@ def protect_chown(path, snapshot, approval, *, scope='data'):
         original, info = config_read(parent, path.name, account)
         # Inspect the runtime block before adding permanent installer metadata.
         # Existing runtime snapshots retain their original transformation bytes.
-        if scope == 'recovery': chown_transform(original or b'')
+        if scope == 'recovery': chown_transform(original or b'', scope='runtime')
         installed = chown_transform(original or b'', scope=scope)
         record = {'schema': 1, 'path': str(path), 'existed': original is not None,
                   'original_base64': base64.b64encode(original or b'').decode(),
                   'uid': info.st_uid if info else 0, 'gid': info.st_gid if info else 0,
                   'mode': stat.S_IMODE(info.st_mode) if info else 0o644,
                   'installed_sha256': hashlib.sha256(installed).hexdigest(), 'changed': installed != original}
-        if scope == 'recovery': record['scope'] = 'recovery'
+        if scope != 'data': record['scope'] = scope
         snapshot_write(snapshot, record, account)
         current, current_info = config_read(parent, path.name, account)
         if current != original or (info is not None and identity(current_info) != identity(info)):
@@ -679,7 +688,7 @@ def restore_chown(path, snapshot):
     if os.geteuid() != 0: raise PermissionRecoveryError('SLL chown recovery requires root')
     account = pwd.getpwnam('asterisk'); path = Path(path)
     record = snapshot_read(snapshot, account)
-    if isinstance(record, dict) and record.get('scope', 'data') != 'data':
+    if isinstance(record, dict) and record.get('scope', 'data') not in ('data', 'runtime'):
         raise PermissionRecoveryError('Module recovery ownership protection is retained with installer evidence; it is not a runtime rollback snapshot')
     if (not isinstance(record, dict) or type(record.get('schema')) is not int or record['schema'] != 1 or record.get('path') != str(path)
             or type(record.get('existed')) is not bool or type(record.get('changed')) is not bool
@@ -689,9 +698,10 @@ def restore_chown(path, snapshot):
     try: original = base64.b64decode(record['original_base64'], validate=True)
     except (KeyError, ValueError, TypeError):
         raise PermissionRecoveryError('SLL chown recovery snapshot contents are malformed') from None
-    if len(original) > MAX_CHOWN or hashlib.sha256(chown_transform(original)).hexdigest() != record.get('installed_sha256'):
+    installed = chown_transform(original, scope=record.get('scope', 'data'))
+    if len(original) > MAX_CHOWN or hashlib.sha256(installed).hexdigest() != record.get('installed_sha256'):
         raise PermissionRecoveryError('SLL chown recovery snapshot transformation is invalid')
-    if (not record['existed'] and original or record['changed'] != (chown_transform(original) != original)
+    if (not record['existed'] and original or record['changed'] != (installed != original)
             or not record['existed'] and (record['uid'], record['gid'], record['mode']) != (0, 0, 0o644)):
         raise PermissionRecoveryError('SLL chown recovery snapshot state is inconsistent')
     parent = directory(path.parent, account)
@@ -721,15 +731,21 @@ def remove_chown(path):
     account = pwd.getpwnam('asterisk'); path = Path(path); parent = directory(path.parent, account)
     try:
         body, info = config_read(parent, path.name, account)
-        if body is None or b'BEGIN SLS MASS NOTIFY DATA PERMISSIONS' not in body:
+        if body is None:
             return {'ok': True, 'changed': False}
         suffix = b''
         if body.endswith(RECOVERY_CHOWN_BLOCK) and body.count(RECOVERY_CHOWN_BLOCK) == 1:
             suffix = RECOVERY_CHOWN_BLOCK
         runtime_body = body[:-len(suffix)] if suffix else body
-        if not runtime_body.endswith(CHOWN_BLOCK) or body.count(CHOWN_BLOCK) != 1:
-            raise PermissionRecoveryError('The managed SLL exclusion was edited or followed by administrator changes; review before removing it')
-        write_atomic(parent, path, runtime_body[:-len(CHOWN_BLOCK)] + suffix, info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info, account)
+        for block in (CHOWN_BLOCK, MEDIA_CHOWN_BLOCK):
+            marker = block.splitlines()[1][2:]
+            if marker not in runtime_body: continue
+            if not runtime_body.endswith(block) or body.count(marker) != 1:
+                raise PermissionRecoveryError('The managed SLL exclusion was edited or followed by administrator changes; review before removing it')
+            runtime_body = runtime_body[:-len(block)]
+        remaining = runtime_body + suffix
+        if remaining == body: return {'ok': True, 'changed': False}
+        write_atomic(parent, path, remaining, info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info, account)
         return {'ok': True, 'changed': True}
     finally: os.close(parent)
 
@@ -746,7 +762,7 @@ def main():
     if args.action in ('protect-chown', 'protect-recovery-chown', 'restore-chown') and not args.snapshot: parser.error('this action requires --snapshot')
     try:
         if args.action == 'repair': result = repair(args.data, args.approval)
-        elif args.action == 'protect-chown': result = protect_chown(args.chown_config, args.snapshot, args.approval)
+        elif args.action == 'protect-chown': result = protect_chown(args.chown_config, args.snapshot, args.approval, scope='runtime')
         elif args.action == 'protect-recovery-chown': result = protect_chown(args.chown_config, args.snapshot, args.approval, scope='recovery')
         elif args.action == 'restore-chown': result = restore_chown(args.chown_config, args.snapshot)
         else: result = remove_chown(args.chown_config)

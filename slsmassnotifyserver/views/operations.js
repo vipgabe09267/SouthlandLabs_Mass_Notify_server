@@ -4,16 +4,37 @@ function field(label,control){const n=node('label',label,{class:'ops-field'});n.
 function select(options){const n=node('select');options.forEach(([value,label])=>n.append(node('option',label,{value})));return n;}
 async function call(action,payload){
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
+ const recovery=action==='preview'?'Sign in again and review the recipients.':'Sign in again and check saved delivery history before resubmitting.';
+ const invalidResponse='The PBX returned an invalid response. '+recovery;
  try{
   const response=await fetch(data.endpoint||'config.php?display=slsmassnotifyserver_operations',{
-   method:'POST',credentials:'same-origin',cache:'no-store',signal:controller.signal,
+   method:'POST',credentials:'same-origin',cache:'no-store',redirect:'manual',headers:{Accept:'application/json'},signal:controller.signal,
    body:new URLSearchParams({slsmassnotifyserver_action:action,slsmassnotifyserver_csrf:data.csrf,payload:JSON.stringify(payload)})
   });
-  const result=await response.json();
-  if(!result||typeof result!=='object'||Array.isArray(result))throw new Error('The PBX returned an invalid response. Check saved delivery history before resubmitting.');
+  if(response.type==='opaqueredirect'||response.redirected||(response.status>=300&&response.status<400)){
+   throw new Error('The PBX redirected the request. '+recovery);
+  }
+  if(/^(text\/html|application\/xhtml\+xml)\b/i.test(response.headers?.get('Content-Type')||'')){
+   throw new Error('The PBX returned a web page (HTTP '+response.status+'). '+recovery);
+  }
+  let result;
+  try{result=await response.json();}catch{throw new Error(invalidResponse);}
+  if(!result||typeof result.success!=='boolean')throw new Error(invalidResponse);
+  if(action==='job'&&(result.success||result.job_id)&&
+    (result.job_id!==payload.job_id||typeof result.state!=='string'||!result.state))throw new Error(invalidResponse);
+  if(action==='preview'&&result.success&&(result.preview!==true||result.delivery_started!==false))throw new Error(invalidResponse);
+  if(action==='send'&&response.ok){
+   const recorded=typeof result.job_id==='string'&&/^job_[a-f0-9]{32}$/.test(result.job_id)&&typeof result.state==='string'&&result.state.length>0;
+   const approval=result.success&&result.awaiting_approval===true&&result.state==='awaiting_approval'&&result.delivery_started===false&&
+    typeof result.review_id==='string'&&/^review_[a-f0-9]{32}$/.test(result.review_id);
+   if(recorded||approval)return result;
+   if(result.success)throw new Error('The PBX did not confirm this announcement. Check saved delivery history before resubmitting.');
+  }
   if(!response.ok||(!result.success&&!(action==='job'&&result.job_id))){
    const errors=Array.isArray(result.errors)?result.errors.filter(value=>typeof value==='string'):[];
-   throw new Error([typeof result.message==='string'?result.message:'',...errors].filter(Boolean).join('\n')||'The request was rejected.');
+   const rejection=new Error([typeof result.message==='string'?result.message:'',...errors].filter(Boolean).join('\n')||'The request was rejected.');
+   rejection.beforeDelivery=result.delivery_started===false||result.error_code==='delivery_busy'||response.status===401||response.status===403;
+   throw rejection;
   }
   return result;
  }catch(error){
@@ -25,7 +46,7 @@ function close(){if(root.querySelector('#ops-modal-submit').disabled)return;moda
 root.querySelectorAll('[data-close]').forEach(n=>n.addEventListener('click',close));modal.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();close();}if(e.key==='Tab'){const a=[...modal.querySelectorAll('button,input,select,textarea')].filter(n=>!n.disabled&&n.offsetParent!==null);if(e.shiftKey&&document.activeElement===a[0]){e.preventDefault();a[a.length-1].focus();}else if(!e.shiftKey&&document.activeElement===a[a.length-1]){e.preventDefault();a[0].focus();}}});
 function open(title,label){returnFocus=document.activeElement;body.oninput=null;body.replaceChildren();modalStatus.textContent='';root.querySelector('#ops-modal-submit').disabled=false;root.querySelector('#ops-modal-title').textContent=title;root.querySelector('#ops-modal-submit').textContent=label;modal.hidden=false;modalForm.querySelector('button').focus();}
 modalForm.addEventListener('submit',async e=>{e.preventDefault();if(!handler)return;const button=root.querySelector('#ops-modal-submit');button.disabled=true;modalStatus.textContent='Submitting…';try{if(await handler()===false){button.disabled=false;}else{location.reload();}}catch(error){modalStatus.textContent=error.message;button.disabled=false;}});
-if(form){let reviewed='',sent=false,deliveryGeneration=0;const submit=root.querySelector('#ops-submit'),preview=root.querySelector('#ops-preview'),status=root.querySelector('#ops-compose-status');
+if(form){let reviewed='',sent=false,formRevision=0,deliveryGeneration=0;const submit=root.querySelector('#ops-submit'),preview=root.querySelector('#ops-preview'),status=root.querySelector('#ops-compose-status');
 const scheduling=()=>state.can_schedule&&(!state.can_send||form.elements.submission_mode?.value==='schedule');
 function timing(){const fields=root.querySelector('#ops-schedule-fields');if(fields){fields.hidden=!scheduling();fields.querySelectorAll('input,select').forEach(n=>n.disabled=!scheduling());}submit.textContent=scheduling()?'Save schedule':'Send announcement';}
 timing();
@@ -48,18 +69,93 @@ async function trackJob(id){
  }
  if(generation===deliveryGeneration)panel.append(node('p','Automatic receipt refresh ended. Administrators can review the saved job in Delivery details.'));
 }
-function payload(){const delivery={style:form.elements.style.value,background_color:form.elements.background_color.value,audio_mode:form.elements.audio_mode.value,opening_tone:form.elements.opening_tone.value,closing_tone:form.elements.closing_tone.value};Object.keys(state.choices).forEach(key=>{delivery[key]=[...form.querySelectorAll('[data-channel="'+key+'"]:checked')].map(n=>n.value);});return{delivery,title:form.elements.title.value.trim(),message:form.elements.message.value.trim(),...(scheduling()?{name:form.elements.schedule_name.value.trim(),occurrences:[form.elements.run_at.value],recurrence_mode:form.elements.recurrence_mode.value,lateness_minutes:Number(form.elements.lateness_minutes.value)}:{})};}form.addEventListener('input',()=>{timing();root.querySelector('#ops-color').hidden=form.elements.style.value!=='colored';reviewed='';submit.disabled=true;preview.hidden=true;if(sent){sent=false;root.querySelector('#ops-review').disabled=false;}const tones=form.elements.audio_mode.value.startsWith('tones');root.querySelector('#ops-tones').hidden=!tones;if(!tones){form.elements.opening_tone.value='';form.elements.closing_tone.value='';}});form.addEventListener('submit',async e=>{e.preventDefault();const p=payload(),count=Object.keys(state.choices).reduce((n,k)=>n+p.delivery[k].length,0);if(!count){status.textContent='Select at least one recipient.';return;}const button=root.querySelector('#ops-review');button.disabled=true;try{let resolved=null;if(state.can_send)resolved=await call('preview',p);reviewed=JSON.stringify(p);preview.textContent=p.title+'\n\n'+p.message+'\n\n'+count+' selected destination(s) · '+p.delivery.audio_mode.replaceAll('_',' ');const labels={extensions:'Phone extensions',desktop_clients:'Desktop applications',voice_recipient_ids:'External calls',email_recipient_ids:'Email',sms_recipient_ids:'SMS',webhook_ids:'Webhooks',browser_recipient_ids:'Browser subscribers · Labs',connector_ids:'Notification connectors · Labs'};
+function payload(){const delivery={style:form.elements.style.value,background_color:form.elements.background_color.value,audio_mode:form.elements.audio_mode.value,opening_tone:form.elements.opening_tone.value,closing_tone:form.elements.closing_tone.value};Object.keys(state.choices).forEach(key=>{delivery[key]=[...form.querySelectorAll('[data-channel="'+key+'"]:checked')].map(n=>n.value);});return{delivery,title:form.elements.title.value.trim(),message:form.elements.message.value.trim(),...(scheduling()?{name:form.elements.schedule_name.value.trim(),occurrences:[form.elements.run_at.value],recurrence_mode:form.elements.recurrence_mode.value,lateness_minutes:Number(form.elements.lateness_minutes.value)}:{})};}
+form.addEventListener('input',()=>{
+ formRevision++;
+ status.textContent='';
+ timing();root.querySelector('#ops-color').hidden=form.elements.style.value!=='colored';reviewed='';submit.disabled=true;preview.hidden=true;if(sent){sent=false;root.querySelector('#ops-review').disabled=false;}const tones=form.elements.audio_mode.value.startsWith('tones');root.querySelector('#ops-tones').hidden=!tones;if(!tones){form.elements.opening_tone.value='';form.elements.closing_tone.value='';}});
+form.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const revision=formRevision;
+ const button=root.querySelector('#ops-review');
+ if(button.disabled||button.getAttribute('aria-disabled')==='true')return;
+ const p=payload(),count=Object.keys(state.choices).reduce((n,k)=>n+p.delivery[k].length,0);
+ if(!count){status.textContent='Select at least one recipient.';return;}
+ button.setAttribute('aria-disabled','true');
+ button.classList.add('disabled');
+ submit.disabled=true;
+ reviewed='';
+ preview.hidden=true;
+ status.textContent='Reviewing recipients…';
+ try{
+ const resolved=state.can_send?await call('preview',p):null;
+ if(revision!==formRevision)return;
+ reviewed=JSON.stringify(p);
+ preview.textContent=p.title+'\n\n'+p.message+'\n\n'+count+' selected destination(s) · '+p.delivery.audio_mode.replaceAll('_',' ');const labels={extensions:'Phone extensions',desktop_clients:'Desktop applications',voice_recipient_ids:'External calls',email_recipient_ids:'Email',sms_recipient_ids:'SMS',webhook_ids:'Webhooks',browser_recipient_ids:'Browser subscribers · Labs',connector_ids:'Notification connectors · Labs'};
 Object.entries(labels).forEach(([channel,label])=>{const ids=p.delivery[channel]||[];if(!ids.length)return;preview.append(node('p',label+' · '+ids.length));const list=node('ul');ids.forEach(id=>{const row=(state.choices[channel]||[]).find(item=>item.id===id);list.append(node('li',row?row.name:id));});preview.append(list);});
 if(resolved?.unavailable_phones?.length)preview.append(node('p','Currently unavailable phone extensions: '+resolved.unavailable_phones.join(', ')));
 if(p.delivery.sms_recipient_ids.length&&state.readiness){const r=state.readiness;if(r.sms_format==='mms')preview.append(node('p','Budgeted MMS cost: $'+(p.delivery.sms_recipient_ids.length*r.sms_mms_cost_micros/1000000).toFixed(2)+' USD. Provider charges may differ.'));else preview.append(node('p','Budgeted SMS cost per segment for this audience: $'+(p.delivery.sms_recipient_ids.length*r.sms_segment_cost_micros/1000000).toFixed(2)+' USD. Long or Unicode messages use more segments.'));}
-preview.hidden=false;status.textContent='Review the message and selected recipients before submitting.';submit.disabled=false;}catch(error){status.textContent=error.message;}finally{button.disabled=false;}});submit.addEventListener('click',async()=>{const p=payload();if(JSON.stringify(p)!==reviewed||sent)return;submit.disabled=true;root.querySelector('#ops-review').disabled=true;try{const result=await call(scheduling()?'save_schedule':'send',p);status.textContent=result.message||'Submission accepted. Sent announcements cannot be edited or cancelled.';sent=true;reviewed='';if(result.job_id)trackJob(result.job_id);}catch(error){status.textContent=error.message;root.querySelector('#ops-review').disabled=false;reviewed='';}});}
-root.querySelectorAll('[data-template]').forEach(button=>button.addEventListener('click',()=>{const t=state.templates.find(r=>r.id===button.dataset.template),id=requestId();open('Launch · '+t.name,'Launch incident');const controls={};t.fields.forEach(r=>controls[r.key]=field(r.label,node('input','',{maxlength:'120',required:'required'})));const drillBox=node('label','',{class:'ops-check'}),drill=node('input','',{type:'checkbox'});drillBox.append(drill,node('span','This is a drill / test'));body.append(drillBox);const language=field('Reviewed language',select([['','Default wording'],...(t.language_variants||[]).map(r=>[r.locale,r.name])]));const review=node('div','',{class:'ops-preview'});body.append(review);function update(){const variant=t.language_variants.find(r=>r.locale===language.value)||t;let title=variant.title,message=variant.message;t.fields.forEach(r=>{title=title.replaceAll('{{'+r.key+'}}',controls[r.key].value);message=message.replaceAll('{{'+r.key+'}}',controls[r.key].value);});review.textContent=(drill.checked?'DRILL / TEST\n':'')+title+'\n\n'+message;}body.oninput=update;update();handler=()=>call('start_incident',{template_id:t.id,request_id:id,fields:Object.fromEntries(Object.entries(controls).map(([k,n])=>[k,n.value.trim()])),is_test:drill.checked,language_variant:language.value});}));
+preview.hidden=false;
+status.textContent=count+' '+(count===1?'destination':'destinations')+' selected. Review the message and recipients before submitting.';
+submit.disabled=false;
+ }catch(error){
+  if(revision===formRevision)status.textContent=error.message;
+ }finally{
+  button.removeAttribute('aria-disabled');
+  button.classList.remove('disabled');
+ }
+});
+submit.addEventListener('click',async()=>{
+ const p=payload();
+ if(JSON.stringify(p)!==reviewed||sent)return;
+ const revision=formRevision,scheduled=scheduling(),reviewButton=root.querySelector('#ops-review');
+ reviewed='';
+ submit.disabled=true;
+ reviewButton.disabled=true;
+ let detail;
+ try{
+  const result=await call(scheduled?'save_schedule':'send',p);
+  detail=result.message||(scheduled?'Schedule saved.':result.awaiting_approval?'Awaiting approval. No delivery has started.':'Saved announcement job. Check delivery results.');
+  sent=revision===formRevision;
+  if(result.job_id)trackJob(result.job_id);
+ }catch(error){
+  detail=error.message;
+  if(!scheduled&&!error.beforeDelivery){
+   sent=revision===formRevision;
+   if(!/history/i.test(detail))detail+=' Check saved delivery history before resubmitting.';
+  }
+ }
+ reviewButton.disabled=sent;
+ if(revision===formRevision){
+  status.textContent=detail;
+ }else{
+  const earlier=scheduled?'Earlier schedule request':'Earlier announcement request';
+  status.textContent=earlier+' (“'+(scheduled?p.name:p.title)+'”). '+detail+' Review the edited draft before submitting.';
+ }
+});
+}
+function renderIncidentWording(template,controls){
+ const wording=template.title+'\n\n'+template.message;
+ return wording.replace(/\{\{([a-z][a-z0-9_]{0,31})\}\}/g,
+  (placeholder,key)=>controls[key]?.value.trim()??placeholder);
+}
+root.querySelectorAll('[data-template]').forEach(button=>button.addEventListener('click',()=>{const t=state.templates.find(r=>r.id===button.dataset.template),id=requestId();open('Launch · '+t.name,'Launch incident');const controls={};t.fields.forEach(r=>controls[r.key]=field(r.label,node('input','',{maxlength:'120',required:'required'})));const drillBox=node('label','',{class:'ops-check'}),drill=node('input','',{type:'checkbox'});drillBox.append(drill,node('span','This is a drill / test'));body.append(drillBox);
+ const variants=t.language_variants||[];
+ const language=field('Reviewed language',select([['','Default wording'],...variants.map(r=>[r.locale,r.label])]));
+ const review=node('div','',{class:'ops-preview'});body.append(review);function update(){
+  const variant=variants.find(r=>r.locale===language.value)||t;
+  review.textContent=(drill.checked?'DRILL / TEST\n':'')+renderIncidentWording(variant,controls);
+ }
+ body.oninput=update;update();handler=()=>call('start_incident',{template_id:t.id,request_id:id,fields:Object.fromEntries(Object.entries(controls).map(([k,n])=>[k,n.value.trim()])),is_test:drill.checked,language_variant:language.value});}));
 root.querySelectorAll('[data-person]').forEach(button=>button.addEventListener('click',()=>{const incident=state.incidents.find(r=>r.id===button.dataset.incident),person=incident.roster.find(r=>r.id===button.dataset.person),id=requestId();open('Record response · '+person.name,'Record response');const response=field('Human response',select([['safe','Safe / accounted for'],['needs_assistance','Needs assistance'],['missing','Missing / not accounted for'],['received','Person confirms receipt']])),note=field('Optional observation',node('textarea','',{maxlength:'500'}));handler=()=>call('roll_call',{incident_id:incident.id,person_id:person.id,request_id:id,response:response.value,note:note.value.trim()});}));
 root.querySelectorAll('[data-update]').forEach(button=>button.addEventListener('click',()=>{const id=requestId();open('Incident update','Send announcement');const kind=field('Update type',select([['update','Update'],['all_clear','All-clear']])),message=field('Approved message',node('textarea','',{maxlength:'500',required:'required'}));body.append(node('p','All-clear closes the incident and sends a separate announcement. Previous messages retain their delivery history.',{class:'ops-muted'}));handler=()=>call('update_incident',{incident_id:button.dataset.update,request_id:id,kind:kind.value,message:message.value.trim()});}));
 root.querySelectorAll('[data-remove-schedule]').forEach(button=>button.addEventListener('click',()=>{open('Remove your schedule','Remove future occurrences');body.append(node('p','This removes future occurrences. Delivery that was already submitted keeps its history.'));handler=()=>call('remove_schedule',{schedule_id:button.dataset.removeSchedule});}));
 const enterprise=state.enterprise||{approvals:[],drills:[],floorplans:[]};
 root.querySelectorAll('[data-approval]').forEach(button=>button.addEventListener('click',()=>{const review=enterprise.approvals.find(r=>r.id===button.dataset.approval),action=button.dataset.approvalAction;open(action==='approve'?'Approve frozen announcement':action==='submit'?'Submit approved announcement':'Reject unsubmitted announcement',button.textContent);body.append(node('strong',review.title),node('p',review.message,{class:'ops-review-copy'}));Object.entries(review.recipients).forEach(([channel,ids])=>{if(ids.length)body.append(node('p',channel.replaceAll('_',' ')+' · '+ids.join(', ')));});body.append(node('p',action==='approve'?'Your approval is attributed to this login and expires with the request.':action==='submit'?'The server checks two distinct current approvers before it starts delivery.':'Rejection closes this unsubmitted review. Previously submitted delivery retains its history.',{class:'ops-muted'}));handler=()=>call('approval_'+action,{review_id:review.id});}));
-root.querySelectorAll('[data-drill-start]').forEach(button=>button.addEventListener('click',()=>{const assignment=enterprise.drills.find(r=>r.id===button.dataset.drillStart),template=state.templates.find(r=>r.id===assignment.template_id),id=requestId();if(!template)return;open('Launch assigned drill · '+assignment.name,'Launch test incident');const controls={};template.fields.forEach(r=>controls[r.key]=field(r.label,node('input','',{maxlength:'120',required:'required'})));const review=node('div','',{class:'ops-preview'});body.append(review,node('p','This sends a DRILL / TEST incident to the reviewed template audience. Any configured approval policy still applies.',{class:'ops-muted'}));function update(){let title=template.title,message=template.message;template.fields.forEach(r=>{title=title.replaceAll('{{'+r.key+'}}',controls[r.key].value);message=message.replaceAll('{{'+r.key+'}}',controls[r.key].value);});review.textContent='DRILL / TEST\n'+title+'\n\n'+message;}body.oninput=update;update();handler=()=>call('drill_start',{assignment_id:assignment.id,request_id:id,fields:Object.fromEntries(Object.entries(controls).map(([key,n])=>[key,n.value.trim()]))});}));
+root.querySelectorAll('[data-drill-start]').forEach(button=>button.addEventListener('click',()=>{const assignment=enterprise.drills.find(r=>r.id===button.dataset.drillStart),template=state.templates.find(r=>r.id===assignment.template_id),id=requestId();if(!template)return;open('Launch assigned drill · '+assignment.name,'Launch test incident');const controls={};template.fields.forEach(r=>controls[r.key]=field(r.label,node('input','',{maxlength:'120',required:'required'})));const review=node('div','',{class:'ops-preview'});body.append(review,node('p','This sends a DRILL / TEST incident to the reviewed template audience. Any configured approval policy still applies.',{class:'ops-muted'}));function update(){
+  review.textContent='DRILL / TEST\n'+renderIncidentWording(template,controls);
+ }
+ body.oninput=update;update();handler=()=>call('drill_start',{assignment_id:assignment.id,request_id:id,fields:Object.fromEntries(Object.entries(controls).map(([key,n])=>[key,n.value.trim()]))});}));
 root.querySelectorAll('[data-drill-review]').forEach(button=>button.addEventListener('click',()=>{const assignment=enterprise.drills.find(r=>r.id===button.dataset.drillAssignment),run=assignment.runs.find(r=>r.id===button.dataset.drillReview);open('Record drill review · '+assignment.name,'Save attributable review');const flags=(run.assignment.objectives||[]).map(objective=>{const label=node('label','',{class:'ops-check ops-drill-objective'}),flag=node('input','',{type:'checkbox'});label.append(flag,node('span',objective));body.append(label);return flag;});const note=field('Observation or follow-up',node('textarea','',{maxlength:'1000'}));body.append(node('p','Checked objectives record your observation. They do not change delivery receipts or human safety responses.',{class:'ops-muted'}));handler=()=>call('drill_review',{run_id:run.id,completed:flags.map(n=>n.checked),note:note.value.trim()});}));
 root.querySelector('#ops-drill-report')?.addEventListener('click',async e=>{const button=e.currentTarget;button.disabled=true;try{const report=await call('drill_report',{}),url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)+'\n'],{type:'application/json'})),download=node('a','',{href:url,download:'sls-assigned-drill-report.json'});document.body.append(download);download.click();download.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){open('Drill report unavailable','Close');body.append(node('p',error.message));handler=async()=>{modal.hidden=true;return false;};}finally{button.disabled=false;}});
 root.querySelectorAll('[data-floorplan]').forEach(button=>button.addEventListener('click',()=>{const plan=enterprise.floorplans.find(r=>r.id===button.dataset.floorplan);open('Human responses · '+plan.name,'Load or refresh overlay');const incident=field('Assigned incident',select(state.incidents.map(r=>[r.id,r.title+' · '+r.state]))),output=node('div');body.append(output);handler=async()=>{const overlay=await call('floorplan_overlay',{plan_id:plan.id,incident_id:incident.value}),image=await call('floorplan_image',{image_id:overlay.plan.image_id});if(!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(image.image))throw new Error('The private image response is invalid.');output.replaceChildren(node('p',overlay.meaning,{class:'ops-muted'}),node('p','Observed '+overlay.observed_at));const figure=node('div','',{class:'ops-floorplan'}),picture=node('img','',{src:image.image,alt:plan.name}),legend=node('ul');figure.append(picture);overlay.plan.markers.forEach(marker=>{const status=marker.status.replaceAll('_',' '),counts=Object.entries(marker.response_counts||{}).map(([key,value])=>key.replaceAll('_',' ')+': '+value).join(', '),label=marker.label+' · '+status+(counts?' · '+counts:'');const dot=node('span','',{class:'ops-floorplan-marker','data-status':marker.status,title:label,role:'img','aria-label':label});dot.style.left=Number(marker.x)+'%';dot.style.top=Number(marker.y)+'%';figure.append(dot);legend.append(node('li',label));});output.append(figure,legend);modalStatus.textContent='Overlay loaded. Human responses remain separate from transport receipts.';return false;};}));})();

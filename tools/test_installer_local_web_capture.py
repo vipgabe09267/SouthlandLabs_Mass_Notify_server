@@ -149,6 +149,14 @@ class RootRouteCapture(unittest.TestCase):
         sanitizer = ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_apache_probe_inventory.py'
         for directives, count in [
                 ('', 2), (proxy, 2), (cleanup, 2), (proxy+'\n'+cleanup, 2),
+                ('ProxyPreserveHost "On"', 2),
+                ("RequestHeader 'unset' 'X-Client-Verify:'", 2),
+                ('RequestHeader "unset" "X-Client-S-DN"', 2),
+                ('RequestHeader unset X-Client-S-DN:', 2),
+                ('RequestHeader "unset X-Client-Verify"', 0),
+                ('RequestHeader unset "X-Client-Verify:" early', 0),
+                ('RequestHeader unset X-Client-Verify::', 0),
+                ('RequestHeader unset "X-Client-S-DN " ', 0),
                 ('<Location /epm/>\n'+proxy+'\n</Location>', 2),
                 (proxy+'\nProxyPass / http://other.invalid/', 0),
                 (cleanup+'\nRequire all denied', 0),
@@ -433,7 +441,7 @@ echo json_encode($summary);' "$4"
             native=root/'apache2.conf'
             modules=('mpm_prefork','authz_core','rewrite','alias','proxy','headers')
             config = fixture['config'].replace('<VirtualHost *:50121>', '<VirtualHost *:50121>\n'
-                'ProxyPreserveHost On\nRequestHeader unset X-Client-Verify\nRequestHeader unset X-Client-S-DN')
+                'ProxyPreserveHost "On"\nRequestHeader unset "X-Client-Verify:"\nRequestHeader unset X-Client-S-DN')
             admin_policy = ('\n<Location /admin/config.php>\nProxyErrorOverride On 500\n'
                             'ErrorDocument 500 "Fixed private admin error message."\n</Location>\n')
             native.write_text('ServerRoot '+tmp+'\nErrorLog /dev/null\nPidFile '+tmp+'/pid\n'+''.join(

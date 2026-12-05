@@ -296,7 +296,9 @@ exit 37
                 self.assertEqual(infrastructure['existed'],existed)
                 self.assertEqual(base64.b64decode(infrastructure['original_base64']),original if existed else b'')
                 self.assertEqual(base64.b64decode(json.loads(snapshot.read_bytes())['original_base64']),expected)
+                self.assertEqual(json.loads(snapshot.read_bytes())['scope'],'runtime')
                 self.assertNotIn(b'BEGIN SLS MASS NOTIFY DATA PERMISSIONS',config.read_bytes())
+                self.assertNotIn(b'BEGIN SLS MASS NOTIFY GENERATED MEDIA PERMISSIONS',config.read_bytes())
                 config.unlink()
 
     @unittest.skipUnless(os.geteuid()==0,'requires root for protected chown snapshot fixtures')

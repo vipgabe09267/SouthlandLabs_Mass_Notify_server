@@ -165,6 +165,18 @@ class Journal(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('transaction_fixture',BIN/'sls_install_transaction.py')
         cls.module=importlib.util.module_from_spec(spec);spec.loader.exec_module(cls.module)
 
+    def test_first_record_remains_recoverable_during_a_backward_clock_step(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name) / 'journal'
+            with patch.object(self.module.time, 'time', side_effect=[1700000010, 1700000000, 1699999990]):
+                transaction = self.module.begin(root)
+                self.assertEqual(self.module.pending(root)[0]['directory'], str(transaction))
+                self.module.update(transaction, 'abandoned', {})
+            state = self.module.state(transaction)
+            self.assertEqual(state['phase'], 'abandoned')
+            self.assertGreaterEqual(state['updated_at'], state['created_at'])
+            self.assertEqual(self.module.pending(root), [])
+
     def test_failed_operation_is_bounded_and_survives_completion(self):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)/'journal'
@@ -896,7 +908,7 @@ set_install_stage "FreePBX ownership protection" "fixture recovery instruction"'
             else:
                 self.assertTrue((transaction/'approval/freepbx-chown.snapshot').is_file())
                 self.assertNotEqual(config.read_bytes(),original)
-                # Runtime rollback removes only the data-directory exclusion.
+                # Runtime rollback removes the data and generated-media exclusions together.
                 # The separate installer backup area must remain private on a
                 # later native FreePBX boot, even after this transaction ends.
                 import base64
@@ -910,6 +922,8 @@ set_install_stage "FreePBX ownership protection" "fixture recovery instruction"'
                 self.assertEqual(protection['installed_sha256'],hashlib.sha256(original+permanent).hexdigest())
                 self.assertEqual((permanent_snapshot.stat().st_uid,permanent_snapshot.stat().st_mode & 0o777),(0,0o600))
                 runtime_snapshot=json.loads((transaction/'approval/freepbx-chown.snapshot').read_bytes())
+                self.assertEqual(runtime_snapshot['scope'],'runtime')
+                self.assertIn(b'directory = /var/www/html/sls_mass_notify\n',config.read_bytes())
                 self.assertEqual(base64.b64decode(runtime_snapshot['original_base64']),original+permanent)
             recovery=r'''
 source "$1"

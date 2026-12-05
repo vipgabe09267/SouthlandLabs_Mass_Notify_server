@@ -27,6 +27,7 @@ def load(name, path):
 
 worker = load("sls_xweather_runtime_safety", RUNTIME / "sls_mass_notify_xweather_poll.py")
 config_loader = load("sls_config_runtime_safety", RUNTIME / "sls_config.py")
+import sls_notification_destinations as destinations
 
 
 def fail(message):
@@ -294,15 +295,36 @@ with tempfile.TemporaryDirectory(prefix="sls-xweather-crash-") as directory:
             if worker.read_state().get("local_dispatch_intent") != f"entry:{intent_crash_time}":
                 fail("post-intent crash did not retain the dedicated local dispatch marker")
 
-            with mock.patch.object(worker, "normalize_records", return_value=[]):
-                with mock.patch.object(worker.time, "time", return_value=intent_crash_time + 61):
-                    if worker.main() != 0:
-                        fail("post-intent Lightning restart recovery did not complete successfully")
+            # Another worker takes the retry-state lock after our first
+            # post-retry snapshot. The completed receipt must still be reported.
+            real_lock = destinations._locked_retry_state
+            snapshot_reads = []
+
+            def locked_after_snapshot(path):
+                if snapshot_reads:
+                    raise worker.RetryStateError("retry_state_busy")
+                snapshot_reads.append(path)
+                return real_lock(path)
+
+            with ExitStack() as recovery:
+                def retry_then_contend(*args, **kwargs):
+                    outcome = real_retry_external_deliveries(*args, **kwargs)
+                    if kwargs.get("preferred_correlation_key"):
+                        recovery.enter_context(mock.patch.object(destinations, "_locked_retry_state", locked_after_snapshot))
+                    return outcome
+
+                recovery.enter_context(mock.patch.object(worker, "retry_external_deliveries", retry_then_contend))
+                recovery.enter_context(mock.patch.object(worker, "normalize_records", return_value=[]))
+                recovery.enter_context(mock.patch.object(worker.time, "time", return_value=intent_crash_time + 61))
+                if worker.main() != 0:
+                    fail("post-intent Lightning restart recovery did not complete successfully")
             if local_deliveries != {"audio": 0, "visual": 0}:
                 fail(f"post-intent Lightning restart replayed a local channel: {local_deliveries}")
             recovery_status = worker.read_json_object(status_path)
             if "indeterminate" not in str(recovery_status.get("last_xweather_delivery_message", "")).lower():
                 fail("post-intent recovery did not disclose the indeterminate local outcome")
+            if "external delivery status: complete." not in recovery_status["last_xweather_delivery_message"]:
+                fail("Lightning recovery lost the recorded external outcome under retry-state lock contention")
 
             # If persistence itself fails, the worker still knows that no local
             # call has begun.  It must leave cluster state retryable and submit

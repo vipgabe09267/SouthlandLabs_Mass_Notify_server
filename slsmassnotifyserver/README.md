@@ -79,6 +79,8 @@ Delivery reports distinguish submission from confirmed receipt. A mail server ac
 | `sudo slsconsole reboot` | Restart the SLL collector. |
 | `slsconsole help` | List available commands. |
 
+If FreePBX uses a named Apache virtual host, pass its saved Public PBX Host to the health check, for example `sudo slsconsole doctor --public-host pbx.example.org`. The probe connects over loopback.
+
 These commands manage SLL; they do not reboot the PBX or restart Asterisk. Add `--json` to status and doctor for scripts.
 
 ## Repair and recovery

@@ -62,9 +62,10 @@
         refresh.disabled = true;
         try {
           const csrf = form.querySelector('[name="slsmassnotifyserver_csrf"]')?.value;
-          const response = await fetch(form.action, {method: 'POST', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.any([run.abort.signal, AbortSignal.timeout(15000)]),
+          const response = await fetch(form.action, {method: 'POST', redirect: 'manual', credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.any([run.abort.signal, AbortSignal.timeout(15000)]),
             body: new URLSearchParams({slsmassnotifyserver_action: 'test_delivery_status', slsmassnotifyserver_csrf: csrf || '', delivery_ticket: data.delivery_ticket, ajax: '1'})});
-          const answer = await response.json();
+          const answer = await response.json().catch(() => null);
+          if (!answer || typeof answer.success !== 'boolean') throw new Error('Receipt status could not be read. Sign in again and check Notification Logs.');
           if (!response.ok || !answer.success || !answer.delivery) throw new Error(answer.message || 'Receipt status could not be read.');
           render(answer.delivery);
           if (answer.delivery.pending && Date.now() < run.until) run.timer = setTimeout(check, 5000);

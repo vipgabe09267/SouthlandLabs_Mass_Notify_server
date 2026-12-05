@@ -394,6 +394,31 @@ class SipSubmissionTests(unittest.TestCase):
         config.read_dict({"ami": {}, "visual": {"retry_delays": "1,2"}})
         return config, publish
 
+    def test_only_initial_announcement_image_failure_confirms_no_submission(self):
+        ami = FixtureAmi()
+        config, publish = self.push_context(ami)
+        config['logging'] = {'log_file': 'fixture.log'}
+        for failing_stage in ('initial', 'submission'):
+            with self.subTest(stage=failing_stage), contextlib.ExitStack() as stack:
+                args = ['sls_notify.py', '--announcement', 'Fixture', '--announcement-image', '--no-api', '--targets', '1000']
+                stack.enter_context(mock.patch.object(MODULE.sys, 'argv', args))
+                stack.enter_context(mock.patch.object(MODULE, 'load_config', return_value=config))
+                stack.enter_context(mock.patch.object(MODULE, 'setup_logging'))
+                build = stack.enter_context(mock.patch.object(MODULE, 'build_announcement_image_xml', return_value='<fixture/>'))
+                sender = stack.enter_context(mock.patch.object(MODULE, 'send_notify_batch'))
+                error = OSError('Generated-media directory is unsafe')
+                if failing_stage == 'initial':
+                    build.side_effect = error
+                else:
+                    sender.side_effect = error
+                output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                self.assertEqual(MODULE.main(), 79 if failing_stage == 'initial' else 1)
+                self.assertEqual('SLS_SUBMISSION_REJECTED visual_media_preparation' in output.getvalue().splitlines(),
+                                 failing_stage == 'initial')
+                self.assertEqual(sender.call_count, 0 if failing_stage == 'initial' else 1)
+                publish.assert_not_called()
+
     def test_missing_alert_subset_preserves_retries_and_desktop_publication(self):
         ami = FixtureAmi()
         config, publish = self.push_context(ami)

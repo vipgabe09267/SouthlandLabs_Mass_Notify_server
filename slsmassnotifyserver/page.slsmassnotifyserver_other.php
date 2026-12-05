@@ -5,11 +5,6 @@ require_once __DIR__.'/AdminResponse.php';
 $slsmassnotifyserver = \FreePBX::create()->Slsmassnotifyserver;
 $slsmassnotifyserver->enforceOperatorPageAccess('slsmassnotifyserver_other');
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') { \SLS\MassNotify\AdminResponse::requireClearBuffers(); }
-$saveResult = $_SESSION['slsmassnotifyserver_other_save_result'] ?? null;
-$applyResult = $_SESSION['slsmassnotifyserver_other_apply_result'] ?? null;
-$tokenResult = $_SESSION['slsmassnotifyserver_other_token_result'] ?? null;
-$importResult = $_SESSION['slsmassnotifyserver_other_import_result'] ?? null;
-unset($_SESSION['slsmassnotifyserver_other_save_result'], $_SESSION['slsmassnotifyserver_other_apply_result'], $_SESSION['slsmassnotifyserver_other_token_result'], $_SESSION['slsmassnotifyserver_other_import_result']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['sls_update_status'] ?? '') === '1') {
 	\SLS\MassNotify\AdminResponse::requireClearBuffers();
@@ -144,6 +139,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 	}
 }
 
+// A maintenance or update poll can arrive before the post-save redirect.
+// Only the full settings page consumes the one-time results.
+$saveResult = $_SESSION['slsmassnotifyserver_other_save_result'] ?? null;
+$applyResult = $_SESSION['slsmassnotifyserver_other_apply_result'] ?? null;
+$tokenResult = $_SESSION['slsmassnotifyserver_other_token_result'] ?? null;
+$importResult = $_SESSION['slsmassnotifyserver_other_import_result'] ?? null;
+unset($_SESSION['slsmassnotifyserver_other_save_result'], $_SESSION['slsmassnotifyserver_other_apply_result'], $_SESSION['slsmassnotifyserver_other_token_result'], $_SESSION['slsmassnotifyserver_other_import_result']);
 echo $slsmassnotifyserver->showPage('other_settings', [
 	'save_result' => $saveResult,
 	'apply_result' => $applyResult,

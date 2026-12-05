@@ -74,8 +74,16 @@ trait SlsOperators
         \SLS\MassNotify\AdminResponse::requireClearBuffers();
         http_response_code(403); header('Cache-Control: private, no-store');
         $message = 'Your current SLL role does not allow this page. Use Operations for your assigned sites and audiences.';
-        if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
-            header('Content-Type: application/json; charset=utf-8'); echo json_encode(['success'=>false, 'message'=>$message]);
+        $method = $_SERVER['REQUEST_METHOD'] ?? '';
+        $dashboardQuery = $page === 'slsmassnotifyserver' && $method === 'GET'
+            && in_array($_GET['slsmassnotifyserver_action'] ?? '', ['cooldowns', 'announcement_job', 'device_inventory'], true);
+        if ($method === 'POST' || $dashboardQuery) {
+            $response = ['success'=>false, 'message'=>$message];
+            if ($page === 'slsmassnotifyserver' && $method === 'POST'
+                && ($_POST['slsmassnotifyserver_action'] ?? '') === 'send_announcement') {
+                $response['delivery_started'] = false;
+            }
+            header('Content-Type: application/json; charset=utf-8'); echo json_encode($response);
         } else {
             echo '<div class="alert alert-warning">'.htmlspecialchars($message, ENT_QUOTES, 'UTF-8')
                 .' <a href="config.php?display=slsmassnotifyserver_operations">Open Operations</a></div>';

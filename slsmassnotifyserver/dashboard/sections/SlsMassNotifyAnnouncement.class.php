@@ -25,6 +25,15 @@ class SlsMassNotifyAnnouncement
 			return '';
 		}
 		try {
+			// Dashboard authorizes its own section. The composer reads recipients
+			// from, and submits to, a separately permissioned FreePBX page.
+			$user = $_SESSION['AMP_user'] ?? null;
+			if (!is_object($user) || !method_exists($user, 'checkSection') || !$user->checkSection('slsmassnotifyserver')) {
+				return '<div class="alert alert-info sls-dashboard-access-restricted">'
+					. _('The Dashboard composer requires FreePBX access to the SLL Notification Logs page.')
+					. ' <a href="/mass-notify/" target="_blank" rel="noopener noreferrer">'
+					. _('Open SLL Operations') . '</a></div>';
+			}
 			$module = \FreePBX::Slsmassnotifyserver();
 			if (!$module->operatorPageAllowed('slsmassnotifyserver')) {
 				return '<div class="alert alert-info">Use <a href="/mass-notify/" target="_blank" rel="noopener noreferrer">SLL Operations</a> for your assigned sites and audiences.</div>';

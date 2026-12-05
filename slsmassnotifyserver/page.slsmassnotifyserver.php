@@ -3,20 +3,29 @@ require_once __DIR__.'/AdminResponse.php';
 
 $slsmassnotifyserver = \FreePBX::create()->Slsmassnotifyserver;
 $slsmassnotifyserver->enforceOperatorPageAccess('slsmassnotifyserver');
-if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') { \SLS\MassNotify\AdminResponse::requireClearBuffers(); }
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+	// A settings save renders inside the native page template. Other posts
+	// return a standalone receipt, download, or redirect.
+	if (($_POST['slsmassnotifyserver_action'] ?? '') !== 'save_settings' || headers_sent()) {
+		\SLS\MassNotify\AdminResponse::requireClearBuffers();
+	}
+}
 $view = isset($_REQUEST['view']) ? $_REQUEST['view'] : 'main';
 $saveResult = null;
-$setupResult = $_SESSION['slsmassnotifyserver_setup_result'] ?? null;
-unset($_SESSION['slsmassnotifyserver_setup_result']);
 
 function slsmassnotifyserver_json_response(array $payload, $status = 200)
 {
 	\SLS\MassNotify\AdminResponse::requireClearBuffers();
+	$encoded = json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE);
+	if ($encoded === false) {
+		$status = 500;
+		$encoded = '{"success":false,"message":"The PBX could not format the response. Check Notification Logs before repeating an action."}';
+	}
 	http_response_code((int)$status);
 	header('Content-Type: application/json');
 	header('Cache-Control: no-store');
 	header('X-Content-Type-Options: nosniff');
-	echo json_encode($payload);
+	echo $encoded;
 	exit;
 }
 
@@ -26,7 +35,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$slsmassnotifyserver->validateCsrf
 		'message' => _('The request security token is invalid or expired. Reload the page and try again.'),
 		'cooldown_remaining' => 0,
 	];
-	$csrfAction = (string)($_POST['slsmassnotifyserver_action'] ?? '');
+	$csrfAction = $_POST['slsmassnotifyserver_action'] ?? '';
+	if ($csrfAction === 'send_announcement') { $csrfResult['delivery_started'] = false; }
 	if (in_array($csrfAction, ['beta_notice_begin', 'beta_notice_accept', 'deployment_readiness', 'preview_announcement', 'send_announcement', 'retry_announcement', 'run_test_profile', 'save_announcement_group', 'delete_announcement_group'], true)) {
 		slsmassnotifyserver_json_response($csrfResult, 403);
 	}
@@ -180,6 +190,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['slsmassnotifyserver_action
 	$view = 'settings';
 }
 
+// Only the foreground page consumes the setup result. Dashboard polls and
+// other JSON actions can run while the setup redirect is still in flight.
+$setupResult = $_SESSION['slsmassnotifyserver_setup_result'] ?? null;
+unset($_SESSION['slsmassnotifyserver_setup_result']);
 echo $slsmassnotifyserver->showPage($view, [
 	'id' => $_REQUEST['id'] ?? '',
 	'limit' => $_REQUEST['limit'] ?? null,

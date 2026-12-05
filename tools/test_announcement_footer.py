@@ -100,7 +100,7 @@ function instanceActive() { return true; }
 function scheduleDashboardLayout() {}
 '''
 code += function(source, 'setAnnouncementStatus', 'renderMessageCount')
-code += function(source, 'renderDeliveryStatus', 'rememberJob')
+code += function(source, 'jobPending', 'rememberJob')
 code += r'''
 for (const data of [
   {success: true, queued: true},

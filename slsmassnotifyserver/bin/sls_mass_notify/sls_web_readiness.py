@@ -113,7 +113,8 @@ def read_response(scheme, address, port, host, path, accept, deadline, limit, st
         timer.start()
         connection.connect()
         connection.sock.settimeout(connection.phase_timeout())
-        connection.request('GET', path, headers={'Host': host + ':' + str(port), 'Accept': accept,
+        host_header = host if port == {'http': 80, 'https': 443}[scheme] else f'{host}:{port}'
+        connection.request('GET', path, headers={'Host': host_header, 'Accept': accept,
                                                  'User-Agent': 'SLL-Mass-Notify-Installer', 'Connection': 'close'})
         response = connection.getresponse()
         connection.phase_timeout()

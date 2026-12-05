@@ -574,9 +574,14 @@ final class SlsLocalWebProbe
 				)) { continue; }
 				// These vhost options select no backend and add no client identity.
 				// Relevant proxy mappings and handlers are checked independently.
+				if ($name==='proxypreservehost' || $name==='requestheader') {
+					// DUMP_CONFIG retains quotes. Strip paired quotes only around
+					// a single literal argument, without interpreting Apache syntax.
+					$value=preg_replace('/(?<!\S)(["\x27])([A-Za-z0-9:-]+)\1(?!\S)/', '$2', $value);
+				}
 				if ($record !== null && !$sections && (
 					($name==='proxypreservehost' && strtolower($value)==='on')
-					|| ($name==='requestheader' && preg_match('/^unset[ \t]+X-Client-(?:Verify|S-DN)$/iD',$value))
+					|| ($name==='requestheader' && preg_match('/^unset[ \t]+X-Client-(?:Verify|S-DN):?$/iD',$value))
 				)) { continue; }
 				if (in_array($name,['fallbackresource','directoryindexredirect','authmerging','accessfilename','action','script','setinputfilter','requestheader','proxypassinterpolateenv','proxypreservehost','proxyerroroverride','vhostalias','virtualdocumentroot','virtualdocumentrootip','substitute','forcetype','order','deny','allow','satisfy'],true)) {
 					if (!(($name==='fallbackresource' && strtolower($value)==='disabled')

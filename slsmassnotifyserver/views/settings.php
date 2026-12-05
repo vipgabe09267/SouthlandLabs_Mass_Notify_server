@@ -229,15 +229,19 @@ $placeholderHelp = "{{event}}, {{severity}}, {{message_type}}, {{audio}}, {{page
 						submit.innerHTML = '<i class="fa fa-circle-o-notch fa-spin" aria-hidden="true"></i> ' + <?php echo json_encode(_('Running Test…')); ?>;
 						renderTestStatus('running', <?php echo json_encode(_('Weather test in progress')); ?>, <?php echo json_encode(_('Submitting the selected phone, audio, SIP NOTIFY, and desktop checks.')); ?>);
 						var body = new FormData(form);
-						fetch(form.action, {method: 'POST', credentials: 'same-origin', cache: 'no-store', body: body, signal: AbortSignal.timeout(120000)})
-							.then(function(response) { return response.json(); })
+						fetch(form.action, {method: 'POST', redirect: 'manual', credentials: 'same-origin', cache: 'no-store', body: body, signal: AbortSignal.timeout(120000)})
+							.then(async function(response) {
+								var data = await response.json();
+								if (!data || typeof data.success !== 'boolean' || (data.success && !response.ok)) throw new Error('invalid_weather_test_response');
+								return data;
+							})
 							.then(function(data) {
-								var message = data && data.message ? data.message : 'Test request finished.';
+								var message = data.message || 'Test request finished.';
 								var errors = data && Array.isArray(data.errors) ? data.errors.filter(Boolean) : [];
-								var successful = !!(data && data.success);
+								var successful = data.success;
 								renderTestStatus(successful ? 'success' : 'error', successful ? <?php echo json_encode(_('Weather test submitted')); ?> : <?php echo json_encode(_('Weather test needs attention')); ?>, message + (errors.length ? ' ' + errors.join(' ') : ''));
 								window.SlsTestDeliveryReports.start(data, form, 'sls-test-result');
-								if (!data || !data.success) {
+								if (!successful) {
 									window.alert('Weather test error\n\n' + message + (errors.length ? '\n\n' + errors.join('\n') : ''));
 								}
 								if (data && data.cooldowns && data.cooldowns.test) {

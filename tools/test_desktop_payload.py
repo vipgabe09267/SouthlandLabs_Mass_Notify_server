@@ -189,6 +189,22 @@ class DesktopPayloadTests(unittest.TestCase):
         self.assertEqual(record["description"], "Full meaningful text")
         self.assertIs(record["is_test"], True)
 
+    def test_desktop_only_image_announcement_survives_group_writable_media_directory(self):
+        with tempfile.TemporaryDirectory(prefix="sls-desktop-media-") as directory:
+            path = Path(directory)
+            path.chmod(0o775)
+            with mock.patch.object(notify, "AmiClient", side_effect=AssertionError("unexpected SIP connection")), \
+                    mock.patch.object(notify, "append_sipnotify_event") as append, self.assertLogs(level="ERROR"):
+                notify.push_announcement(config(directory), "All staff, check in.", [], image=True,
+                    title="Status", desktop_targets=["fixture"], api_only=True, print_results=False)
+            append.assert_called_once()
+            record = append.call_args.args[1]
+            self.assertEqual(record["description"], "All staff, check in.")
+            self.assertEqual(record["desktop_recipients"], ["fixture"])
+            self.assertIn("YealinkIPPhoneTextScreen", record["xml"])
+            self.assertEqual((record["image_url"], record["phone_image_url"]), ("", ""))
+            self.assertEqual(list(path.iterdir()), [])
+
     def test_failed_desktop_rendition_preserves_complete_plain_text(self):
         phone_xml = notify.yealink_image_xml("http://pbx.example.test/sls_mass_notify/phone.png")
         with mock.patch.object(notify, "build_announcement_image_xml", return_value=phone_xml), \

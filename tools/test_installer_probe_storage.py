@@ -570,6 +570,27 @@ verify_ami_with_repair
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("live-paging authorization", self.log.read_text())
 
+    def test_media_probe_rejects_writable_metadata_before_attempting_render(self):
+        call = 'verify_generated_media_directory /var/www/html/sls_mass_notify'
+        self.assertGreater(SOURCE.index('media_probe="/var/www/html/sls_mass_notify/installer-render-check'), SOURCE.index(call))
+        script = 'source "$1"; sls_as_asterisk(){ /usr/sbin/runuser -u asterisk -- "$@"; }; verify_generated_media_directory "$2"'
+        account = pwd.getpwnam('asterisk')
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            parent.chmod(0o755)
+            media = parent / 'media'
+            media.mkdir(mode=0o755)
+            os.chown(media, account.pw_uid, account.pw_gid)
+            for mode in (0o775, 0o755):
+                media.chmod(mode)
+                result = subprocess.run(['bash','-c',script,'fixture',str(INSTALLER),str(media)],capture_output=True,timeout=5)
+                self.assertEqual(result.returncode == 0, mode == 0o755, result.stderr)
+                self.assertEqual(stat.S_IMODE(media.stat().st_mode), mode)
+            media.rmdir()
+            result = subprocess.run(['bash','-c',script,'fixture',str(INSTALLER),str(media)],capture_output=True,timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(media.exists())
+
     def test_media_snapshot_reads_only_bounded_regular_input(self):
         script='source "$1"; sls_supervised_as_asterisk(){ /usr/bin/env "$@"; }; snapshot_install_media "$2"'
         good=self.base/'generated-media'

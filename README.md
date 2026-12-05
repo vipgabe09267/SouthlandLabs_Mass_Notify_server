@@ -6,15 +6,13 @@
 
 Send phone pages, desktop alerts, email, SMS and webhooks from FreePBX. Schedule announcements, publish weather alerts, and see results for each destination.
 
-Built by [Southland Labs](https://southlandlabs.dev) for **FreePBX 17 on Debian 12 (amd64)**. The current beta release is **0.2.1-beta**. [Release notes and signed downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.1-beta).
+Built by [Southland Labs](https://southlandlabs.dev) for **FreePBX 17 on Debian 12 (amd64)**. The current beta release is **0.2.2-beta**. [Release notes and signed downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta).
 
-This release fixes installation on Sangoma admin sites with custom ports and recovery after interrupted upgrades. Desktop client removal now asks for confirmation. [Full changelog](CHANGELOG.md#021-beta).
+This release fixes installation on Apache admin sites that preserve the proxy host or strip client-certificate headers. The Dashboard preserves drafts after sign-in expires, and phone image announcements survive FreePBX permission resets. [Full changelog](CHANGELOG.md#022-beta).
 
 > Beta software. Do not rely on it for critical or urgent notifications. Test your phones, network and delivery providers before use.
 
 [Installation](#install-or-update) · [Requirements](#requirements) · [Features](#features) · [Documentation](#documentation) · [Report an issue](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/issues)
-
-Development for 0.2.2-beta is unpublished.
 
 ## Install or update
 
@@ -24,18 +22,18 @@ Use the checksum-pinned bootstrap below. For an existing installation, use `--up
 
 ```bash
 curl --fail --location --proto '=https' --tlsv1.2 -o sls-bootstrap.sh \
-  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.1-beta/tools/install_bootstrap.sh &&
+  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.2-beta/tools/install_bootstrap.sh &&
 printf '%s\n' '4cb772cb82f3c2c7ce7754efcc25d3cf265ce50b388b3f00b5dd042a05b20aa1  sls-bootstrap.sh' | sha256sum --check &&
-sudo bash ./sls-bootstrap.sh 0.2.1-beta
+sudo bash ./sls-bootstrap.sh 0.2.2-beta
 ```
 
 **Upgrade an existing installation**
 
 ```bash
 curl --fail --location --proto '=https' --tlsv1.2 -o sls-bootstrap.sh \
-  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.1-beta/tools/install_bootstrap.sh &&
+  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.2-beta/tools/install_bootstrap.sh &&
 printf '%s\n' '4cb772cb82f3c2c7ce7754efcc25d3cf265ce50b388b3f00b5dd042a05b20aa1  sls-bootstrap.sh' | sha256sum --check &&
-sudo bash ./sls-bootstrap.sh 0.2.1-beta --upgrade
+sudo bash ./sls-bootstrap.sh 0.2.2-beta --upgrade
 ```
 
 For eligible unattended Lite installations, explicitly add `--lite` after the version and any `--upgrade` option. For interrupted installations, preserve the transaction path printed by the installer and follow the [recovery guide](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
@@ -78,6 +76,8 @@ Delivery reports distinguish submission from confirmed receipt. A mail server ac
 | `sudo slsconsole start` | Resume SLL notifications. |
 | `sudo slsconsole reboot` | Restart the SLL collector. |
 | `slsconsole help` | List available commands. |
+
+If FreePBX uses a named Apache virtual host, pass its saved Public PBX Host to the health check, for example `sudo slsconsole doctor --public-host pbx.example.org`. The probe connects over loopback.
 
 These commands manage SLL; they do not reboot the PBX or restart Asterisk. Add `--json` to status and doctor for scripts.
 

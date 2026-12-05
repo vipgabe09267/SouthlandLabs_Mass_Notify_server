@@ -68,7 +68,7 @@ JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
 PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
-PROBE_DIGEST = '865132a79f37fc6d5ada7f3ec416eb3d2ab676874cf8bb5793c29920ade4bd7a'
+PROBE_DIGEST = '935e80300888b43e11ee3b9e5a1d51f2fdc58d21a32e42a7e45332a488aba8ce'
 ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
                   'apache_no_qualified_route','apache_rewrite_unqualified'}
 
@@ -535,8 +535,9 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick', public_host=
     gui=observations['freepbx_gui']
     add('freepbx_web_response',gui.get('ok') is True,gui,
         'For apache_inventory_unavailable, run sudo slsconsole doctor --json. Inspect the administrative web interface and its served PHP vendor loader. An access-controlled redirect still needs a manual browser check.')
-    status,output=observations['asterisk'];match=re.match(r'^Asterisk ([0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9._~-]{1,48})?)\b',output.strip())
-    asterisk=match[1] if status==0 and match else None
+    status, output = observations['asterisk']
+    version_match = re.match(r'^Asterisk ([0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9._~-]{1,48})?)\b', output.strip())
+    asterisk = version_match[1] if status == 0 and version_match else None
     add('asterisk_version',asterisk is not None,asterisk,'Run asterisk -rx "core show version" and inspect the local control socket; this doctor does not restart Asterisk.')
     collector,collector_observed_at=observations['collector']
     collector=dict(collector)

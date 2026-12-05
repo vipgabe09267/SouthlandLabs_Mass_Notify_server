@@ -1524,7 +1524,16 @@ trait SlsAnnouncementDelivery
         $visualWeatherCheckedAt = hrtime(true) / 1000000000;
         $visualWeatherEligible = true;
         $visualAutomationEligible = true;
-        $this->executeAnnouncementPhoneVisualBatch($visualCommands, static function (string $target, array $result) use ($record): void {
+        $phoneImageRequested = !empty($request['image']);
+        $this->executeAnnouncementPhoneVisualBatch($visualCommands, static function (string $target, array $result) use ($record, $phoneImageRequested): void {
+            // The phone-only sender reserves 79 for initial image preparation,
+            // before it can submit a SIP NOTIFY to Asterisk.
+            if ($phoneImageRequested && ($result['exit_code'] ?? null) === 79) {
+                $record('sip_notify', $target, 'failed',
+                    'Phone image preparation failed before SIP NOTIFY submission. Check generated-media permissions, storage and image rendering before retrying.',
+                    true, ['submission_started'=>false, 'failure_category'=>'visual_media_preparation']);
+                return;
+            }
             $accepted = !empty($result['success']);
             $started = !empty($result['started']);
             $state = $accepted ? 'submitted' : ($started ? 'uncertain' : 'failed');

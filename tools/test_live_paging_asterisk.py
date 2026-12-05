@@ -4,6 +4,11 @@
 Uses only private Asterisk AMI and loopback test endpoints; never contacts the production PBX. Run with the repository
 isolation wrapper so the process has private network, state and control sockets.
 """
+import configparser
+from functools import partial
+from http.client import HTTPConnection
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+import importlib.util
 import json
 import math
 import os
@@ -18,6 +23,8 @@ import struct
 import tempfile
 import time
 import wave
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 from fixtures.paging_caller_audio import FRAME_BYTES, classify, receive_cue
 
@@ -372,7 +379,8 @@ raise SystemExit(module.main())
                         registration_responses[int(headers['cseq'].split()[0])]=lines[0]
                         registration_condition.notify_all()
                 continue
-            sip_evidence.append({'method':method,'at':time.time(),'body':text.split('\r\n\r\n',1)[-1]})
+            sip_evidence.append({'method':method,'at':time.time(),'body':text.split('\r\n\r\n',1)[-1],
+                                 'event':headers.get('event'),'content_type':headers.get('content-type')})
             def reply(code,fields=headers,sdp=''):
                 body='SIP/2.0 '+code+'\r\n'
                 for name in ('via','from','to','call-id','cseq'):
@@ -394,7 +402,7 @@ raise SystemExit(module.main())
                 if headers['call-id'] in invitations:reply('487 Request Terminated',invitations[headers['call-id']])
             elif method in ('BYE','NOTIFY','OPTIONS'):reply('200 OK')
     peer_thread=threading.Thread(target=serve_peer,daemon=True);peer_thread.start()
-    def register_contact(expires):
+    def register_contact(expires, user_agent='Yealink T48G private fixture'):
         global registration_sequence
         registration_sequence+=1
         sequence=registration_sequence
@@ -405,7 +413,7 @@ raise SystemExit(module.main())
             'CSeq: '+str(sequence)+' REGISTER\r\n'
             'Contact: <sip:1001@127.0.0.1:5999>;expires='+str(expires)+'\r\n'
             'Expires: '+str(expires)+'\r\nMax-Forwards: 70\r\n'
-            'User-Agent: Yealink T48G private fixture\r\nContent-Length: 0\r\n\r\n')
+            'User-Agent: '+user_agent+'\r\nContent-Length: 0\r\n\r\n')
         request=message.encode()
         deadline=time.monotonic()+4
         next_transmit=time.monotonic()
@@ -446,6 +454,60 @@ raise SystemExit(module.main())
                 if re.search(r'(?m)^\s*Endpoint:\s+1001(?:/|\s)',endpoint):break
                 time.sleep(.1)
             else:raise RuntimeError('Private PJSIP endpoint did not initialize: '+endpoint)
+            t85w = 'Yealink SIP-T85W 185.87.0.35'
+            register_contact(300, t85w)
+            # Exercise the native AMI Variable parser and the actual SIP body.
+            spec = importlib.util.spec_from_file_location('fixture_notify', repo/'slsmassnotifyserver/bin/sls_mass_notify/sls_notify.py')
+            notify = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(notify)
+            xml = notify.build_announcement_xml(r'Café A, B & C: use \west\, [2] (north).', title='Zone, West')
+            xml = xml.replace("Beep='yes'", 'Beep="yes"')
+            start = len(sip_evidence)
+            with notify.AmiClient('127.0.0.1', 5038, 'fixture', 'fixture-isolated-only') as ami:
+                notify.send_notify(ami, '1001', xml, 'yealink')
+            for _ in range(40):
+                received = [(row['event'], row['content_type'], row['body']) for row in sip_evidence[start:] if row['method']=='NOTIFY']
+                if received: break
+                time.sleep(.05)
+            assert received == [('Yealink-xml', 'application/xml', xml)], ('Synthetic SIP NOTIFY did not preserve its XML', received, xml)
+            # Follow the URL from the wire using only this fixture's loopback media server.
+            media = root / 'phone-media'
+            media.mkdir(mode=0o755)
+            with HTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=str(media))) as server:
+                port = server.server_port
+                sender = configparser.ConfigParser(interpolation=None)
+                sender.read_dict({'ami': {'username': 'fixture', 'password': 'fixture-isolated-only'},
+                                  'visual': {'web_dir': str(media), 'public_base_url': f'http://127.0.0.1:{port}'}})
+                with notify.AmiClient('127.0.0.1', 5038, 'fixture', 'fixture-isolated-only') as ami:
+                    device = notify.get_registered_endpoint_info(ami, ['1001'])['1001']
+                    assert device['user_agent'] == t85w and device['formats'] == ['yealink'], device
+                start = len(sip_evidence)
+                submitted = notify.push_announcement(sender, 'Gate A, report in.', ['1001'], image=True,
+                    title='Status', api_publish=False, print_results=False)
+                assert submitted == ['1001'], submitted
+                for _ in range(40):
+                    received = [row for row in sip_evidence[start:] if row['method'] == 'NOTIFY']
+                    if received: break
+                    time.sleep(.05)
+                assert len(received) == 1 and received[0]['event'] == 'Yealink-xml' and received[0]['content_type'] == 'application/xml', received
+                screen = ElementTree.fromstring(received[0]['body'])
+                assert screen.tag == 'YealinkIPPhoneImageScreen', screen.tag
+                image = urlsplit(screen.findtext('Image'))
+                assert (image.scheme, image.hostname, image.port) == ('http', '127.0.0.1', port), image
+                server.timeout = 3
+                serve = threading.Thread(target=server.handle_request)
+                serve.start()
+                client = HTTPConnection('127.0.0.1', port, timeout=3)
+                try:
+                    client.request('GET', image.path)
+                    response = client.getresponse()
+                    png = response.read()
+                    assert response.status == 200 and png.startswith(b'\x89PNG\r\n\x1a\n'), response.status
+                    assert struct.unpack('>II', png[16:24]) == (480, 272)
+                finally:
+                    client.close()
+                    serve.join()
+            print('Private T85W registration received Yealink image NOTIFY and fetched its 480x272 PNG.', flush=True)
             register_contact(300)
             collector = subprocess.Popen(['/usr/bin/python3','-I','/usr/local/bin/sls_mass_notify/sls_phone_events.py'],stdout=console,stderr=console)
             def wait_collector_ready(context):

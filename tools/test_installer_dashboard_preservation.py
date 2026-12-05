@@ -1,17 +1,11 @@
 #!/usr/bin/python3
-"""Private observation of legacy Overview restoration in automatic UI repair.
-
-The real PHP repair method, safe reader, atomic writer, and cleanup helpers run
-as Asterisk over inert private files. Only fixed path prefixes are relocated.
-Dashboard hook discovery and copying the two unrelated widgets are fixture
-boundaries; no FreePBX bootstrap, database, signing, or installer is executed.
-Run only by the root audit controller through the official namespace wrapper.
-"""
+"""Private Dashboard repair and installer verification fixtures."""
 import json
 import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -105,6 +99,98 @@ echo json_encode(['uid'=>posix_geteuid(),'failure'=>$failure]),"\\n";
 
     def test_no_legacy_backup_preserves_unpatched_new_vendor_overview(self):
         self.observe(False, False)
+
+
+class InstallerDashboardVerification(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='sll-dashboard-verify-', dir='/run')
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.base.chmod(0o755)
+        web = self.base / 'web'
+        module = web / 'admin/modules/slsmassnotifyserver'
+        dashboard = web / 'admin/modules/dashboard'
+        product = ROOT / 'slsmassnotifyserver'
+        shutil.copytree(product / 'views', module / 'views')
+        for name in ('AudiencePicker.php', 'LocationDirectory.php', 'GeographicTargeting.php',
+                     'api/sls-mass-notify/security.php'):
+            (module / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(product / name, module / name)
+        section = 'sections/SlsMassNotifyAnnouncement.class.php'
+        view = 'views/sections/sls-mass-notify-announcement.php'
+        self.views = []
+        self.sections = []
+        for overlay in (module / 'dashboard', dashboard):
+            (overlay / section).parent.mkdir(parents=True)
+            shutil.copy2(product / 'dashboard' / section, overlay / section)
+            self.sections.append(overlay / section)
+            (overlay / view).parent.mkdir(parents=True)
+            shutil.copy2(product / 'dashboard' / view, overlay / view)
+            self.views.append(overlay / view)
+        bootstrap = self.base / 'bootstrap.php'
+        bootstrap.write_text('''<?php
+if (getenv('DASHBOARD_CASE') === 'bootstrap_exit') { exit(0); }
+class FreePBX {
+    public static function Dashboard() { return new self; }
+    public function getConfig($key) {
+        return getenv('DASHBOARD_CASE') === 'hook_missing' ? [] : [['entries' => [
+            ['rawname' => 'SlsMassNotifyAnnouncement', 'section' => 'sls_mass_notify_announcement']
+        ]]];
+    }
+}
+function load_view($path, $data) {
+    extract($data, EXTR_SKIP);
+    ob_start();
+    include $path;
+    return ob_get_clean();
+}
+''')
+        for path in self.base.rglob('*'):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        installer = (ROOT / 'tools/install_release.sh').read_text()
+        function = re.search(r'^verify_dashboard_integration\(\) \{\n.*?^\}(?=\n\n\w+\(\) \{)', installer,
+                             re.MULTILINE | re.DOTALL).group()
+        self.script = function.replace('/var/www/html', str(web)).replace('/etc/freepbx.conf', str(bootstrap))
+
+    def verify(self, scenario, expected):
+        log_file = self.base / 'verification.log'
+        result = subprocess.run(
+            ['/bin/bash', '-c', 'set -eu\nlog() { echo "$@"; }\n'
+             'php() { /usr/sbin/runuser -u asterisk -- /usr/bin/php "$@"; }\n'
+             + self.script + '\nverify_dashboard_integration'],
+            env={**os.environ, 'MODULE': 'slsmassnotifyserver', 'LOG_FILE': str(log_file),
+                 'DASHBOARD_CASE': scenario}, capture_output=True, text=True, timeout=15)
+        output = result.stdout + result.stderr + (log_file.read_text() if log_file.exists() else '')
+        self.assertEqual(result.returncode, expected, output)
+
+    def test_no_session_section_and_both_installed_view_states(self):
+        self.verify('healthy', 0)
+
+    def test_hook_missing(self):
+        self.verify('hook_missing', 1)
+
+    def test_native_bootstrap_and_section_must_return(self):
+        self.verify('bootstrap_exit', 1)
+        self.replace_section('exit(0);')
+        self.verify('section_exit', 1)
+
+    def replace_section(self, content):
+        for section in self.sections:
+            section.write_text(r'<?php namespace FreePBX\modules\Dashboard\Sections; '
+                               'class SlsMassNotifyAnnouncement { public function getContent($section) { '
+                               + content + ' } }')
+
+    def test_css_marker_does_not_prove_rendered_controls(self):
+        self.replace_section('return "<style>#dashboard-sls-mass-notify-announcement {}</style>";')
+        self.verify('css_only', 1)
+
+    def test_installed_view_must_render_wizard_and_composer(self):
+        original = self.views[0].read_text()
+        for incomplete in ('!$setup_complete', '$setup_complete'):
+            with self.subTest(incomplete=incomplete):
+                for view in self.views:
+                    view.write_text('<?php if (' + incomplete + ') { echo "<style>#dashboard-sls-mass-notify-announcement{}</style>"; return; } ?>' + original)
+                self.verify('healthy', 1)
 
 
 if __name__ == '__main__':

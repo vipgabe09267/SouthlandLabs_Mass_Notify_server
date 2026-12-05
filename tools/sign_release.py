@@ -253,6 +253,11 @@ def main():
     installer = ROOT / 'tools/install_release.sh'
     package_digest, package_identity = _digest_regular(package)
     installer_digest, installer_identity = _digest_regular(installer)
+    # Standalone signing can be run separately from the full build.
+    installer_body = _read_regular(installer, 2 * 1024 * 1024)
+    pins = re.findall(rb'^EXPECTED_TGZ_SHA256=(.*)$', installer_body, re.M)
+    if pins != [f'"{package_digest}"'.encode('ascii')]:
+        raise ValueError('Installer package pin differs from the archive selected for signing.')
     identity.verify_package(ROOT, package, version)
     manifest = distribution / OUTPUTS['manifest'][0]
     signature = distribution / OUTPUTS['signature'][0]

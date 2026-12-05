@@ -49,13 +49,13 @@ class AdministrativeAuthority(unittest.TestCase):
 
 @contextlib.contextmanager
 def listener(context, body, *, tls=True, handshake_delay=0, response_delay=0,
-             status=200, trickle=False):
+             status=200, trickle=False, port=0):
     stopping = threading.Event()
     ready = threading.Event()
     requests = []
     errors = []
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.bind(('127.0.0.1', 0)); server.listen(1); server.settimeout(.05)
+    server.bind(('127.0.0.1', port)); server.listen(1); server.settimeout(.05)
 
     def serve():
         active = None
@@ -249,6 +249,13 @@ class WebReadinessDeadline(unittest.TestCase):
                 value = self.probe('readiness', target, .65)
                 self.assertTrue(value['ok']); self.assertTrue(value['access_limited'])
                 self.assertFalse(value['authenticated'])
+
+    def test_default_ports_send_the_qualified_alias_as_the_host_header(self):
+        for tls, port in ((False, 80), (True, 443)):
+            with self.subTest(port=port), listener(self.context, HTML, tls=tls, port=port) as (target, calls, _):
+                self.assertTrue(WEB.probe([target], .65)['ok'])
+                self.assertEqual(len(calls), 1)
+                self.assertIn(('Host: ' + HOST).encode(), calls[0].split(b'\r\n'))
 
     def test_native_admin_server_errors_keep_the_actual_http_status(self):
         for status in (500, 503):

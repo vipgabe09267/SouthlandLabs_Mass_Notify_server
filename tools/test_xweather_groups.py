@@ -365,7 +365,6 @@ class XweatherGroupTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(worker, "normalize_records", return_value=[{"id": "strike", "timestamp": 1_800_000_000, "distance_miles": 4.1}]))
             stack.enter_context(mock.patch.object(worker, "queue_external_delivery", side_effect=queue_external))
             stack.enter_context(mock.patch.object(worker, "external_delivery_recorded", return_value=False))
-            stack.enter_context(mock.patch.object(worker, "external_delivery_pending", return_value=False))
             stack.enter_context(mock.patch.object(worker, "external_delivery_status", return_value="complete"))
             stack.enter_context(mock.patch.object(worker, "retry_external_deliveries", return_value={
                     "results": [{"delivery": "delivery-key", "type": "generic", "id": "archive", "status": "accepted"}],

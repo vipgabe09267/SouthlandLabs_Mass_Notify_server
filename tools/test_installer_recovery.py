@@ -640,6 +640,72 @@ echo (new ServiceTemplateFixture())->contents();'''
         self.snapshot()
         return code,job
 
+    def test_direct_cron_edits_during_restore_preflight_survive_for_retry(self):
+        self.approved_snapshot()
+        worker = self.file(r.RUNTIME + '/worker.py', b'candidate worker', 0o755)
+        original = self.helper.preflight_recording_audio
+        original_root, original_user = self.cron, self.user_cron
+        edit = b'10 2 * * * /usr/bin/true # independent edit\n'
+        for table in ('cron', 'user_cron'):
+            with self.subTest(table=table):
+                self.cron, self.user_cron = original_root, original_user
+                def edit_after_preflight(records, current):
+                    result = original(records, current)
+                    setattr(self, table, getattr(self, table) + edit)
+                    return result
+                with patch.object(self.helper, 'preflight_recording_audio', edit_after_preflight):
+                    with self.assertRaisesRegex(r.RecoveryError, 'changed'):
+                        self.helper.restore()
+                self.assertEqual(worker.read_bytes(), b'candidate worker')
+                self.assertEqual(self.cron, original_root + (edit if table == 'cron' else b''))
+                self.assertEqual(self.user_cron, original_user + (edit if table == 'user_cron' else b''))
+
+    def test_restore_stops_on_changed_cron_readback_and_retries_from_current_table(self):
+        _, job = self.approved_snapshot()
+        worker = self.file(r.RUNTIME + '/worker.py', b'candidate worker', 0o755)
+        original = self.helper.cron
+        edit = b'10 2 * * * /usr/bin/true # after native write\n'
+        def concurrent_writer(body=None):
+            if body is not None:
+                original(body + edit)
+                return
+            return original()
+        with patch.object(self.helper, 'cron', concurrent_writer):
+            with self.assertRaisesRegex(r.RecoveryError, 'readback'):
+                self.helper.restore()
+        self.assertEqual(worker.read_bytes(), b'candidate worker')
+        self.assertIn(edit, self.cron)
+        self.helper.restore()
+        self.helper.restore_maintenance()
+        self.assertEqual(self.cron, b'12 1 * * * /usr/bin/true\n' + edit + job.encode() + b'\n')
+
+    def test_rollback_preserves_independent_cron_bytes_for_both_accounts(self):
+        _, job = self.approved_snapshot()
+        independent = b'# site-managed comment\r\n\r\n3 4 * * * /usr/bin/true\n'
+        original_user_job = self.user_cron.splitlines()[-1] + b'\n'
+        self.cron = job.encode() + b'\n' + independent
+        self.user_cron = original_user_job + independent
+
+        self.helper.restore()
+        self.assertEqual(self.cron, independent)
+        self.assertEqual(self.user_cron, independent + original_user_job)
+
+        # Include a native edit made between static and maintenance recovery.
+        edited = independent + b'# newer site comment\r\n'
+        self.cron = edited
+        for _ in range(2):
+            self.helper.restore_maintenance()
+            self.assertEqual(self.cron, edited + job.encode() + b'\n')
+            self.assertEqual(self.user_cron, independent + original_user_job)
+
+    def test_disabling_user_jobs_leaves_an_independent_table_untouched(self):
+        self.user_cron = b'# preserved upstream comment\r\n7 5 * * * /usr/bin/true\n'
+        original = self.user_cron
+        writes = []
+        self.helper.user_cron = lambda body=None: original if body is None else writes.append(body)
+        self.helper.restore_user_jobs(disable=True)
+        self.assertEqual(writes, [])
+
     def test_approved_previous_maintenance_restored_after_full_rollback_and_retry(self):
         code,job=self.approved_snapshot()
         self.file(r.RUNTIME+'/sls_mass_notify_maintenance.sh',b'candidate',0o755)
@@ -830,6 +896,26 @@ echo (new ServiceTemplateFixture())->contents();'''
                 reconcile(action,evidence=self.private,cron=backend,cron_lock=lambda accounts:nullcontext())
         self.assertFalse(writes)
 
+    def test_uninstall_keeps_a_direct_edit_to_the_second_account(self):
+        tables = {'root': self.cron, 'asterisk': self.user_cron}
+        edit = b'6 5 * * * /usr/bin/true # site edit\n'
+        evidence = self.private / 'cron'
+        evidence.mkdir(mode=0o700)
+        writes = []
+        def backend(body=None, user='root'):
+            if body is not None:
+                tables[user] = body
+                if user == 'root' and not writes:
+                    tables['asterisk'] += edit
+                writes.append(user)
+            return tables[user]
+        with self.assertRaisesRegex(r.RecoveryError, 'changed'):
+            r.reconcile_cron('remove', evidence=evidence, cron=backend, cron_lock=lambda accounts:nullcontext())
+        self.assertEqual(writes, ['root', 'root'])
+        self.assertEqual(tables, {'root': self.cron, 'asterisk': self.user_cron + edit})
+        r.reconcile_cron('remove', evidence=evidence, cron=backend, cron_lock=lambda accounts:nullcontext())
+        self.assertIn(edit, tables['asterisk'])
+
     def test_uninstall_cron_failure_restores_only_unchanged_expected_schedules(self):
         reconcile=getattr(r,'reconcile_cron',None)
         self.assertTrue(callable(reconcile),'Recovery has no coordinated cron teardown')
@@ -853,6 +939,65 @@ echo (new ServiceTemplateFixture())->contents();'''
                 if external_change:
                     self.assertIn(changed,tables['root']);self.assertEqual(writes,['root','asterisk'])
                 else:self.assertEqual(tables,before);self.assertEqual(writes,['root','asterisk','root'])
+
+    def test_native_crontab_listing_and_removal_preserve_raw_independent_records(self):
+        import grp
+        import subprocess
+        self.assertEqual(os.environ.get('SLS_TEST_NAMESPACE'), 'entered')
+        self.assertNotEqual(os.environ['SLS_TEST_PARENT_MOUNT_NS'], os.readlink('/proc/self/ns/mnt'))
+        spool = self.base / 'cron'
+        tables = spool / 'crontabs'
+        tables.mkdir(parents=True)
+        os.chown(tables, 0, grp.getgrnam('crontab').gr_gid)
+        tables.chmod(0o1730)
+        subprocess.run(['mount', '--bind', str(spool), '/var/spool/cron'], check=True)
+        self.addCleanup(subprocess.run, ['umount', '/var/spool/cron'], check=True)
+        self.assertTrue(spool.samefile('/var/spool/cron'))
+        independent = b'# preserve CRLF\r\n# literal escapes \\r and \\b\n\t# independent comment\n'
+        originals = {}
+        for account, job in [('root', 'maintenance'), ('asterisk', 'weather')]:
+            managed = ('* * * * * /usr/bin/python3 -I ' + r.RUNTIME + '/sls_cron_runner.py '
+                       + job + ' >/dev/null 2>&1\n').encode()
+            body = independent + managed
+            subprocess.run(['/usr/bin/crontab', '-u', account, '-'], input=body, check=True)
+            originals[account] = body
+            path = tables / account
+            before = path.stat()
+            self.assertTrue(path.read_bytes().endswith(body))
+            self.assertEqual(r.Recovery.system_cron(user=account), body)
+            self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        evidence = self.private / 'cron'
+        evidence.mkdir(mode=0o700)
+        report = r.reconcile_cron('remove', evidence=evidence, cron_lock=lambda accounts:nullcontext())
+        for account, body in originals.items():
+            self.assertTrue((tables / account).read_bytes().endswith(independent))
+            self.assertEqual((Path(report['cron_originals']) / (account + '.original')).read_bytes(), body)
+            self.assertEqual(r.Recovery.system_cron(user=account), independent)
+
+    def test_ambiguous_listing_requires_consistent_readonly_editor_output(self):
+        import subprocess
+        listing = b'# comment\\r\n'
+        for status, raw, diagnostic in [(0, b'# other\r\n', b'No modification made\n'),
+                                        (0, b'# comment\r\n', b'Unexpected\n'),
+                                        (1, b'# comment\r\n', b'No modification made\n'),
+                                        (0, b'# comment\b\n', b'No modification made\n'),
+                                        (0, b'# comment\rtext\n', b'No modification made\n')]:
+            with self.subTest(status=status, raw=raw, diagnostic=diagnostic):
+                def run(command, **options):
+                    if command[-1] == '-l':
+                        shown = raw.replace(b'\r', b'\\r').replace(b'\b', b'\\b')
+                        options['stdout'].write(listing if raw.startswith(b'# other') else shown)
+                        return subprocess.CompletedProcess(command, 0)
+                    self.assertEqual(command, ['/usr/bin/crontab', '-u', 'root', '-e'])
+                    self.assertEqual(options['env']['VISUAL'], '/usr/bin/cat')
+                    self.assertEqual(options['env']['EDITOR'], '/usr/bin/cat')
+                    self.assertEqual(options['stdin'], subprocess.DEVNULL)
+                    options['stdout'].write(raw)
+                    options['stderr'].write(diagnostic)
+                    return subprocess.CompletedProcess(command, status)
+                with patch.object(r.subprocess, 'run', side_effect=run):
+                    with self.assertRaises(r.RecoveryError):
+                        r.Recovery.system_cron()
 
     def test_system_cron_requires_separate_exact_absence_diagnostics(self):
         import subprocess

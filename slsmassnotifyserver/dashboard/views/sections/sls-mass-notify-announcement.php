@@ -722,10 +722,14 @@ foreach ($desktopClients as $desktopClient) {
 		var controller = new AbortController(), timer = window.setTimeout(function() { controller.abort(); }, maximum);
 		lifecycle.requests.add(controller);
 		try {
-			var response = await fetch(url, Object.assign({}, options, {signal: controller.signal, cache: 'no-store'}));
+			var response = await fetch(url, Object.assign({}, options, {signal: controller.signal, cache: 'no-store', redirect: 'manual'}));
 			var data = await parseJsonResponse(response);
-			if (!response.ok) { throw new Error(typeof data.message === 'string' ? data.message : 'The PBX returned HTTP ' + response.status + '.'); }
 			if (!data || typeof data !== 'object' || Array.isArray(data)) { throw new Error('Invalid PBX response.'); }
+			if (!response.ok) {
+				var rejection = new Error(typeof data.message === 'string' ? data.message : 'The PBX returned HTTP ' + response.status + '.');
+				rejection.deliveryRejected = response.status >= 400 && response.status < 500 && data.success === false && data.delivery_started === false;
+				throw rejection;
+			}
 			return data;
 		} catch (failure) {
 			if (controller.signal.aborted) { throw new Error('No complete PBX response within ' + maximum / 1000 + ' seconds, or the widget closed. Check saved settings or delivery details before retrying.'); }
@@ -1129,15 +1133,21 @@ foreach ($desktopClients as $desktopClient) {
 		});
 			return Object.keys(offline).sort();
 		}
-		function parseJsonResponse(response) {
-			return response.text().then(function(text) {
-				try {
-					return JSON.parse(text);
-				} catch (e) {
-					throw new Error(text ? text.replace(/\s+/g, ' ').slice(0, 220) : ('HTTP ' + response.status));
-				}
-			});
+	async function parseJsonResponse(response) {
+		var type = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+		if (response.type === 'opaqueredirect' || (response.ok && (type === 'text/html' || type === 'application/xhtml+xml'))
+			|| ((response.status === 401 || response.status === 403) && type !== 'application/json')) {
+			var access = new Error('Open the FreePBX Dashboard in a new tab and sign in with Mass Notify access. Keep this tab open to copy your draft.');
+			access.pbxAccess = true;
+			throw access;
 		}
+		if (type !== 'application/json') { throw new Error('The PBX returned an unexpected response (HTTP ' + response.status + ').'); }
+		try {
+			return await response.json();
+		} catch (error) {
+			throw new Error('The PBX returned unreadable JSON (HTTP ' + response.status + ').');
+		}
+	}
 	if (newGroup) {
 		newGroup.addEventListener('click', function() { openGroupModal({}); });
 	}
@@ -1242,10 +1252,22 @@ foreach ($desktopClients as $desktopClient) {
 		}
 		receiptsPanel.appendChild(details);
 	}
+	function jobPending(data) {
+		return data.queued === true || ['prepared', 'queued', 'worker_starting', 'running'].includes(data.state);
+	}
+	function jobLookupUnavailable(data) {
+		return data.success === false && !data.job_id && data.delivery_started !== false && ['missing', 'failed'].includes(data.state);
+	}
+	function showUnconfirmedDelivery(accessMessage) {
+		deliveryOutcomeUnknown = true;
+		setAnnouncementStatus('danger', (accessMessage ? accessMessage + ' ' : '') +
+			'The PBX did not confirm whether the announcement was sent. Check Notification Logs before sending again, then reload the Dashboard.');
+	}
 	function renderDeliveryStatus(data) {
-		var pending = ['queued', 'worker_starting', 'running'].indexOf(data.state) >= 0 || !!data.queued;
-		if (pending) {
+		if (jobPending(data)) {
 			setAnnouncementStatus('info', data.state === 'running' ? 'Sending announcement…' : (data.state === 'worker_starting' ? 'Starting announcement worker…' : 'Announcement queued…'), true);
+		} else if (data.submission_uncertain === true || jobLookupUnavailable(data)) {
+			showUnconfirmedDelivery();
 		} else if (data.success) {
 			setAnnouncementStatus('success', 'Announcement submitted' + (data.sender ? ' · Sent by ' + data.sender : ''), false);
 		} else {
@@ -1265,7 +1287,21 @@ foreach ($desktopClients as $desktopClient) {
 		widgetRequest('config.php?display=slsmassnotifyserver&slsmassnotifyserver_action=announcement_job&job_id=' + encodeURIComponent(requestedJob), {credentials:'same-origin'}, 10000)
 			.then(function(data) {
 				if (!instanceActive() || requestedJob !== viewedJob) return;
-				var pending = ['queued', 'worker_starting', 'running'].indexOf(data.state) >= 0;
+				if (jobLookupUnavailable(data)) {
+					// An archived or unreadable job cannot prove whether recipients were contacted.
+					receiptJob = '';
+					if (activeJob) {
+						rememberJob(''); setSubmitBusy(false); showUnconfirmedDelivery(); renderCooldown();
+					} else {
+						setAnnouncementStatus('warning', 'Delivery receipts are unavailable. Check Notification Logs for this announcement.');
+					}
+					return;
+				}
+				if (data.job_id !== requestedJob || typeof data.success !== 'boolean'
+					|| (!jobPending(data) && !['complete', 'failed', 'partial_or_failed', 'cancelled', 'expired'].includes(data.state))) {
+					throw new Error('Unconfirmed job status.');
+				}
+				var pending = jobPending(data);
 				renderDeliveryStatus(data);
 				showReceipts(data); setSubmitBusy(pending);
 				if (!pending) {
@@ -1276,9 +1312,10 @@ foreach ($desktopClients as $desktopClient) {
 					remaining = parseInt(data.cooldown_remaining || '0', 10) || 0;
 				}
 				renderCooldown();
-			}).catch(function() {
-				if (instanceActive() && requestedJob === viewedJob) setAnnouncementStatus('warning', activeJob
-					? 'Waiting for the PBX delivery result. Do not resend yet.' : 'Receipt refresh failed. Use Refresh delivery receipts to try again.', false);
+			}).catch(function(error) {
+				if (!instanceActive() || requestedJob !== viewedJob) return;
+				var detail = activeJob ? 'Waiting for the PBX delivery result. Do not resend yet.' : 'Receipt refresh failed. Use Refresh delivery receipts to try again.';
+				setAnnouncementStatus('warning', error.pbxAccess ? error.message + ' ' + detail : detail, false);
 			}).then(function() { jobPollBusy = false; });
 	}
 	lifecycle.intervals.push(window.setInterval(pollJob, 2000));
@@ -1310,7 +1347,7 @@ foreach ($desktopClients as $desktopClient) {
 		}
 		if (deliveryOutcomeUnknown) {
 			submit.disabled = true;
-			setCooldownText('Checking delivery status…', 'refresh fa-spin');
+			setCooldownText('Delivery unconfirmed', 'exclamation-triangle');
 			return;
 		}
 		if (remaining > 0) {
@@ -1341,7 +1378,6 @@ foreach ($desktopClients as $desktopClient) {
 					return;
 				}
 				if (data && data.cooldowns && data.cooldowns.announcement) {
-					deliveryOutcomeUnknown = false;
 					remaining = parseInt(data.cooldowns.announcement.remaining || '0', 10) || 0;
 					renderCooldown();
 				}
@@ -1429,7 +1465,11 @@ foreach ($desktopClients as $desktopClient) {
                 if(deliveryReview.sms){var cost=document.createElement('p');cost.textContent='SMS: '+deliveryReview.sms.segments_per_recipient+' unit(s) per recipient; estimated '+(deliveryReview.sms.estimated_cost_micros/1000000).toFixed(4)+' '+deliveryReview.sms.currency+'. Provider billing may differ.';deliveryReviewPanel.append(cost);}
                 var action=document.createElement('p');action.textContent='Check the selection, then press Send announcement again to submit. Changes require a new review.';deliveryReviewPanel.append(action);deliveryReviewPanel.hidden=false;
                 setAnnouncementStatus('info','Review ready. No delivery has started.');scheduleDashboardLayout();
-            }).catch(function(error){clearDeliveryReview();setAnnouncementStatus('danger',error.message);}).finally(function(){if(instanceActive()){setSubmitBusy(false);renderCooldown();}});
+            }).catch(function(error){
+                if(!instanceActive())return;
+                clearDeliveryReview();
+                setAnnouncementStatus('danger','Delivery review failed. No announcement was sent. '+error.message);
+            }).finally(function(){if(instanceActive()){setSubmitBusy(false);renderCooldown();}});
             return;
         }
         body.set('announcement_review_token',deliveryReview.token);clearDeliveryReview();
@@ -1438,14 +1478,22 @@ foreach ($desktopClients as $desktopClient) {
 				if (!instanceActive()) {
 					return;
 				}
-				renderDeliveryStatus(data || {});
-				if (data && data.queued && data.job_id) {
+				if (data.success === true && data.awaiting_approval === true && data.delivery_started === false) {
+					setAnnouncementStatus('info', data.message || 'Awaiting approval. No delivery has started.');
+					setSubmitBusy(false); renderCooldown(); return;
+				}
+				var pending = jobPending(data);
+				if (typeof data.success !== 'boolean' || (pending && !/^job_[a-f0-9]{32}$/.test(data.job_id || ''))
+					|| (data.success && !pending && !Array.isArray(data.receipts))) {
+					throw new Error('Invalid announcement result.');
+				}
+				renderDeliveryStatus(data);
+				if (pending) {
 					rememberJob(data.job_id); setSubmitBusy(true); pollJob(); renderCooldown(); return;
 				}
-				showReceipts(data || {});
+				showReceipts(data);
 				setSubmitBusy(false);
-				deliveryOutcomeUnknown = false;
-				remaining = parseInt((data && data.cooldown_remaining) || '0', 10) || 0;
+				remaining = parseInt(data.cooldown_remaining || '0', 10) || 0;
 				renderCooldown();
 			})
 				.catch(function(error) {
@@ -1453,12 +1501,11 @@ foreach ($desktopClients as $desktopClient) {
 						return;
 					}
 					setSubmitBusy(false);
-					deliveryOutcomeUnknown = true;
-					setAnnouncementStatus(
-						'danger',
-						'Announcement response could not be confirmed. Wait for cooldown status before retrying.',
-						false
-					);
+					if (error.deliveryRejected) {
+						setAnnouncementStatus('danger', 'No announcement was sent. ' + error.message);
+					} else {
+						showUnconfirmedDelivery(error.pbxAccess ? error.message : '');
+					}
 					renderCooldown();
 				});
 	});

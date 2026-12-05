@@ -13,6 +13,7 @@ class VisualPoolFixture {
     public $directory;
     public $limits = ['concurrency' => 2, 'child_seconds' => 1, 'phase_seconds' => 2];
     public $durations = [];
+    public $exitCodes = [];
     public $currentTargets = ['phones' => ['1001', '1002', '1003', '1004'], 'desktops' => ['desktop'], 'desktop_client_ids'=>['desktop'=>'fixture-desktop'], 'webhooks' => ['hook']];
     public function __construct(string $directory) { $this->directory = $directory; }
     protected function announcementPhoneVisualLimits(): array { return $this->limits; }
@@ -42,7 +43,8 @@ class VisualPoolFixture {
         checkVisual(($options['managed_deadline'] ?? false) === true, 'Phone pool did not request a managed child process group.');
         $target = (string)$targets[0];
         return $this->command($target, $this->durations[$target] ?? 0.02,
-            ['job_path' => $this->directory . '/jobs/job_' . str_repeat('a', 32) . '.json']);
+            ['job_path' => $this->directory . '/jobs/job_' . str_repeat('a', 32) . '.json',
+             'exit' => $this->exitCodes[$target] ?? 0]);
     }
     private function executeAnnouncementVisualPushCommand($command) {
         checkVisual($command === 'fixture_desktop', 'Phone command escaped the bounded pool.');
@@ -238,6 +240,30 @@ try {
     $retryJob = $store->read($retry['job_id']);
     checkVisual($retryJob['request']['only_channels'] === ['sip_notify' => ['1004']], 'Retry replayed a submitted, uncertain, cancelled or unavailable destination.');
     echo "Actual worker persisted independent channels, incremental phone progress, complete outcomes and safe retry selection.\n";
+
+    $mediaJobId = 'job_' . str_repeat('b', 32);
+    $fixture->limits = ['concurrency'=>2, 'child_seconds'=>1, 'phase_seconds'=>2];
+    $fixture->durations = [];
+    $fixture->exitCodes = ['1001'=>79, '1002'=>1];
+    $mediaRequest = array_replace($request, ['phones'=>['1001', '1002'], 'image'=>true,
+        'unavailable_phones'=>[], 'desktops'=>[], 'webhooks'=>[], 'audio_mode'=>'none']);
+    $store->write(['id'=>$mediaJobId, 'state'=>'queued', 'created_at'=>gmdate('c'), 'request'=>$mediaRequest]);
+    $fixture->processAnnouncementJobs($mediaJobId);
+    $receipts = array_column($store->read($mediaJobId)['receipts'], null, 'target');
+    checkVisual(count($receipts) === 2 && $receipts['1001']['state'] === 'failed'
+        && $receipts['1001']['submission_started'] === false && $receipts['1001']['retryable'] === true
+        && $receipts['1001']['failure_category'] === 'visual_media_preparation'
+        && str_contains($receipts['1001']['detail'], 'SIP NOTIFY'),
+        'Known image preparation rejection was not saved as a confirmed pre-submission failure.');
+    checkVisual($receipts['1002']['state'] === 'uncertain' && $receipts['1002']['submission_started'] === true
+        && $receipts['1002']['retryable'] === false, 'An unexplained sender failure was made replayable.');
+    $textJobId = 'job_' . str_repeat('c', 32);
+    $textRequest = array_replace($mediaRequest, ['phones'=>['1001'], 'image'=>false]);
+    $store->write(['id'=>$textJobId, 'state'=>'queued', 'created_at'=>gmdate('c'), 'request'=>$textRequest]);
+    $fixture->processAnnouncementJobs($textJobId);
+    $textReceipt = $store->read($textJobId)['receipts'][0];
+    checkVisual($textReceipt['state'] === 'uncertain' && $textReceipt['retryable'] === false,
+        'A text-only sender could not have reported an initial image preparation failure.');
 
     // Extract only the production command builder: execute an inert argparse
     // fixture, never the installed sender or a FreePBX bootstrap.

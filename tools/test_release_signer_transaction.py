@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise release signing, rollback, link refusal, and artifact races privately."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -33,10 +34,11 @@ class ReleaseSignerTransaction(unittest.TestCase):
         (self.signer.ROOT / 'dist').mkdir()
         (self.signer.ROOT / 'slsmassnotifyserver/module.xml').write_text(
             '<module><version>0.1.7-beta</version></module>', encoding='utf-8')
-        (self.signer.ROOT / 'tools/install_release.sh').write_text(
-            'fixture installer', encoding='utf-8')
         self.package = self.signer.ROOT / 'dist/slsmassnotifyserver-0.1.7-beta.tgz'
         self.package.write_bytes(b'fixture package')
+        package_digest = hashlib.sha256(self.package.read_bytes()).hexdigest()
+        self.installer = self.signer.ROOT / 'tools/install_release.sh'
+        self.installer.write_text(f'EXPECTED_TGZ_SHA256="{package_digest}"\n', encoding='ascii')
         self.key = self.root / 'private.key'
         self.public = self.root / 'public.pem'
         subprocess.run(
@@ -83,6 +85,21 @@ class ReleaseSignerTransaction(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'identity'):
             self.signer.verifier.verify(manifest,signature,self.signer.ROOT/'tools/install_release.sh',
                 self.package,'0.1.9-beta',self.public,trust_directory=self.root/'trust',expected_tag='V0.1.9-beta')
+
+    def test_signing_requires_the_installer_to_pin_this_package(self):
+        manifest, signature = self.outputs()
+        manifest.write_bytes(b'prior manifest')
+        signature.write_bytes(b'p' * 64)
+        valid_pin = self.installer.read_text()
+        for name, contents in [('missing', ''), ('stale', 'EXPECTED_TGZ_SHA256="' + '0'*64 + '"\n'),
+                               ('ambiguous', valid_pin + valid_pin)]:
+            with self.subTest(name=name):
+                self.installer.write_text('#!/bin/bash\n' + contents)
+                with self.assertRaisesRegex(ValueError, 'package pin'):
+                    self.invoke()
+                self.assertEqual(manifest.read_bytes(), b'prior manifest')
+                self.assertEqual(signature.read_bytes(), b'p' * 64)
+                self.assertFalse((manifest.parent / self.signer.TRANSACTION_NAME).exists())
 
     def test_refuses_linked_output_without_touching_victim(self):
         manifest, _ = self.outputs()

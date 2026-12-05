@@ -39,7 +39,6 @@ from sls_notification_destinations import (
     dispatch_webhook_destinations,
     configured_external_destination_keys,
     external_destination_fingerprints,
-    external_delivery_pending,
     external_delivery_uncertain,
     external_delivery_status,
     external_delivery_recorded,
@@ -1877,14 +1876,10 @@ def main():
                 retry_outcome = retry_external_now(correlation_key)
                 if retry_outcome is None:
                     raise RetryStateError("retry_state_unavailable")
-                still_pending = external_delivery_pending(
-                    EXTERNAL_DELIVERY_STATE_FILE, "xweather", correlation_key
-                )
                 external_status = external_delivery_status(EXTERNAL_DELIVERY_STATE_FILE, "xweather", correlation_key)
             except RetryStateError as exc:
-                still_pending = True
                 external_status = "unknown"
-                log(f"recovered external delivery remains pending because retry state failed: {exc}")
+                log(f"recovered external delivery status is unknown because retry state failed: {exc}")
             if local_intent_recorded:
                 recovery_message = (
                     "Recovered a durable Lightning dispatch intent after an interrupted run; "

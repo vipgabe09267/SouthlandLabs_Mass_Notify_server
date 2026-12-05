@@ -1,7 +1,18 @@
 # Qualification boundaries
 
-0.2.2-beta is an unpublished development candidate.
+## 0.2.2-beta (published)
 
+The installer’s Apache route checks passed on isolated HTTP and HTTPS virtual hosts with the PBX hostname as an alias, proxy host preservation and client-certificate header cleanup. A route with an explicit access denial remained ineligible.
+
+Six focused installer and recovery suites passed 236 tests covering generated-media permissions, existing images, native FreePBX ownership resets and interrupted rollback. An isolated Asterisk 22.12.0 sent complete text and image SIP NOTIFY bodies to a simulated Yealink T85W. The receiver retrieved a 480 × 272 PNG. Physical handset display and audio playback still require an endpoint test.
+
+Two deterministic builds reproduced the package below. All 2,618 packaged files matched the source. [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta).
+
+| Release file | SHA-256 |
+| --- | --- |
+| install_bootstrap.sh | `4cb772cb82f3c2c7ce7754efcc25d3cf265ce50b388b3f00b5dd042a05b20aa1` |
+| install_release.sh | `21148681ab4197657fa06384fa533bb9aedb4123def4bfb8a247dd87c7456207` |
+| slsmassnotifyserver-0.2.2-beta.tgz | `4a6a63fd028f8c2fbe6b2eb724b7fef858c3feae16448d6922b22dab7ff83f55` |
 
 ## 0.2.1-beta
 

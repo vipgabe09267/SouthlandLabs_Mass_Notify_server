@@ -26,6 +26,12 @@ ui_check(str_contains($weather, 'id="sls-weather-settings"') && str_contains($we
 ui_check(str_contains($weather, 'Remove Weather zone group') && str_contains($weather, 'SlsSaveState.attach'), 'Weather zone removal lacks confirmation or dirty-state protection.');
 $lightning = ui_source($root . '/slsmassnotifyserver/views/lightning.php');
 ui_check(str_contains($lightning, 'id="sls-lightning-settings"') && str_contains($lightning, 'id="sls-lightning-settings-form"') && str_contains($lightning, 'SlsSaveState.attach'), 'Lightning settings lack dirty-state protection.');
+$incident = ui_source($root . '/slsmassnotifyserver/views/incidents.php');
+$reports = ui_source($root . '/slsmassnotifyserver/views/test_delivery.js');
+foreach (['Weather test'=>$weather, 'Lightning test'=>$lightning, 'Incident'=>$incident, 'Receipt lookup'=>$reports] as $label=>$view) {
+    ui_check((bool) preg_match("/fetch\\([^,]+,\\s*\\{\\s*method:\\s*'POST',\\s*redirect:\\s*'manual'/", $view),
+        $label . ' can forward the POST body when an upstream redirects the request.');
+}
 $paging = ui_source($root . '/slsmassnotifyserver/views/paging.php');
 ui_check(str_contains($paging, 'SlsSaveState.attach') && str_contains($paging, 'SlsSaveState?.set'), 'Paging structural changes lack dirty-state protection.');
 $scheduling = ui_source($root . '/slsmassnotifyserver/views/scheduling.php');

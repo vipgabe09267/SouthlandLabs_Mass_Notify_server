@@ -902,8 +902,9 @@ def begin(root):
     try: os.mkdir(name, 0o700, dir_fd=parent); os.fsync(parent)
     finally: os.close(parent)
     path = root / name
+    created_at = max(0, int(time.time()))
     atomic(path / 'transaction.json', {'schema': 1, 'directory': str(path), 'phase': 'preparing',
-                                      'created_at': int(time.time()), 'updated_at': int(time.time()), 'settings': {}})
+                                      'created_at': created_at, 'updated_at': created_at, 'settings': {}})
     return path
 
 

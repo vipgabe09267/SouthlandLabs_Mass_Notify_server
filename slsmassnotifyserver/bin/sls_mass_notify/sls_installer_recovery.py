@@ -521,6 +521,44 @@ def sls_user_job(line):
     return sls_cron_job(line,'asterisk')
 
 
+def native_cron_listing(listing, raw_reader):
+    """Recover ambiguous Debian listing escapes using the unmodified editor copy."""
+    if not isinstance(listing, bytes) or len(listing) > 1024 * 1024:
+        raise RecoveryError('Native crontab listing exceeds its inspection bound')
+    raw = listing
+    if b'\\r' in listing or b'\\b' in listing:
+        result = raw_reader()
+        raw = result.stdout
+        if (result.returncode != 0 or result.stderr != b'No modification made\n'
+                or not isinstance(raw, bytes) or len(raw) > 1024 * 1024
+                or raw.replace(b'\r', b'\\r').replace(b'\b', b'\\b') != listing):
+            raise RecoveryError('Native crontab bytes could not be confirmed; preserve the current table and retry')
+    if b'\0' in raw or b'\b' in raw or b'\r' in raw.replace(b'\r\n', b''):
+        raise RecoveryError('Native crontab contains unsupported control characters; preserve the current table for review')
+    return raw
+
+
+def replace_sls_cron_jobs(table, account, jobs=()):
+    """Copy independent cron records verbatim when replacing managed jobs."""
+    kept = b''.join(line for line in table.splitlines(keepends=True)
+                    if not sls_cron_job(line.rstrip(b'\r\n'), account))
+    appended = b''.join(job + b'\n' for job in jobs)
+    if appended and kept and not kept.endswith(b'\n'):
+        kept += b'\n'
+    return kept + appended
+
+
+def write_recovery_cron(access, account, original, replacement):
+    # Native writers share our semaphore. Direct crontab editors can still
+    # race the command, so compare the complete table on both sides of it.
+    if access() != original:
+        raise RecoveryError('The '+account+' crontab changed before recovery replacement; preserve the current table and retry')
+    if replacement != original:
+        access(replacement)
+        if access() != replacement:
+            raise RecoveryError('The '+account+' crontab recovery readback differs; preserve the current table and retry')
+
+
 def fingerprint(s):
     return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink)
 
@@ -835,17 +873,26 @@ class Recovery:
         args=['/usr/bin/crontab','-u',user]+(['-l'] if body is None else ['-'])
         # crontab output is bounded on both read and write; no shell interpolation.
         import tempfile
-        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:
-            result=subprocess.run(args,input=body,stdout=output,stderr=diagnostic,timeout=15,
-                close_fds=True,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C'})
-            if output.tell()>1024*1024 or diagnostic.tell()>65536:
-                raise RecoveryError('The '+user+' crontab exceeds its recovery inspection bound')
-            output.seek(0);value=output.read()
-            diagnostic.seek(0);message=diagnostic.read()
+        def run(command, *, editor=False):
+            env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','LANG':'C'}
+            if editor:
+                env.update(VISUAL='/usr/bin/cat',EDITOR='/usr/bin/cat')
+            with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as diagnostic:
+                result=subprocess.run(command,input=None if editor else body,
+                    stdin=subprocess.DEVNULL if editor or body is None else None,
+                    stdout=output,stderr=diagnostic,timeout=15,close_fds=True,env=env)
+                if output.tell()>1024*1024 or diagnostic.tell()>65536:
+                    raise RecoveryError('The '+user+' crontab exceeds its recovery inspection bound')
+                output.seek(0); diagnostic.seek(0)
+                return subprocess.CompletedProcess(command,result.returncode,output.read(),diagnostic.read())
+        result=run(args)
+        value=result.stdout; message=result.stderr
         if (body is None and result.returncode==1 and not value
                 and message.strip()==('no crontab for '+user).encode()):return b''
         if result.returncode or message or body is not None and value:
             raise RecoveryError('The '+user+' crontab operation failed or returned unexpected diagnostics')
+        if body is None:
+            return native_cron_listing(value,lambda:run(['/usr/bin/crontab','-u',user,'-e'],editor=True))
         return value
 
     @staticmethod
@@ -1182,13 +1229,11 @@ class Recovery:
             self.validate_activation_approval(approval,manifest['records'],original)
             current=self.cron()
             if len(current)>1024*1024: raise RecoveryError('Current root schedule exceeds recovery bound')
-            unrelated=[line for line in current.splitlines() if not sls_cron_job(line)]
-            body=b'\n'.join(unrelated+[line.encode('ascii') for line in approval['root_jobs']])
-            if body: body+=b'\n'
+            body=replace_sls_cron_jobs(current,'root',(job.encode('ascii') for job in approval['root_jobs']))
             if len(body)>1024*1024: raise RecoveryError('Recovered root schedule exceeds recovery bound')
             # Persist intent first so a interrupted cron write can be verified/retried.
             self.write_at(descriptor,'maintenance-restored.json',b'{"schema":1,"previous_release_approved":true}')
-            if body!=current: self.cron(body)
+            write_recovery_cron(self.cron,'root',current,body)
             self.verify()
         finally: os.close(descriptor)
         return {'ok':True,'previous_maintenance_restored':True,'previous_release_approved':True}
@@ -1197,12 +1242,10 @@ class Recovery:
     def restore_user_jobs(self,disable=False,current=None):
         current=self.user_cron() if current is None else current
         if len(current)>1024*1024: raise RecoveryError('Current asterisk crontab exceeds recovery bound')
-        unrelated=[line for line in current.splitlines() if not sls_user_job(line)]
         jobs=[] if disable else self.original_user_jobs()
-        replacement=b'\n'.join(unrelated+jobs)
-        if replacement: replacement+=b'\n'
+        replacement=replace_sls_cron_jobs(current,'asterisk',jobs)
         if len(replacement)>1024*1024: raise RecoveryError('Restored asterisk crontab exceeds recovery bound')
-        if replacement!=current: self.user_cron(replacement)
+        write_recovery_cron(self.user_cron,'asterisk',current,replacement)
 
     @_serialized_cron
     def restore(self, *, legacy_rotation_days=None):
@@ -1216,7 +1259,7 @@ class Recovery:
         # Validate both accounts before changing either schedule or a static
         # file. An unknown actual SLL command cannot be silently adopted or
         # removed; path references in unrelated backup/checksum jobs survive.
-        safe_lines=[line for line in current_cron.splitlines() if not sls_cron_job(line)]
+        safe=replace_sls_cron_jobs(current_cron,'root')
         for line in current_user_cron.splitlines():sls_user_job(line)
         self.original_user_jobs()
         snapfd=self.directory(self.snapshot,protected=True)
@@ -1235,9 +1278,9 @@ class Recovery:
                 observations.update(audio_observations)
                 # Do not revive legacy root PHP/module bootstrap jobs. Preserve current
                 # unrelated jobs, including administrator changes made during upgrade.
-                safe=b'\n'.join(safe_lines)
-                safe=(safe+b'\n') if safe else b''
-                if safe!=current_cron: self.cron(safe)
+                if self.user_cron()!=current_user_cron:
+                    raise RecoveryError('The asterisk crontab changed during recovery preflight; preserve the current table and retry')
+                write_recovery_cron(self.cron,'root',current_cron,safe)
                 try: os.unlink('maintenance-restored.json',dir_fd=snapfd)
                 except FileNotFoundError: pass
                 os.fsync(snapfd)
@@ -1362,8 +1405,7 @@ def reconcile_cron(action, *, evidence=None, cron=None, cron_lock=native_cron_lo
             return value
         before={user:access(user=user) for user in accounts}
         if action=='verify-installed':return verify_installed_cron(before)
-        after={user:b''.join(line for line in before[user].splitlines(keepends=True)
-                            if not sls_cron_job(line.rstrip(b'\r\n'),user)) for user in accounts}
+        after={user:replace_sls_cron_jobs(before[user],user) for user in accounts}
         changed=[user for user in accounts if before[user]!=after[user]]
         if action=='verify' and changed:
             raise RecoveryError('An SLL scheduled job remains in the '+', '.join(changed)+' crontab')
@@ -1389,6 +1431,8 @@ def reconcile_cron(action, *, evidence=None, cron=None, cron_lock=native_cron_lo
                 attempted=[]
                 try:
                     for user in changed:
+                        if access(user=user)!=before[user]:
+                            raise RecoveryError('The '+user+' crontab changed before removal')
                         attempted.append(user)
                         access(after[user],user=user)
                         if access(user=user)!=after[user]:
