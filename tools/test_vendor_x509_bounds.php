@@ -165,10 +165,20 @@ require_x509($fetchDisabled->getValue() === true, 'X.509 authority URL fetching 
 X509::enableURLFetch();
 require_x509($fetchDisabled->getValue() === false, 'Explicit X.509 URL-fetch enablement failed.');
 $fetchURL = new ReflectionMethod(X509::class, 'fetchURL');
-$publicFetchIp = new ReflectionMethod(X509::class, 'isPublicFetchIp');
+$publicFetchIp = new ReflectionMethod(X509::class, 'publicFetchAddress');
 require_x509(!$publicFetchIp->invoke(null, '100.64.0.1'), 'CGNAT was accepted as a public AIA target.');
 require_x509(!$publicFetchIp->invoke(null, '::ffff:127.0.0.1'), 'Mapped loopback IPv6 was accepted as a public AIA target.');
 require_x509(!$publicFetchIp->invoke(null, '::ffff:7f00:1'), 'Hex-encoded mapped loopback IPv6 was accepted as a public AIA target.');
+foreach (['192.0.2.1', '198.51.100.2', '203.0.113.3', '2001:db8::1', '3fff::1',
+          '224.0.0.1', 'ff02::1', '::ffff:e000:0001', '::e000:0001'] as $reservedIp) {
+    require_x509(!$publicFetchIp->invoke(null, $reservedIp), 'A non-public AIA target was accepted: ' . $reservedIp);
+}
+require_x509(
+    $publicFetchIp->invoke(null, '::ffff:8.8.8.8') === '8.8.8.8' &&
+    $publicFetchIp->invoke(null, '::808:808') === '8.8.8.8' &&
+    $publicFetchIp->invoke(null, '2606:4700:4700::1111') === '2606:4700:4700::1111',
+    'Public IPv4 and IPv6 AIA addresses should retain a canonical form.'
+);
 X509::setURLFetchCallback(static fn() => true);
 require_x509(
     $fetchURL->invoke(null, 'http://127.0.0.1/certificate') === false,
@@ -177,6 +187,21 @@ require_x509(
 require_x509(
     $fetchURL->invoke(null, 'http://8.8.8.8:81/certificate') === false,
     'Explicit URL fetching allowed a nonstandard AIA port.'
+);
+$callbackIps = [];
+X509::setURLFetchCallback(static function ($host, $ip) use (&$callbackIps) {
+    $callbackIps[] = $ip;
+    return false;
+});
+require_x509(
+    $fetchURL->invoke(null, 'http://[::ffff:808:808]/certificate', microtime(true) - 1) === false &&
+    $callbackIps === [],
+    'An expired certificate-chain deadline should stop before evaluating the address callback.'
+);
+require_x509(
+    $fetchURL->invoke(null, 'http://[::ffff:808:808]/certificate') === false &&
+    $callbackIps === ['8.8.8.8'],
+    'The address callback should receive the normalized IPv4 address and may decline the request.'
 );
 X509::disableURLFetch();
 require_x509($fetchDisabled->getValue() === true, 'Explicit X.509 URL-fetch disablement failed.');

@@ -74,6 +74,33 @@ function require_true(bool $condition, string $message): void
     }
 }
 
+// Check the upstream limits before derivation without exercising costly round counts.
+$setPassword = new ReflectionMethod(AES::class, 'setPassword');
+$passwordSource = implode('', array_slice(
+    file($setPassword->getFileName()),
+    $setPassword->getStartLine() - 1,
+    $setPassword->getEndLine() - $setPassword->getStartLine() + 1
+));
+$missingLimits = [];
+foreach ([
+    ['rounds', 250, 'Blowfish::bcrypt_pbkdf('],
+    ['count', 5000000, 'switch (true)'],
+] as [$parameter, $maximum, $derivation]) {
+    $start = strpos($passwordSource, $derivation);
+    $variable = preg_quote('$' . $parameter, '/');
+    $guard = '/' . $variable . '\s*=\s*[^;]+;\s*if\s*\(\s*' . $variable . '\s*>\s*' . $maximum .
+        '\s*\)\s*\{\s*throw\s+new\s+\\\\RuntimeException\s*\(/';
+    if ($start === false || preg_match($guard, substr($passwordSource, 0, $start)) !== 1) {
+        $missingLimits[] = $parameter;
+    }
+}
+require_true(!$missingLimits, 'Missing password derivation limits for ' . implode(', ', $missingLimits) . '.');
+require_true(
+    (new AES('cbc'))->setPassword('fixture', 'bcrypt', 'fixture-salt', 1, 16) &&
+    (new AES('cbc'))->setPassword('fixture', 'pbkdf2', 'sha256', 'fixture-salt', 2, 16),
+    'Password derivation rejected an ordinary low iteration count.'
+);
+
 $jwk = JWK::load('{"kty":"RSA","kid":"alpha beta"}');
 require_true(($jwk->kid ?? null) === 'alpha beta', 'JWK string whitespace was changed.');
 

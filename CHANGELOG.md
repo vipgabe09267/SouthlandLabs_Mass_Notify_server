@@ -2,6 +2,7 @@
 
 ## 0.2.2-beta
 
+- Updated the passkey worker to Symfony Serializer 7.4.25 and WebAuthn library 5.3.18, and the enterprise sign-in dependencies to phpseclib 3.0.58. These updates address upstream security advisories.
 - Fixed image announcements that stopped before SIP NOTIFY after FreePBX reset permissions on the generated-media directory. The installer protects the directory and checks its permissions. Failed phone image preparation now leaves a receipt showing that nothing was sent to that phone. Desktop announcements can still publish the message text if the image cannot be prepared.
 - Fixed truncated handset text when an announcement contained a comma, double quote or backslash. The SIP sender now preserves the XML body through Asterisk’s manager interface.
 - The Dashboard and operator portal explain how to recover when FreePBX returns a sign-in page during recipient review. The Dashboard preserves the draft and directs operators to Notification Logs if a final submission was unconfirmed. Alert forms stop at redirects to prevent a second POST.

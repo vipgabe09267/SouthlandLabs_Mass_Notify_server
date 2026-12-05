@@ -682,6 +682,10 @@ abstract class Engine implements \JsonSerializable
     {
         $n = $this->bitmask !== false && $this->bitmask->compare($n) < 0 ? $this->bitmask : $n->abs();
 
+        if ($n->equals(static::$one[static::class])) {
+            return $this->normalize(new static());
+        }
+
         if ($e->compare(new static()) < 0) {
             $e = $e->abs();
 
@@ -1140,7 +1144,7 @@ abstract class Engine implements \JsonSerializable
             }
         }
 
-        if ($comp == 1) {
+        if ($g->pow($n)->compare($this) > 0) {
             $g = $g->subtract($step);
         }
 

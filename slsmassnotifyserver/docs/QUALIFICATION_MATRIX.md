@@ -1,7 +1,12 @@
 # Qualification boundaries
 
-0.2.2-beta is an unpublished development candidate.
+## 0.2.2-beta (published)
 
+The installer’s Apache route checks passed on isolated HTTP and HTTPS virtual hosts with the PBX hostname as an alias, proxy host preservation and client-certificate header cleanup. A route with an explicit access denial remained ineligible.
+
+Six focused installer and recovery suites passed 236 tests covering generated-media permissions, existing images, native FreePBX ownership resets and interrupted rollback. An isolated Asterisk 22.12.0 sent complete text and image SIP NOTIFY bodies to a simulated Yealink T85W. The receiver retrieved a 480 × 272 PNG. Physical handset display and audio playback still require an endpoint test.
+
+For the SHA-256 checksums of the signed package, installer and bootstrap, see the [published qualification matrix](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/blob/v0.2.2-beta/docs/QUALIFICATION_MATRIX.md).
 
 ## 0.2.1-beta
 

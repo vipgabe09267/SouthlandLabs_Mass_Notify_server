@@ -4,7 +4,7 @@
   "license": "AGPL-3.0-or-later",
   "require": {
     "php": ">=8.2",
-    "web-auth/webauthn-lib": "5.3.9"
+    "web-auth/webauthn-lib": "5.3.18"
   },
   "config": {
     "allow-plugins": {},

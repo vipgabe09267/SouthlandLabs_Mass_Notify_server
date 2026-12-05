@@ -277,6 +277,34 @@ class X509
     private static $urlFetchCallback = null;
 
     /**
+     * URL fetch connection timeout, in seconds
+     *
+     * @var int|float
+     */
+    private static $urlFetchConnectTimeout = 5;
+
+    /**
+     * URL fetch timeout, in seconds, for the whole request
+     *
+     * @var int|float
+     */
+    private static $urlFetchTimeout = 10;
+
+    /**
+     * Largest URL fetch response, in bytes, headers included
+     *
+     * @var int
+     */
+    private static $urlFetchMaxSize = 65536;
+
+    /**
+     * When the URL fetches for the current chain of issuers have to be done by
+     *
+     * @var float|null
+     */
+    private static $urlFetchDeadline = null;
+
+    /**
      * Default Constructor.
      *
      * @return X509
@@ -1171,15 +1199,24 @@ class X509
      * resolved IP, preventing DNS-rebinding bypass).
      *
      * @param string $url
+     * @param float|null $deadline when the fetch has to be done by, if not setURLFetchTimeout() from now
      * @return bool|string
      */
-    private static function fetchURL($url)
+    private static function fetchURL($url, $deadline = null)
     {
         if (self::$disable_url_fetch) {
             return false;
         }
 
         if (!is_string($url) || strlen($url) > 2048 || preg_match('/[\x00-\x20\x7F]/', $url)) {
+            return false;
+        }
+
+        $now = microtime(true);
+        if (!isset($deadline)) {
+            $deadline = $now + self::$urlFetchTimeout;
+        }
+        if ($now >= $deadline) {
             return false;
         }
 
@@ -1219,7 +1256,8 @@ class X509
             return false;
         }
         foreach ($ips as &$ip) {
-            if (!self::isPublicFetchIp($ip)) {
+            $ip = self::publicFetchAddress($ip);
+            if ($ip === false) {
                 return false;
             }
             if (isset(self::$urlFetchCallback) &&
@@ -1231,113 +1269,122 @@ class X509
         $ip = $ips[0];
         $target = strpos($ip, ':') !== false ? "[$ip]" : $ip;
 
-        $data = '';
-        switch ($parts['scheme']) {
-            case 'http':
-                $fsock = @fsockopen($target, $port, $errorCode, $errorMessage, 5.0);
-                if (!$fsock) {
-                    return false;
-                }
-                stream_set_timeout($fsock, 5);
-                $path = isset($parts['path']) ? $parts['path'] : '/';
-                if (isset($parts['query'])) {
-                    $path .= '?' . $parts['query'];
-                }
-                $hostHeader = strpos($literalHost, ':') !== false ? "[$literalHost]" : $host;
-                $request = "GET $path HTTP/1.0\r\nHost: $hostHeader\r\nConnection: close\r\n\r\n";
-                while ($request !== '') {
-                    $written = fwrite($fsock, $request);
-                    if ($written === false || $written === 0) {
-                        fclose($fsock);
-                        return false;
-                    }
-                    $request = substr($request, $written);
-                }
-                $line = fgets($fsock, 1024);
-                if ($line === false || strlen($line) < 3) {
-                    fclose($fsock);
-                    return false;
-                }
-                if (!preg_match('#^HTTP/1\.[01] (\d{3})(?:[ \r\n])#', $line, $temp) || $temp[1] != '200') {
-                    fclose($fsock);
-                    return false;
-                }
-
-                // skip the rest of the headers in the http response
-                $headerBytes = strlen($line);
-                while (!feof($fsock) && ($line = fgets($fsock, 1024)) !== false && $line != "\r\n") {
-                    $headerBytes += strlen($line);
-                    if ($headerBytes > 65536) {
-                        fclose($fsock);
-                        return false;
-                    }
-                }
-                if ($line === false || stream_get_meta_data($fsock)['timed_out']) {
-                    fclose($fsock);
-                    return false;
-                }
-
-                while (!feof($fsock)) {
-                    $temp = fread($fsock, 8192);
-                    if ($temp === false || ($temp === '' && !feof($fsock))) {
-                        fclose($fsock);
-                        return false;
-                    }
-                    $data .= $temp;
-                    if (strlen($data) > 4194304 || stream_get_meta_data($fsock)['timed_out']) {
-                        fclose($fsock);
-                        return false;
-                    }
-                }
-                fclose($fsock);
-
-                break;
-            //case 'ftp':
-            //case 'ldap':
-            default:
-                return false;
+        $timeout = min(5.0, self::$urlFetchConnectTimeout, $deadline - microtime(true));
+        if ($timeout <= 0) {
+            return false;
         }
+        $fsock = @fsockopen($target, $port, $errorCode, $errorMessage, $timeout);
+        if (!$fsock) {
+            return false;
+        }
+        try {
+            $setTimeout = static function () use ($fsock, $deadline) {
+                $remaining = min(5.0, $deadline - microtime(true));
+                if ($remaining <= 0) {
+                    return false;
+                }
+                $seconds = (int) $remaining;
+                return stream_set_timeout($fsock, $seconds, max(1, (int) (($remaining - $seconds) * 1000000)));
+            };
+            $path = isset($parts['path']) ? $parts['path'] : '/';
+            if (isset($parts['query'])) {
+                $path .= '?' . $parts['query'];
+            }
+            $hostHeader = strpos($literalHost, ':') !== false ? "[$literalHost]" : $host;
+            if (isset($parts['port'])) {
+                $hostHeader .= ':' . $port;
+            }
+            $request = "GET $path HTTP/1.0\r\nHost: $hostHeader\r\nConnection: close\r\n\r\n";
+            while ($request !== '') {
+                if (!$setTimeout()) {
+                    return false;
+                }
+                $written = fwrite($fsock, $request);
+                if ($written === false || $written === 0) {
+                    return false;
+                }
+                $request = substr($request, $written);
+            }
 
-        return $data;
+            $response = '';
+            $bodyOffset = null;
+            while (!feof($fsock)) {
+                if (!$setTimeout()) {
+                    return false;
+                }
+                $chunk = fread($fsock, 8192);
+                if ($chunk === false || ($chunk === '' && !feof($fsock))) {
+                    return false;
+                }
+                $response .= $chunk;
+                $length = strlen($response);
+                if ($length > self::$urlFetchMaxSize) {
+                    return false;
+                }
+                if ($bodyOffset === null) {
+                    $lineEnd = strpos($response, "\r\n");
+                    if ($lineEnd !== false && !preg_match('#^HTTP/1\.[01] 200(?:[ \r\n])#', $response)) {
+                        return false;
+                    }
+                    $headersEnd = strpos($response, "\r\n\r\n");
+                    if ($headersEnd !== false) {
+                        $bodyOffset = $headersEnd + 4;
+                    }
+                    if (($bodyOffset ?? $length) > 65536) {
+                        return false;
+                    }
+                }
+                if ($bodyOffset !== null && $length - $bodyOffset > 4194304) {
+                    return false;
+                }
+            }
+            if ($bodyOffset === null || microtime(true) >= $deadline) {
+                return false;
+            }
+            return substr($response, $bodyOffset);
+        } finally {
+            fclose($fsock);
+        }
     }
 
     /**
-     * Return true only for public unicast addresses allowed by AIA fetching.
+     * Return the canonical public unicast address used by both the callback and the socket.
      *
      * @param string $ip
-     * @return bool
+     * @return string|false
      */
-    private static function isPublicFetchIp($ip)
+    private static function publicFetchAddress($ip)
     {
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-            $binary = inet_pton($ip);
-            if ($binary !== false && strlen($binary) === 16) {
-                $mappedPrefix = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff";
-                $compatPrefix = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-                if (substr($binary, 0, 12) === $mappedPrefix) {
-                    $ip = inet_ntop(substr($binary, 12));
-                } elseif (substr($binary, 0, 12) === $compatPrefix) {
-                    $v4 = substr($binary, 12);
-                    if ($v4 !== "\x00\x00\x00\x00" && $v4 !== "\x00\x00\x00\x01") {
-                        $ip = inet_ntop($v4);
-                    }
-                }
-            }
-        }
-        if ($ip === false || filter_var(
-            $ip,
-            FILTER_VALIDATE_IP,
-            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
-        ) === false) {
+        if (!is_string($ip) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
             return false;
         }
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-            $long = ip2long($ip);
-            if ($long !== false && ($long & 0xffc00000) === (ip2long('100.64.0.0') & 0xffc00000)) {
+        $packed = inet_pton($ip);
+        if (strlen($packed) === 16) {
+            $prefix = substr($packed, 0, 12);
+            $v4 = substr($packed, 12);
+            $mapped = $prefix === (str_repeat("\x00", 10) . "\xff\xff");
+            $compatible = $prefix === str_repeat("\x00", 12) && $v4 !== "\x00\x00\x00\x00" && $v4 !== "\x00\x00\x00\x01";
+            if ($mapped || $compatible) {
+                $packed = $v4;
+            }
+        }
+        $address = inet_ntop($packed);
+        if (filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_GLOBAL_RANGE) === false) {
+            return false;
+        }
+        if (strlen($packed) === 4) {
+            // Multicast and the deprecated 6to4 relay range are not public unicast targets.
+            if ((ord($packed[0]) & 0xf0) === 0xe0 || substr($packed, 0, 3) === "\xc0\x58\x63") {
+                return false;
+            }
+        } else {
+            // Restrict IPv6 to global unicast, excluding 6to4 and the RFC 9637 documentation range.
+            if ((ord($packed[0]) & 0xe0) !== 0x20 || substr($packed, 0, 2) === "\x20\x02" ||
+                (substr($packed, 0, 2) === "\x3f\xff" && ord($packed[2]) < 16)) {
                 return false;
             }
         }
-        return true;
+        return $address;
     }
 
     /**
@@ -1371,7 +1418,11 @@ class X509
             return false;
         }
 
-        $cert = static::fetchURL($url);
+        // the fetches for a chain of issuers share one timeout
+        if ($count == 0) {
+            self::$urlFetchDeadline = microtime(true) + self::$urlFetchTimeout;
+        }
+        $cert = static::fetchURL($url, self::$urlFetchDeadline);
         if (!is_string($cert)) {
             return false;
         }
@@ -4053,6 +4104,13 @@ class X509
                 if ($this->revokedCertificate($rclist, $serial) === false) { // If not yet revoked
                     if (($i = $this->revokedCertificate($rclist, $serial, true)) !== false) {
                         if (!empty($date)) {
+                            // resolve relative dates like "+1 year" now. otherwise they'd be resolved every
+                            // time the CRL is encoded, so the revocationDate signCRL() signs could differ from
+                            // the one saveCRL() writes
+                            if (is_string($date)) {
+                                $date = new \DateTimeImmutable($date, new \DateTimeZone(@date_default_timezone_get()));
+                                $date = $date->format('D, d M Y H:i:s O');
+                            }
                             $rclist[$i]['revocationDate'] = $this->timeField($date);
                         }
 
@@ -4276,5 +4334,46 @@ class X509
             throw new \InvalidArgumentException('The URL fetch callback must be callable or null');
         }
         self::$urlFetchCallback = $callback;
+    }
+
+    /**
+     * Sets how long to wait for a URL fetch to connect, in seconds
+     *
+     * Defaults to 5 seconds, or less when less of setURLFetchTimeout()'s time is left.
+     *
+     * @param int|float $timeout
+     */
+    public static function setURLFetchConnectTimeout($timeout)
+    {
+        self::$urlFetchConnectTimeout = $timeout;
+    }
+
+    /**
+     * Sets how long a URL fetch can take, in seconds
+     *
+     * Covers the whole request, from looking up the host to reading the response,
+     * and when a fetched issuer needs its own issuer fetched, that fetch only gets
+     * the time that's left. Host name lookups can't be cut short, though, so a
+     * slow DNS server can still make a fetch take longer. Defaults to 10 seconds.
+     * With INF there's no limit, apart from giving up on a server that sends
+     * nothing for an hour.
+     *
+     * @param int|float $timeout
+     */
+    public static function setURLFetchTimeout($timeout)
+    {
+        self::$urlFetchTimeout = $timeout;
+    }
+
+    /**
+     * Sets the largest response a URL fetch accepts, in bytes
+     *
+     * Covers the headers as well as the certificate. Defaults to 64 KB.
+     *
+     * @param int $size
+     */
+    public static function setURLFetchMaxSize($size)
+    {
+        self::$urlFetchMaxSize = $size;
     }
 }
