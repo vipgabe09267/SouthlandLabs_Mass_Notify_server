@@ -477,7 +477,14 @@ class Doctor(unittest.TestCase):
         helper=ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_apache_probe_inventory.py'
         captured=subprocess.run(['/usr/bin/python3','-I',str(helper)],input=native,capture_output=True,text=True,check=True)
         authority=json.loads(captured.stdout)
-        with patch.object(DOCTOR,'PROBE_PROGRAM',ROOT/'slsmassnotifyserver/LocalWebProbe.php'):
+        # This fixture represents a stand-alone PBX without a reverse-proxy origin binding.
+        original = (ROOT/'slsmassnotifyserver/LocalWebProbe.php').read_bytes()
+        self.assertEqual(hashlib.sha256(original).hexdigest(), DOCTOR.PROBE_DIGEST)
+        policy_path = b'/etc/sls-mass-notify-apache-origin.conf'
+        self.assertEqual(original.count(policy_path), 1)
+        probe = web/'fixture-probe.php'
+        probe.write_bytes(original.replace(policy_path, os.fsencode(web/'absent-origin.conf')))
+        with patch.object(DOCTOR,'PROBE_PROGRAM',probe), patch.object(DOCTOR,'PROBE_DIGEST',hashlib.sha256(probe.read_bytes()).hexdigest()):
             for path in ('/api/sls-mass-notify/','/admin/config.php'):
                 rows=DOCTOR.qualified_apache_routes(authority,path)
                 self.assertEqual({tuple(row) for row in rows},{

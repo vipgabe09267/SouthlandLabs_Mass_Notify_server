@@ -152,6 +152,20 @@ exit "$code"
         self.assertIn('Unable to locate package',result.stdout+result.stderr)
         self.assertNotIn('package operation to finish',result.stdout+result.stderr)
 
+    def test_native_dpkg_timeout_without_holder_keeps_other_errors_distinct(self):
+        refusal = 'E: Unable to lock the administration directory (/var/lib/dpkg/), is another process using it?\n'
+        for action, text, expected in [
+            ('install', refusal, 75),
+            ('update', refusal, 0),
+            ('install', 'E: Could not open lock file /var/lib/dpkg/lock - open (13: Permission denied)\n' + refusal, 0),
+            ('install', refusal + 'E: Unable to locate package missing\n', 0),
+        ]:
+            with self.subTest(action=action, text=text):
+                r = subprocess.run(['bash', '-c', 'source "$1"; sls_forward_apt_output "$2"',
+                    'fixture', str(SOURCE), action], text=True, input=text, capture_output=True, timeout=5)
+                self.assertEqual(r.returncode, expected)
+                self.assertEqual(r.stdout, text)
+
     def test_lock_released_before_unrelated_package_failure(self):
         code,output=self.locked_command('state/lock-frontend','install',True,'sll-qa-absent')
         self.assertEqual(code,100,output)

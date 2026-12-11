@@ -237,7 +237,7 @@ sudo slsconsole doctor
 sudo slsconsole doctor --json
 ```
 
-The installation profile uses the saved Public PBX Host. For the same hostname check from the CLI, run `sudo slsconsole doctor --json --public-host pbx.example.org` with your configured hostname. Both the served PHP endpoint and the administrative GUI require an independently qualified Apache route. The connection stays on loopback. If the web account cannot read the native inventory, the profile reports `apache_inventory_unavailable`. The root CLI can collect the inventory without granting additional file access to the web account.
+The installation profile uses the saved Public PBX Host. On a site with a root-managed Apache origin binding, the default console Doctor checks that named HTTPS origin. An explicit `--public-host` selection still takes precedence. For the same hostname check from the CLI, run `sudo slsconsole doctor --json --public-host pbx.example.org` with your configured hostname. Both the served PHP endpoint and the administrative GUI require an independently qualified Apache route. The connection stays on loopback. If the web account cannot read the native inventory, the profile reports `apache_inventory_unavailable`. The root CLI can collect the inventory without granting additional file access to the web account.
 
 The doctor reports the detected Asterisk version and the PHP version, handler,
 required extensions/functions and service-account check observed through the

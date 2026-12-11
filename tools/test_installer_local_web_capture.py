@@ -178,18 +178,29 @@ class RootRouteCapture(unittest.TestCase):
                 '/etc/sls-mass-notify-apache-origin.conf',str(policy)))
             public='notify.example.test'; origin='pbx.example.test'
             program=r"""require $argv[1];try{$r=\FreePBX\modules\SlsLocalWebProbe::targets($argv[2],$argv[3],$argv[4],'/admin/config.php');echo json_encode(array_column($r,'host'));}catch(\Throwable $e){echo $e->getMessage();}"""
-            def run(host=public,authority=native,config=site):
-                return subprocess.check_output(['php','-r',program,str(helper),host,authority,config],text=True)
+            def run(host=public,authority=native,config=site,diagnostic=False,path='/admin/config.php'):
+                source = program.replace("'/admin/config.php'", "$argv[5]")
+                if diagnostic:
+                    source = source.replace('::targets(', '::diagnosticTargets(')
+                return subprocess.check_output(['php','-r',source,str(helper),host,authority,config,path],text=True)
             self.assertEqual(json.loads(run()),[])
+            unnamed = run(host='')
             policy.write_text(json.dumps({'public_host':public,'origin_host':origin}));policy.chmod(0o644)
             self.assertEqual(json.loads(run()),[origin,origin])
+            self.assertEqual(run(host=''), unnamed)
+            self.assertEqual(json.loads(run(host='', diagnostic=True)), [origin,origin])
+            self.assertEqual(json.loads(run(host='', diagnostic=True, path='/api/sls-mass-notify/')), [origin,origin])
+            self.assertEqual(json.loads(run(host='other.example.test', diagnostic=True)), [])
+            self.assertEqual(json.loads(run(host='', diagnostic=True, config=site.replace('SSLEngine on','SSLEngine off'))), [])
+            self.assertEqual(run(host='', diagnostic=True, path='/api/sipnotify/desktop'), 'Unsupported diagnostic route.')
             self.assertEqual(json.loads(run(host='other.example.test')),[])
             self.assertEqual(json.loads(run(config=site.replace('SSLEngine on','SSLEngine off'))),[])
             self.assertEqual(json.loads(run(config=site.replace('ServerName '+origin,'ServerName other\nServerAlias *.example.test'),
                                             authority=native.replace(origin,'other'))),[])
             self.assertEqual(json.loads(run(config=site.replace('ServerName '+origin,''))),[])
             self.assertEqual(json.loads(run(config=site.replace('SSLEngine on','SSLEngine on\nRequire all denied'))),[])
-            policy.chmod(0o666);self.assertEqual(run(),'apache_origin_policy_invalid');policy.chmod(0o644)
+            policy.chmod(0o666);self.assertEqual(run(),'apache_origin_policy_invalid')
+            self.assertEqual(run(host='', diagnostic=True), 'apache_origin_policy_invalid');policy.chmod(0o644)
             target=root/'other';policy.rename(target);policy.symlink_to(target);self.assertEqual(run(),'apache_origin_policy_invalid')
             policy.unlink();policy.write_text('{"bad":true}');self.assertEqual(run(),'apache_origin_policy_invalid')
 

@@ -181,7 +181,7 @@ URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="0175d04202d90af8dadfef0a97b7c514ffd92c50fe59fa901173da9864896182"
+EXPECTED_TGZ_SHA256="7e2f38c1d6b0a2d5a0677f6080ba14bd6bd31e040efabaf62b9fd664f4261c85"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -1636,12 +1636,14 @@ sls_runtime_account() {
 php() { sls_bounded_as_asterisk /usr/bin/php "$@"; }
 
 sls_forward_apt_output() {
-  local LC_ALL=C chunk first=1 holder=0 refusal=0
+  local LC_ALL=C chunk first=1 holder=0 refusal=0 dpkg_refusal=0 other_error=0
   while IFS= read -r -n 4096 chunk || [ -n "$chunk" ]; do
     if (( first )); then
       case "$chunk" in
         "E: Could not get lock /"*". It is held by process "[0-9]*|"E: Could not get lock /"*" (11: Resource temporarily unavailable)"*|"Waiting for cache lock: Could not get lock /"*". It is held by process "[0-9]*) holder=1 ;;
+        "E: Unable to lock the administration directory (/"*"), is another process using it?") refusal=1; dpkg_refusal=1 ;;
         "E: Unable to acquire the dpkg frontend lock ("*|"E: Unable to lock the administration directory ("*|"E: Unable to lock directory "*) refusal=1 ;;
+        "E: "*) other_error=1 ;;
       esac
     fi
     printf '%s' "$chunk" || return 1
@@ -1653,6 +1655,9 @@ sls_forward_apt_output() {
     fi
   done
   if (( holder && refusal )); then return 75; fi
+  # On expiry APT may emit only its dpkg administration lock message.
+  # An accompanying permission or filesystem error still needs its native remedy.
+  if [[ "${1:-}" = install ]] && (( dpkg_refusal && !other_error )); then return 75; fi
   return 0
 }
 
@@ -1674,7 +1679,7 @@ sls_installer_apt() {
     fi
     if [ "$action" = install ]; then options=(-o "DPkg::Lock::Timeout=$remaining"); fi
     if LC_ALL=C "${supervisor[@]}" /usr/bin/timeout --signal=TERM --kill-after=5 "$limit" \
-        /usr/bin/apt-get "$action" "$@" "${options[@]}" 2>&1 | sls_forward_apt_output; then
+        /usr/bin/apt-get "$action" "$@" "${options[@]}" 2>&1 | sls_forward_apt_output "$action"; then
       return "${PIPESTATUS[0]}"
     else
       status=("${PIPESTATUS[@]}")
@@ -2507,7 +2512,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '35aa1f2178acb0737469796d367d701d727c02d4bee245582002cc1239a8bc36'):
+                        or hashlib.sha256(source).hexdigest() != '2634b516c9765d07adb90a2ca204abd620914b508ea386d5a097dec269461362'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.

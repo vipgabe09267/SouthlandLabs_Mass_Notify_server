@@ -483,9 +483,9 @@ final class SlsLocalWebProbe
 	}
 
 	/** Bind a split public hostname to the administrator's explicit local TLS origin. */
-	private static function configuredOrigin(string $host, string $hostPattern): ?string
+	private static function configuredOrigin(string $host, string $hostPattern, bool $useDiagnosticDefault): ?string
 	{
-		if ($host === '') { return null; }
+		if ($host === '' && !$useDiagnosticDefault) { return null; }
 		$file = '/etc/sls-mass-notify-apache-origin.conf';
 		clearstatcache(true, $file);
 		$before = @lstat($file);
@@ -516,16 +516,16 @@ final class SlsLocalWebProbe
 				throw new \RuntimeException('apache_origin_policy_invalid');
 			}
 		}
-		return $host === $record['public_host'] ? $record['origin_host'] : null;
+		return ($host === $record['public_host'] || ($host === '' && $useDiagnosticDefault)) ? $record['origin_host'] : null;
 	}
 
-	private static function routeTargets($publicHost, $vhostDump, $configurationDump, string $path, ?array &$diagnostics = null): array
+	private static function routeTargets($publicHost, $vhostDump, $configurationDump, string $path, ?array &$diagnostics = null, bool $useDiagnosticDefault = false): array
 	{
 		$diagnostics = ['category'=>'apache_inventory_invalid','candidate_ports'=>[],'candidate_count'=>0];
 		$host = is_string($publicHost) ? strtolower(trim($publicHost)) : '';
 		$hostPattern = '/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/D';
 		if ($host !== '' && !preg_match($hostPattern, $host)) { $diagnostics['category']='apache_hostname_mismatch'; throw new \RuntimeException('The configured PBX hostname cannot establish local route authority.'); }
-		$origin = self::configuredOrigin($host, $hostPattern);
+		$origin = self::configuredOrigin($host, $hostPattern, $useDiagnosticDefault);
 		if ($origin !== null) { $host = $origin; }
 		try {
 			$vhosts = self::nativeInventory($vhostDump, 'SLS_LOCAL_WEB_VHOST_DUMP', 'DUMP_VHOSTS');
@@ -827,6 +827,15 @@ final class SlsLocalWebProbe
 	public static function targets($publicHost, $vhostDump = null, $configurationDump = null, $path = '/api/sls-mass-notify/', ?array &$diagnostics = null)
 	{
 		return self::routeTargets($publicHost, $vhostDump, $configurationDump, self::requestPath($path), $diagnostics);
+	}
+
+	/** Doctor may use the explicit site origin for its two credential-free HTTP checks. */
+	public static function diagnosticTargets(string $publicHost, string $vhosts, string $config, string $path, ?array &$diagnostics = null): array
+	{
+		if (!in_array($path, ['/api/sls-mass-notify/', '/admin/config.php'], true)) {
+			throw new \InvalidArgumentException('Unsupported diagnostic route.');
+		}
+		return self::routeTargets($publicHost, $vhosts, $config, $path, $diagnostics, true);
 	}
 
 

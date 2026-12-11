@@ -68,7 +68,7 @@ JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
 PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
-PROBE_DIGEST = '35aa1f2178acb0737469796d367d701d727c02d4bee245582002cc1239a8bc36'
+PROBE_DIGEST = '2634b516c9765d07adb90a2ca204abd620914b508ea386d5a097dec269461362'
 ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
                   'apache_no_qualified_route','apache_rewrite_unqualified'}
 
@@ -166,7 +166,7 @@ def qualified_apache_routes(authority, path, public_host=""):
         raise ValueError('apache_inventory_invalid')
     classify = r"""
 try {
-    $targets=SlsLocalWebProbe::targets($argv[4],$argv[1],$argv[2],$argv[3],$diag);
+    $targets=SlsLocalWebProbe::diagnosticTargets($argv[4],$argv[1],$argv[2],$argv[3],$diag);
     if (!$targets) { echo $diag["category"]; exit(1); }
     $rows=[];
     foreach ($targets as $target) {
