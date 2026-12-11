@@ -126,7 +126,8 @@ sls_runtime_account() {
 }
 fixture_runtime_command() {
   [[ "${fixture_runtime_account_entered:-0}" = 1 ]] || return 96
-  if [[ "$#" -eq 11 && "${10}" == api && "${11}" == "" && "$1 $2 $3 $4 $5 $6" == '/usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/bin/php -r' ]]; then
+  if [[ "$#" -eq 12 && "${10}" == api && "${11}" == "" && "${12}" == capture &&
+        "$1 $2 $3 $4 $5 $6" == '/usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/bin/php -r' ]]; then
     printf 'http:%s\n' "$8" >>"$FIXTURE_ROOT/trace"
     if [[ "${FAKE_FRAME:-}" == oversized ]]; then
       /usr/bin/python3 -I -c 'import sys;sys.stdout.buffer.write(b"200\n"+b"x"*262145)'
