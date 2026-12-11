@@ -58,23 +58,77 @@ final class AdminWorkspace
 <title><?= $label ?> · SLL Mass Notify</title>
 <meta name="application-name" content="SLL Mass Notify Admin">
 <style nonce="<?= $nonce ?>">
-*{box-sizing:border-box}body{margin:0;background:#f5f7f9;color:#202e3d;font:16px system-ui,sans-serif}
-header{padding:.85rem 1.25rem;background:#182c43;color:white;display:flex;align-items:center;justify-content:space-between;gap:1rem}
-header strong{font-size:1.1rem}header a{color:white}main{display:grid;grid-template-columns:minmax(12rem,15rem) 1fr;min-height:calc(100dvh - 3.4rem)}
-nav{padding:.8rem;border-right:1px solid #ccd7e2}nav a{display:block;padding:.55rem .65rem;border-radius:.3rem;text-decoration:none;color:inherit}
-nav a:hover,nav a:focus-visible{background:#e1eaf0}nav a[aria-current]{background:#dae8f8;color:#143c67;font-weight:650}
-iframe{width:100%;height:calc(100dvh - 3.4rem);min-height:23rem;border:0;background:white}a:focus-visible{outline:3px solid #267db8;outline-offset:2px}
-@media(max-width:760px){header{padding:.75rem;font-size:.9rem}main{display:block}nav{display:flex;overflow-x:auto;gap:.25rem;border:0}
-nav a{flex:none}iframe{height:calc(100dvh - 7.5rem)}}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; background: #fff; color: #213449; font: 1rem/1.45 system-ui, sans-serif; }
+header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .5rem 1.25rem; background: #182c43; color: #fff; }
+header strong { font-size: 1.1rem; line-height: 1.25; }
+header a { display: inline-flex; align-items: center; min-height: 2.75rem; color: inherit; font-size: .875rem; text-underline-offset: .2em; }
+.skip { position: absolute; left: .75rem; top: .5rem; transform: translateY(-160%); z-index: 2; padding: .5rem .8rem; background: #fff; color: #143c67; }
+.skip:focus { transform: none; }
+main { display: grid; grid-template-columns: minmax(13rem, 15.5rem) minmax(0, 1fr); flex: 1; min-height: 0; }
+nav { min-height: 0; display: flex; flex-direction: column; background: #f4f7fa; border-right: 1px solid #cbd6e1; }
+.nav-label { margin: 1.15rem 1.25rem .45rem; font-size: .8rem; font-weight: 700; color: #4c5e70; }
+#sll-sections { overflow-y: auto; padding: .25rem .65rem .75rem; overscroll-behavior: contain; }
+nav a { display: flex; align-items: center; min-height: 2.75rem; padding: .45rem .7rem; border-inline-start: .22rem solid transparent; border-radius: .25rem; text-decoration: none; color: inherit; }
+nav a:hover { background: #e4ecf3; }
+nav a[aria-current] { background: #dceaf6; border-inline-start-color: #216794; color: #153e63; font-weight: 700; }
+iframe { display: block; width: 100%; height: 100%; min-height: 0; border: 0; background: #fff; }
+a:focus-visible, button:focus-visible, iframe:focus-visible { outline: 3px solid #1677a9; outline-offset: -3px; }
+header a:focus-visible { outline-color: #bce7ff; }
+@media (max-width: 760px) {
+    header { padding: .35rem .85rem; }
+    header a { text-align: end; }
+    main { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    nav { border: 0; border-bottom: 1px solid #cbd6e1; }
+    .nav-label { margin: .5rem .9rem .1rem; }
+    #sll-sections { max-height: 35vh; max-height: 35dvh; }
+    nav[data-mobile] .nav-label { display: none; }
+    #sll-section-toggle { align-items: center; gap: .5rem; min-height: 3rem; padding: .55rem .9rem; border: 0; background: transparent; color: #213449; font: inherit; text-align: start; cursor: pointer; }
+    #sll-section-toggle:not([hidden]) { display: flex; }
+    #sll-section-toggle span { font-size: .8rem; color: #4c5e70; }
+    #sll-section-toggle::after { content: ''; width: .55rem; height: .55rem; margin-inline-start: auto; flex: none; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+    #sll-section-toggle[aria-expanded="true"]::after { transform: rotate(225deg); }
+}
 </style></head><body>
+<a class="skip" href="#sll-admin-panel">Skip to <?= $label ?></a>
 <header><strong>SLL Mass Notify</strong><a href="<?= $url ?>">Open this section in FreePBX</a></header>
 <main><nav aria-label="SLL administration">
+<div class="nav-label">Sections</div>
+<button hidden type="button" id="sll-section-toggle" aria-controls="sll-sections" aria-expanded="false"><span>Sections</span><strong><?= $label ?></strong></button>
+<div id="sll-sections">
 <?php foreach (self::SECTIONS as $key => [$name]): ?>
 <a href="/sll-admin?section=<?= $key ?>"<?= $section === $key ? ' aria-current="page"' : '' ?>><?= $name ?></a>
 <?php endforeach; ?>
-</nav><iframe id="sll-admin-panel" title="<?= $label ?>" src="<?= $url ?>"></iframe></main>
+</div></nav><iframe id="sll-admin-panel" title="<?= $label ?>" tabindex="0" src="<?= $url ?>"></iframe></main>
 <script nonce="<?= $nonce ?>">
 const panel = document.getElementById('sll-admin-panel');
+const toggle = document.getElementById('sll-section-toggle');
+const sections = document.getElementById('sll-sections');
+const mobile = window.matchMedia('(max-width: 760px)');
+function showSections(open) {
+    toggle.setAttribute('aria-expanded', String(open));
+    sections.hidden = !open;
+    if (open) {
+        const current = sections.querySelector('[aria-current]').getBoundingClientRect();
+        const list = sections.getBoundingClientRect();
+        if (current.bottom > list.bottom) sections.scrollTop += current.bottom - list.bottom;
+        else if (current.top < list.top) sections.scrollTop += current.top - list.top;
+    }
+}
+function sizeNavigation() {
+    toggle.parentElement.toggleAttribute('data-mobile', mobile.matches);
+    toggle.hidden = !mobile.matches;
+    showSections(!mobile.matches);
+}
+toggle.addEventListener('click', () => showSections(sections.hidden));
+toggle.parentElement.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && mobile.matches && !sections.hidden) {
+        showSections(false);
+        toggle.focus();
+    }
+});
+mobile.addEventListener('change', sizeNavigation);
+sizeNavigation();
 function showSettings() {
     const doc = panel.contentDocument;
     if (!doc || doc.location.pathname !== '/admin/config.php' ||

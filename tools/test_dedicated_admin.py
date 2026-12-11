@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import subprocess
 import tempfile
@@ -47,13 +48,19 @@ class DedicatedAdminTests(unittest.TestCase):
         code, body = self.render()
         self.assertEqual(code, 200)
         self.assertIn('src="/admin/config.php?display=slsmassnotifyserver_other"', body)
+        self.assertIn('href="#sll-admin-panel"', body)
         sections = re.findall(r'href="/sll-admin\?section=([a-z]+)"', body)
+        self.assertEqual(len(sections), len(set(sections)))
         displays = set()
         for section in sections:
             code, html = self.render({'section': section})
             self.assertEqual(code, 200)
             display, = re.findall(r'<iframe [^>]*src="/admin/config.php\?display=([^"]+)"', html)
             self.assertIn(f'href="/admin/config.php?display={display}"', html)
+            selected, = re.findall(r'href="/sll-admin\?section=([a-z]+)" aria-current="page"', html)
+            self.assertEqual(selected, section)
+            label, = re.findall(r'<iframe [^>]*title="([^"]+)"', html)
+            self.assertRegex(html, r'aria-controls="sll-sections"[^>]*><span>Sections</span><strong>' + re.escape(label))
             displays.add(display)
         native = ElementTree.parse(MODULE / 'module.xml').getroot().find('menuitems')
         self.assertEqual(displays, {item.tag for item in native if not item.get('href')}
@@ -129,6 +136,25 @@ choose_admin_ui && printf 'selected=%s\n' "$SELECTED_ADMIN_UI"
         self.assertNotEqual(choice('17.0.36', 'freepbx').returncode, 0)
         self.assertIn('selected=dedicated', choice('17.0.36', 'dedicated').stdout)
         self.assertNotEqual(choice('17.0.35', 'dedicated', auth='').returncode, 0)
+
+        def interactive(version, answers):
+            master, slave = pty.openpty()
+            try:
+                os.write(master, answers.encode())
+                return subprocess.run(['bash', '-c', harness, 'fixture', installer, ''],
+                    stdin=slave, capture_output=True, text=True, timeout=8,
+                    env={**os.environ, 'FIXTURE_FRAMEWORK': version, 'FIXTURE_AUTH': 'sll-auth-usermanager'})
+            finally:
+                os.close(master)
+                os.close(slave)
+        result = interactive('17.0.36', '1\n2\n')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('selected=dedicated', result.stdout)
+        self.assertIn('selected=freepbx', interactive('17.0.35', '3\nwrong\n1\n').stdout)
+        review = interactive('17.0.36', '3\n')
+        self.assertNotEqual(review.returncode, 0)
+        self.assertIn('/admin/config.php?display=modules', review.stdout + review.stderr)
+        self.assertNotEqual(interactive('17.0.35', 'q\n').returncode, 0)
 
     def test_only_the_signed_alias_can_qualify_the_https_entry_and_its_dispatch(self):
         native = '*:443 primary.test (/fixture/site.conf:1)\n alias admin.test'

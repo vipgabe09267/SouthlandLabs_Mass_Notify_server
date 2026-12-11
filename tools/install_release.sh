@@ -181,7 +181,7 @@ URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="536eb2d2aed8d50774b86b30dd9976d37b0b29a069ac55ee789082afed4e72a2"
+EXPECTED_TGZ_SHA256="0175d04202d90af8dadfef0a97b7c514ffd92c50fe59fa901173da9864896182"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -10536,16 +10536,30 @@ choose_admin_ui() {
   choice="$REQUESTED_ADMIN_UI"
   if [ -z "$choice" ] && [ -t 0 ]; then
     printf '\nSLL administration on Framework %s and Dashboard %s\n' "$framework" "$dashboard"
-    printf '  1. FreePBX menu and Dashboard widget\n  2. Dedicated SLL settings at /sll-admin (HTTPS and FreePBX sign-in)\n'
+    printf '  1. FreePBX menu and Dashboard widget (Framework 17.0.35, Dashboard 17.0.5)\n  2. Dedicated SLL settings at /sll-admin (HTTPS and FreePBX sign-in)\n'
     if [ "$compatible" = 0 ]; then
       printf '  3. Review native module updates in FreePBX Module Admin\n'
       suggested=dedicated
     fi
-    printf 'Choose an interface [%s]: ' "$suggested"
-    IFS= read -r answer || return 1
-    case "$answer" in '') choice="$suggested" ;; 1|freepbx) choice=freepbx ;; 2|dedicated) choice=dedicated ;;
-      3) log 'Open /admin/config.php?display=modules on this PBX. Review Framework and Dashboard updates and back up local overlays. Rerun the installer after applying the reviewed update.'; return 1 ;;
-      *) log 'Choose FreePBX or dedicated administration.'; return 1 ;; esac
+    while [ -z "$choice" ]; do
+      printf 'Choose an interface [%s], or q to quit: ' "$suggested"
+      IFS= read -r answer || return 1
+      case "$answer" in
+        '') choice="$suggested" ;;
+        1|freepbx)
+          if [ "$compatible" = 1 ]; then choice=freepbx
+          else printf 'This pair is outside the tested FreePBX UI versions. Choose 2 for dedicated administration or 3 to review native updates.\n'; fi ;;
+        2|dedicated) choice=dedicated ;;
+        3)
+          if [ "$compatible" = 0 ]; then
+            log 'Open /admin/config.php?display=modules over HTTPS on this PBX. In Module Admin, select the module and review the proposed version. Back up local overlays before applying an update. Rerun the installer after the update.'
+            return 1
+          fi
+          printf 'Choose 1 or 2.\n' ;;
+        q|Q) return 1 ;;
+        *) printf 'Enter a listed choice, or press Enter for %s.\n' "$suggested" ;;
+      esac
+    done
   fi
   choice="${choice:-$suggested}"
   if [ "$choice" = freepbx ] && [ "$compatible" = 0 ]; then
