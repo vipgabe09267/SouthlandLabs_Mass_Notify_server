@@ -738,7 +738,7 @@ def authenticated_generation(root, *, authority_directory=None, retained=False, 
     if retained and Path(root) != Path(authority):
         raise UpgradeError('Retained continuity requires the protected active authority generation')
     try:
-        manifest = publisher.authenticate_manifest(TRUST.read(generation / 'release-manifest.json', 16384, protected=True),
+        manifest = publisher.authenticate_manifest(TRUST.publisher_manifest(data, generation),
                                                    TRUST.read(generation / 'release-manifest.sig', 64, protected=True),
                                                    anchor=TRUST.PUBLIC_KEY, directory=authority, now=now)
     except ValueError:
@@ -794,7 +794,7 @@ def retained_evidence(root, now):
     data, generation = TRUST.load(root, 'slsmassnotifyserver')
     if data['source']['kind'] != 'publisher-ed25519':
         raise UpgradeError('Retained approval requires independent publisher provenance')
-    body = TRUST.read(generation / 'release-manifest.json', 16384, protected=True)
+    body = TRUST.publisher_manifest(data, generation)
     signature = TRUST.read(generation / 'release-manifest.sig', 64, protected=True)
     manifest = publisher._authenticate_manifest(body, signature, anchor=TRUST.PUBLIC_KEY,
                                                 directory=root, now=now, retained_review=True)

@@ -2,6 +2,7 @@
 
 ## 0.2.3-beta (unpublished)
 
+- Record the exact signed installer manifest even when two installers carry the same module archive. The dedicated admin check validates the page in memory and records only the result.
 - Qualify named Apache admin sites with the two reviewed early client-certificate header removals and unrelated literal reverse proxy mappings. Failed route checks list every affected path and bounded rejection reasons.
 - Preserve unrelated PBX cron schedules during install, repair and removal. FreePBX runs its reload against a private copy of the Asterisk account’s crontab. Queued repair checks the loaded dialplan and preserves staged settings. Its API checks use a redacted Apache configuration snapshot captured by the protected worker.
 - Update the bundled enterprise sign-in and passkey dependencies, including Guzzle, phpseclib, XMLSecLibs, CBOR and PKI Framework.

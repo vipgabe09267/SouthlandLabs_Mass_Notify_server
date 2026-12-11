@@ -617,6 +617,53 @@ if [ "$flag" = digest ]; then run_signer framework --verified-digest; else run_s
         source.write_bytes(b'modified protected generation')
         with self.assertRaises(TRUST.TrustError): TRUST.enroll_sls(self.store, archive, manifest, signature)
 
+    def test_same_archive_retains_both_signed_installer_manifests(self):
+        archive, manifest, signature = self.publisher_fixture()
+        older_body = manifest.read_bytes()
+        older_signature = signature.read_bytes()
+        old = self.store / TRUST.enroll_sls(self.store, archive, manifest, signature)
+        updated = json.loads(older_body)
+        updated['installer_sha256'] = '2' * 64
+        manifest.write_text(json.dumps(updated))
+        subprocess.run(['/usr/bin/openssl', 'pkeyutl', '-sign', '-rawin', '-inkey',
+                        str(self.base / 'fixture-private.pem'), '-in', str(manifest),
+                        '-out', str(signature)], check=True, capture_output=True)
+
+        current = self.store / TRUST.enroll_sls(self.store, archive, manifest, signature)
+        self.assertNotEqual(current, old)
+        self.assertEqual((old / 'release-manifest.json').read_bytes(), older_body)
+        self.assertEqual((old / 'release-manifest.sig').read_bytes(), older_signature)
+        inventory, active = TRUST.load(self.store, 'slsmassnotifyserver')
+        self.assertEqual(active, current)
+        self.assertEqual(inventory['source']['release_manifest_sha256'], TRUST.digest(manifest.read_bytes()))
+        self.assertEqual((active / 'release-manifest.json').read_bytes(), manifest.read_bytes())
+        self.assertEqual(TRUST.enroll_sls(self.store, archive, manifest, signature), active.name)
+
+        (active / 'release-manifest.json').write_bytes(older_body)
+        with self.assertRaises(TRUST.TrustError):
+            TRUST.publisher_manifest(*TRUST.load(self.store, 'slsmassnotifyserver'))
+        with self.assertRaises(TRUST.TrustError):
+            TRUST.enroll_sls(self.store, archive, manifest, signature)
+
+    def test_legacy_publisher_inventory_remains_readable_after_enrollment(self):
+        archive, manifest, signature = self.publisher_fixture()
+        name = TRUST.enroll_sls(self.store, archive, manifest, signature)
+        signed, current = TRUST.load(self.store, 'slsmassnotifyserver')
+        del signed['source']['release_manifest_sha256']
+        body = (json.dumps(signed, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        checksum = TRUST.digest(body)
+        legacy = self.store / ('slsmassnotifyserver-' + checksum)
+        current.rename(legacy)
+        (legacy / 'inventory.json').write_bytes(body)
+        pointer = self.store / 'slsmassnotifyserver.active.json'
+        pointer.write_text(json.dumps({'generation': legacy.name, 'sha256': checksum}))
+        self.assertEqual(TRUST.load(self.store, 'slsmassnotifyserver'), (signed, legacy))
+        self.assertEqual(TRUST.publisher_manifest(signed, legacy), manifest.read_bytes())
+        self.assertEqual(TRUST.enroll_sls(self.store, archive, manifest, signature), name)
+        self.assertEqual(TRUST.load(self.store, 'slsmassnotifyserver')[1], current)
+        self.assertEqual((legacy / 'inventory.json').read_bytes(), body)
+        self.assertEqual((legacy / 'release-manifest.json').read_bytes(), manifest.read_bytes())
+
     def test_signed_dependency_payload_fits_but_member_limit_stays_enforced(self):
         archive, manifest, signature = self.publisher_fixture(extra_files=2998)
         generation = TRUST.enroll_sls(self.store, archive, manifest, signature)

@@ -182,6 +182,10 @@ def parse_manifest(body: bytes) -> dict:
     if (not isinstance(source, dict) or source.get('kind') not in ('publisher-ed25519', 'reviewed-upstream-and-overlays')
             or not isinstance(source.get('archive_sha256'), str) or not DIGEST.fullmatch(source['archive_sha256'])):
         raise TrustError('approved inventory lacks authenticated artifact provenance')
+    if 'release_manifest_sha256' in source and (
+            data['module'] != 'slsmassnotifyserver' or source['kind'] != 'publisher-ed25519'
+            or not isinstance(source['release_manifest_sha256'], str) or not DIGEST.fullmatch(source['release_manifest_sha256'])):
+        raise TrustError('invalid publisher manifest digest in approved inventory')
     targets = set()
     for name, entry in data['files'].items():
         relative(name)
@@ -299,6 +303,14 @@ def load(root: Path, module: str) -> tuple[dict, Path]:
     if data['module'] != module:
         raise TrustError('protected inventory module identity mismatch')
     return data, generation
+
+
+def publisher_manifest(inventory: dict, generation: Path) -> bytes:
+    body = read(generation / 'release-manifest.json', 16384, protected=True)
+    expected = inventory['source'].get('release_manifest_sha256')
+    if expected is not None and digest(body) != expected:
+        raise TrustError('protected publisher manifest digest mismatch')
+    return body
 
 
 def ignored_generated(module: str, path: str) -> bool:
@@ -1028,7 +1040,10 @@ def enroll_sls(root: Path, archive: Path, manifest_path: Path, signature_path: P
     module_xml = ET.fromstring(contents.get('module.xml', b''))
     if module_xml.findtext('rawname') != 'slsmassnotifyserver' or module_xml.findtext('version') != version:
         raise TrustError('publisher archive module identity mismatch')
-    data = {'schema': 1, 'module': 'slsmassnotifyserver', 'version': version, 'source': {'kind': 'publisher-ed25519', 'archive_sha256': digest(package)}, 'files': {name: {'sha256': digest(body), 'target': 'admin/modules/slsmassnotifyserver/' + name} for name, body in contents.items()}}
+    # An installer can change while the module archive stays byte-identical.
+    source = {'kind': 'publisher-ed25519', 'archive_sha256': digest(package), 'release_manifest_sha256': digest(manifest)}
+    data = {'schema': 1, 'module': 'slsmassnotifyserver', 'version': version, 'source': source,
+            'files': {name: {'sha256': digest(body), 'target': 'admin/modules/slsmassnotifyserver/' + name} for name, body in contents.items()}}
     body = (json.dumps(data, sort_keys=True, separators=(',', ':')) + '\n').encode()
     parse_manifest(body)
     prepare_root(root)
@@ -1038,6 +1053,9 @@ def enroll_sls(root: Path, archive: Path, manifest_path: Path, signature_path: P
         private_generation(generation)
         if read(generation / 'inventory.json', MAX_MANIFEST, protected=True) != body:
             raise TrustError('publisher generation already exists with unexpected inventory')
+        if (publisher_manifest(data, generation) != manifest
+                or read(generation / 'release-manifest.sig', 64, protected=True) != signature):
+            raise TrustError('publisher generation differs from the authenticated manifest or signature')
         for item, expected_body in contents.items():
             if read(generation / 'module' / item, MAX_ARCHIVE, protected=True) != expected_body:
                 raise TrustError('publisher generation code differs from authenticated archive')
