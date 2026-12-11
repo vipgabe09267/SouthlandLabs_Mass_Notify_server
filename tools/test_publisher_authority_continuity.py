@@ -240,9 +240,21 @@ class PublisherAuthorityContinuity(unittest.TestCase):
 
     def test_changed_manifest_and_policy_invalidate_review_challenge(self):
         release,generation=self.expired_generation();review=self.upgrade.review_retained(self.directory,now=self.now)
-        manifest=json.loads((generation/'release-manifest.json').read_bytes());manifest['signing']['expires_at']-=1
+        original=release[1].read_bytes();original_sig=release[2].read_bytes()
+        manifest=json.loads(original);manifest['signing']['expires_at']-=1
         body=self.publisher.canonical(manifest)
-        (generation/'release-manifest.json').write_bytes(body);(generation/'release-manifest.sig').write_bytes(self.sign(body,1))
+        signature=self.sign(body,1)
+        (generation/'release-manifest.json').write_bytes(body);(generation/'release-manifest.sig').write_bytes(signature)
+        with self.assertRaisesRegex(self.upgrade.TRUST.TrustError,'protected publisher manifest digest mismatch'):
+            self.upgrade.review_retained(self.directory,now=self.now)
+        self.assertFalse((self.directory/'retained-release-approval.json').exists())
+        (generation/'release-manifest.json').write_bytes(original);(generation/'release-manifest.sig').write_bytes(original_sig)
+        # Enroll the revised signed manifest before expiry and review that distinct record later.
+        release[1].write_bytes(body);release[2].write_bytes(signature)
+        with patch('time.time',return_value=self.now-120):
+            replacement=self.module.enroll_sls(self.directory,*release)
+        self.assertNotEqual(replacement,generation.name)
+        self.assertEqual((generation/'release-manifest.json').read_bytes(),original)
         with self.assertRaises(self.upgrade.UpgradeError):
             self.upgrade.review_retained(self.directory,approval=review['challenge'],operator='Root',reason='Old review must not authorize changed evidence.',now=self.now)
         changed=self.upgrade.review_retained(self.directory,now=self.now);self.assertNotEqual(review['challenge'],changed['challenge'])
