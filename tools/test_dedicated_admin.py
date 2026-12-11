@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -74,6 +75,24 @@ class DedicatedAdminTests(unittest.TestCase):
             self.assertEqual(self.render(args)[0], 404)
         self.config.write_text('# '+ALIAS+'\n')
         self.assertEqual(self.render()[0], 404)
+
+    def test_dashboard_widget_follows_the_selected_mode(self):
+        modules = Path('/var/www/html/admin/modules')
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / 'slsmassnotifyserver'
+            module.mkdir()
+            shutil.copyfile(MODULE / 'AdminWorkspace.php', module / 'AdminWorkspace.php')
+            subprocess.run(['mount', '--bind', directory, str(modules)], check=True)
+            try:
+                php = r'''require $argv[1]; $s=new \FreePBX\modules\Dashboard\Sections\SlsMassNotifyAnnouncement();
+                    echo json_encode($s->getSections(null));'''
+                command = ['php', '-r', php, str(MODULE / 'dashboard/sections/SlsMassNotifyAnnouncement.class.php')]
+                self.assertEqual(json.loads(subprocess.check_output(command)), [])
+                self.config.unlink()
+                native, = json.loads(subprocess.check_output(command))
+                self.assertEqual((native['section'], native['order']), ('sls_mass_notify_announcement', '50'))
+            finally:
+                subprocess.run(['umount', str(modules)], check=True)
 
     def test_native_login_and_section_permission_are_both_required(self):
         php = r'''

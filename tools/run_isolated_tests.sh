@@ -133,6 +133,14 @@ if [[ -d /var/lib/sls-mass-notify-installer ]]; then
   mount -t tmpfs -o mode=700,size=64M tmpfs /var/lib/sls-mass-notify-installer
 fi
 mount --bind /dev/null /etc/freepbx.conf
+# A PBX can already use the dedicated admin page. Its Apache alias must not
+# select the UI mode for a source fixture that expects a fresh installation.
+admin_conf=/etc/apache2/conf-available/sls-mass-notify.conf
+if [[ -e "$admin_conf" || -L "$admin_conf" ]]; then
+  [[ -f "$admin_conf" && ! -L "$admin_conf" ]] || { printf 'Unexpected SLL Apache configuration file type.\n' >&2; exit 2; }
+  touch /tmp/sls-fixture-apache.conf
+  mount --bind /tmp/sls-fixture-apache.conf "$admin_conf"
+fi
 mount -t tmpfs -o mode=755,size=32M tmpfs /usr/local/bin/sls_mass_notify
 cp -a "$ROOT_DIR/slsmassnotifyserver/bin/sls_mass_notify/." /usr/local/bin/sls_mass_notify/
 (
