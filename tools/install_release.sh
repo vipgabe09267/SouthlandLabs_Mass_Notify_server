@@ -2683,24 +2683,27 @@ foreach (SlsLocalWebProbe::responses($settings["public_pbx_host"] ?? "", $argv[1
     }
 }
 printf("%03d\n", $code);
-echo $body;
-' "$path" "$expected_pattern" "$response_kind" "$media_digest" 2>/dev/null | /usr/bin/python3 -I -c '
+if ($argv[5] === "capture") { echo $body; }
+' "$path" "$expected_pattern" "$response_kind" "$media_digest" "${output:+capture}" 2>/dev/null | /usr/bin/python3 -I -c '
 import os, re, stat, sys
 frame = sys.stdin.buffer.read(262149)
 if (len(frame) > 262148 or not re.fullmatch(rb"(?:000|[1-5][0-9]{2})\n", frame[:4])):
     sys.exit(1)
-try:
-    fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_nlink != 1 or info.st_mode & 0o077:
-            sys.exit(1)
-        os.ftruncate(fd, 0)
-        stream.write(frame[4:])
-except OSError:
+if sys.argv[1]:
+    try:
+        fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_nlink != 1 or info.st_mode & 0o077:
+                sys.exit(1)
+            os.ftruncate(fd, 0)
+            stream.write(frame[4:])
+    except OSError:
+        sys.exit(1)
+elif sys.argv[2] != "application" or len(frame) != 4:
     sys.exit(1)
 print(frame[:3].decode("ascii"))
-' "$output"
+' "$output" "$response_kind"
   )"; then printf '000\n'; return 1; fi
   printf '%s\n' "$code"
   [[ "$code" =~ $expected_pattern ]]
@@ -11448,10 +11451,11 @@ verify_dashboard_integration() {
   }
 
   if [ "$SELECTED_ADMIN_UI" = dedicated ]; then
-    local workspace_body code
-    workspace_body="$(mktemp "$INSTALL_TEMP_ROOT/sll-admin.XXXXXXXX")" || return 1
-    code="$(local_web_probe /sll-admin "$workspace_body" '^200$' application)" || return 1
-    [ "$code" = 200 ] || return 1
+    # The runtime checks the workspace markup. Only its verified status is needed here.
+    local_web_probe /sll-admin '' '^200$' application >/dev/null || {
+      log 'Dedicated SLL administration did not return the expected workspace over HTTPS.'
+      return 1
+    }
     log 'Dedicated SLL administration verified over the qualified HTTPS route.'
     return 0
   fi

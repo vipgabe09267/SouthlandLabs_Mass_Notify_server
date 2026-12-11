@@ -94,6 +94,27 @@ class DedicatedAdminTests(unittest.TestCase):
             finally:
                 subprocess.run(['umount', str(modules)], check=True)
 
+    def test_installer_workspace_check_keeps_only_the_verified_status(self):
+        harness = r'''
+source "$1"
+INSTALL_TEMP_ROOT="$2"
+SELECTED_ADMIN_UI=dedicated
+cmp() { return 0; }
+capture_local_web_probe_authority() { return 0; }
+authenticated_local_web_probe_program() { return 0; }
+sls_supervised_as_asterisk() { printf '%s' "$FIXTURE_RESPONSE"; }
+log() { :; }
+verify_dashboard_integration
+'''
+        installer = str(ROOT / 'tools/install_release.sh')
+        for response, should_pass in [('200\n', True), ('403\n', False), ('200\nunexpected body', False)]:
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as scratch:
+                result = subprocess.run(['bash', '-c', harness, 'fixture', installer, scratch],
+                    capture_output=True, text=True, env={**os.environ, 'FIXTURE_RESPONSE': response})
+                self.assertEqual(result.returncode == 0, should_pass, result.stderr)
+                self.assertEqual(list(Path(scratch).iterdir()), [])
+                self.assertNotIn('unexpected body', result.stdout + result.stderr)
+
     def test_native_login_and_section_permission_are_both_required(self):
         php = r'''
 require $argv[1];
