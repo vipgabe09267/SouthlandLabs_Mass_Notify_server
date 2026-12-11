@@ -6,26 +6,29 @@ require_once dirname(__DIR__) . '/slsmassnotifyserver/Slsmassnotifyserver.class.
 $reflection = new ReflectionClass(\FreePBX\modules\Slsmassnotifyserver::class);
 $source = file($reflection->getFileName());
 $module = dirname($reflection->getFileName());
-$root = sys_get_temp_dir() . '/sls-runtime-install-' . bin2hex(random_bytes(8));
-if (!mkdir($root, 0700)) { throw new RuntimeException('Cannot create private runtime fixture'); }
-$previousUmask = umask(0027);
 $methods = '';
 foreach (['installRuntimeFiles', 'copyRuntimeFile', 'copyRuntimeDirectory', 'pruneRuntimeDirectory',
     'readManagedTextFile', 'writeManagedTextFile'] as $name) {
     $method = $reflection->getMethod($name);
     $methods .= implode('', array_slice($source, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
 }
-// Only destinations and the source __DIR__ boundary are redirected. The actual
-// copy calls, preserve list, recursion, pruning and chmod implementation execute.
-$methods = str_replace('__DIR__', var_export($module, true), $methods);
-$methods = str_replace("'/usr/local/sbin/", "'" . $root . '/sbin/', $methods);
-$methods = str_replace("'/usr/local/bin/", "'" . $root . '/bin/', $methods);
-$methods = str_replace("'/var/www/html/", "'" . $root . '/web/', $methods);
-if (strpos($methods, "'/usr/") !== false || strpos($methods, "'/var/") !== false) {
+// Check the extracted production code before inserting the checkout and temp
+// paths. Both are allowed to live under /var even when every write is redirected.
+$methods = strtr($methods, [
+    "'/usr/local/sbin/" => "self::FIXTURE_ROOT . '/sbin/",
+    "'/usr/local/bin/" => "self::FIXTURE_ROOT . '/bin/",
+    "'/var/www/html/" => "self::FIXTURE_ROOT . '/web/",
+]);
+if (preg_match('~[\'"]/(?:usr|var)/~', $methods)) {
     throw new RuntimeException('Runtime fixture encountered an unmapped production destination');
 }
+$methods = str_replace('__DIR__', var_export($module, true), $methods);
+$root = sys_get_temp_dir() . '/sls-runtime-install-' . bin2hex(random_bytes(8));
+if (!mkdir($root, 0700)) { throw new RuntimeException('Cannot create private runtime fixture'); }
+$previousUmask = umask(0027);
 eval('class RuntimeFileInstallFixture {
-    const PLUGIN_DATA_DIR = ' . var_export($root, true) . ';
+    const FIXTURE_ROOT = ' . var_export($root, true) . ';
+    const PLUGIN_DATA_DIR = self::FIXTURE_ROOT;
     const RUNTIME_DIR = ' . var_export($root . '/runtime', true) . ';
     const SOUNDS_DIR = ' . var_export($root . '/sounds', true) . ';
     public $secured = 0;
