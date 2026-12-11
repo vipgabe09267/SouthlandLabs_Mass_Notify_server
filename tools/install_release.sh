@@ -24,6 +24,8 @@ REQUESTED_HISTORY_LOSS_APPROVAL=""
 REQUESTED_HISTORY_LOSS_OPERATOR=""
 REQUESTED_HISTORY_LOSS_REASON=""
 REQUESTED_DEPLOYMENT_PROFILE=""
+REQUESTED_ADMIN_UI=""
+SELECTED_ADMIN_UI=""
 REQUESTED_RETAINED_MODE=""
 REQUESTED_RETAINED_APPROVAL=""
 REQUESTED_RETAINED_OPERATOR=""
@@ -32,6 +34,9 @@ case "${1:-}" in
   --lite) REQUESTED_DEPLOYMENT_PROFILE=lite; shift ;;
   --standard) REQUESTED_DEPLOYMENT_PROFILE=standard; shift ;;
 esac
+if [ "${1:-}" = --admin-ui ]; then
+  case "${2:-}" in freepbx|dedicated) REQUESTED_ADMIN_UI="$2"; shift 2 ;; *) printf 'Use --admin-ui freepbx or --admin-ui dedicated.\n' >&2; exit 2 ;; esac
+fi
 if [ "${1:-}" = '--recover' ]; then
   REQUESTED_RECOVERY="${2:-}"
   [ -n "$REQUESTED_RECOVERY" ] || { printf 'Usage: %s --recover /var/lib/sls-mass-notify-installer/transaction-ID\n' "$0" >&2; exit 2; }
@@ -126,6 +131,10 @@ fi
 # operation.  Tests source this file to exercise individual helpers, so only an
 # executed installer owns and validates the caller's positional arguments.
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if [ -n "$REQUESTED_ADMIN_UI" ] && { [ -n "$REQUESTED_RECOVERY" ] || [ -n "$REQUESTED_RETAINED_MODE" ] || [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" = 1 ]; }; then
+    printf 'Choose an administration interface during installation or upgrade. Inspection and recovery preserve the existing selection.\n' >&2
+    exit 2
+  fi
   if [ -n "$REQUESTED_RETAINED_MODE" ] && { [ -n "$REQUESTED_RECOVERY" ] \
       || [ -n "$REQUESTED_DEPLOYMENT_PROFILE" ] || [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" = 1 ]; }; then
     printf 'Retained-source review/approval is separate from --inspect, --recover and deployment-profile changes.\n' >&2
@@ -146,7 +155,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     }
   else
     [ "$#" -le 1 ] || {
-      printf 'Usage: %s [--lite|--standard] [--inspect] [SIGNED_GITHUB_TGZ_URL]; or --review-retained [SIGNED_GITHUB_TGZ_URL]; or --approve-retained SHA256 --operator NAME --reason TEXT [SIGNED_GITHUB_TGZ_URL]\n' "$0" >&2
+      printf 'Usage: %s [--lite|--standard] [--admin-ui freepbx|dedicated] [--inspect] [SIGNED_GITHUB_TGZ_URL]; or --review-retained [SIGNED_GITHUB_TGZ_URL]; or --approve-retained SHA256 --operator NAME --reason TEXT [SIGNED_GITHUB_TGZ_URL]\n' "$0" >&2
       exit 2
     }
     case "${1:-}" in
@@ -166,13 +175,13 @@ if [ -n "${SLS_MASS_NOTIFY_MODULE:-}" ] \
     "SLS_MASS_NOTIFY_MODULE is fixed to the FreePBX raw module name '$MODULE'; refusing an alternate value." >&2
   exit 2
 fi
-INSTALLER_RELEASE_VERSION="0.2.2-beta"
+INSTALLER_RELEASE_VERSION="0.2.3-beta"
 TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz}"
 URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="a134cebb1188acde6919539bba61321f418f590394e3df38eca411f26dc34b10"
+EXPECTED_TGZ_SHA256="536eb2d2aed8d50774b86b30dd9976d37b0b29a069ac55ee789082afed4e72a2"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -1609,9 +1618,17 @@ sls_runtime_account() {
       observer=(/usr/bin/python3 -I -c "$(web_authority_observer_program)" "$SLS_LOCAL_WEB_AUTHORITY_DIGEST")
       child_environment+=('SLS_LOCAL_WEB_GUARD_FD=')
     fi
+    local -a account_transition=(/usr/sbin/runuser -u asterisk --)
+    # Native SLL registration also calls FreePBX Job::init(), which rewrites
+    # the framework scheduler. Publish only the signed SLL jobs after success.
+    if [[ $# -eq 2 && $1 = /usr/sbin/fwconsole && $2 = reload ]] ||
+       [[ $# -eq 3 && $1 = /usr/bin/php && $2 = -r &&
+          ${SLS_NATIVE_INSTALL_MODULE:-} = slsmassnotifyserver && ${SLS_NATIVE_INSTALL_ACTION:-} = install ]]; then
+      account_transition=(/usr/bin/python3 -I "${RECOVERY_TOOL:?}" --private-reload /usr/sbin/runuser -u asterisk --)
+    fi
     run_without_install_maintenance_lock sls_bounded_native_command \
       "${native_operation[3]}" "${native_operation[2]#--kill-after=}" "${observer[@]}" \
-      /usr/bin/env -i "${child_environment[@]}" /usr/sbin/runuser -u asterisk -- \
+      /usr/bin/env -i "${child_environment[@]}" "${account_transition[@]}" \
       /usr/bin/env -i "${child_environment[@]}" "${native_operation[@]}"
   )
 }
@@ -1702,6 +1719,9 @@ protected_install_phase() {
     return 1
   }
   local -a dependency_options=()
+  case "${1:-}" in
+    prepare|activate|verify) if [ -n "$SELECTED_ADMIN_UI" ]; then dependency_options+=(--admin-ui "$SELECTED_ADMIN_UI"); fi ;;
+  esac
   if [ "${1:-}" = prepare ] && [ -n "$RECOVERY_DIR" ]; then
     dependency_options+=(--configuration-snapshot "$RECOVERY_DIR/static")
   fi
@@ -2354,6 +2374,18 @@ for line in config.splitlines():
     if pending_conditions and name!="rewriterule":
         lines.append("SLSRewriteBoundary reset")
     pending_conditions=False
+    if re.match(r"^<If\s",value,re.I):
+        # Preserve only a connection-peer guard that excludes both loopbacks.
+        # Redact private subnet details and every other expression.
+        peer=r"%\{CONN_REMOTE_ADDR\}"
+        loopbacks=peer+r" == \x27127\.0\.0\.1\x27 \|\| "+peer+r" == \x27::1\x27"
+        subset=r"(?:"+peer+r" -ipmatch \x27[0-9.]{7,15}/[0-9]{1,2}\x27 \|\| )?"
+        expression=r"(?:%\{HTTPS\} == \x27on\x27 && )?! \("+subset+loopbacks+r"\)"
+        known=re.fullmatch(r"<(?i:If) \""+expression+r"\">",value)
+        lines.append("<If \"! (%{CONN_REMOTE_ADDR} == \x27127.0.0.1\x27 || %{CONN_REMOTE_ADDR} == \x27::1\x27)\">" if known else "<If UNKNOWN>")
+        continue
+    if value.lower()=="</if>":
+        lines.append("</If>");continue
     if re.match(r"^</?(?:VirtualHost|Directory|DirectoryMatch|Location|LocationMatch|Files|FilesMatch)\b",value,re.I):
         lines.append(value);continue
     if value.startswith("<"):
@@ -2368,10 +2400,22 @@ for line in config.splitlines():
     if name in controlled:
         argument=" ".join(parts[1:]).lower()
         lines.append(name+" "+(argument if argument in controlled[name] else "UNKNOWN"));continue
-    if name=="requestheader" and len(parts)==3 and parts[1].lower()=="unset":
+    if name=="requestheader" and len(parts) in (3,4) and parts[1].lower()=="unset":
         header=parts[2].lower().removesuffix(":")
-        if header in {"x-client-verify","x-client-s-dn"}:
-            lines.append("requestheader unset "+header);continue
+        modifier=[word.lower() for word in parts[3:]]
+        if header in {"x-client-verify","x-client-s-dn"} and modifier in ([],["early"]):
+            lines.append(" ".join(["requestheader","unset",header]+modifier));continue
+    if name=="proxypassreverse":
+        # Only the local literal prefix matters to the classifier. Never
+        # forward a backend URI, including for an unsupported mapping.
+        args=[re.sub(r"^([\x22\x27])([^\x22\x27\s]+)\1$",r"\2",word) for word in parts[1:]]
+        if (len(args)==2 and re.fullmatch(r"/[A-Za-z0-9_./-]{0,255}",args[0])
+                and "//" not in args[0] and not {".",".."}.intersection(args[0].split("/"))
+                and re.fullmatch(r"(?:https?|wss?|balancer)://[A-Za-z0-9_./:@\[\]-]{1,2048}",args[1],re.I)):
+            lines.append("ProxyPassReverse "+args[0]+" SLS_REDACTED_REVERSE")
+        else:
+            lines.append("ProxyPassReverse UNKNOWN")
+        continue
     if name in blocked_values:
         lines.append(name+" UNKNOWN");continue
     if name in {"addtype","removetype"}:
@@ -2463,7 +2507,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '935e80300888b43e11ee3b9e5a1d51f2fdc58d21a32e42a7e45332a488aba8ce'):
+                        or hashlib.sha256(source).hexdigest() != '35aa1f2178acb0737469796d367d701d727c02d4bee245582002cc1239a8bc36'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -2480,12 +2524,12 @@ preflight_local_web_authority() {
   # The authenticated archive is private here; the projected route check
   # does not need active SLL files, workers, sockets or credentials.
   local program overlay="" host="" portal=0 authority_hint crypto result category ports mode="${1:-proposed}" decoder
-  local reason route_path observed_ports detail=""
+  local reason route_path observed_ports codes detail first_category=""
   capture_local_web_probe_authority || return 1
   if [ "$mode" = proposed ]; then
     program="$(authenticated_local_web_probe_program "$TGZ")" || return 1
     decoder="$STAGING_DIR/$MODULE/api/sls-mass-notify/config-crypto.php"
-    overlay="$(/usr/bin/python3 -I - "$PRIVILEGED_INSTALL_BOOTSTRAP" <<'PYSLLROUTES'
+    overlay="$(/usr/bin/python3 -I - "$PRIVILEGED_INSTALL_BOOTSTRAP" "$SELECTED_ADMIN_UI" <<'PYSLLROUTES'
 import ast, sys
 from pathlib import Path
 tree=ast.parse(Path(sys.argv[1]).read_bytes())
@@ -2493,6 +2537,10 @@ values=[ast.literal_eval(row.value) for row in tree.body if isinstance(row,ast.A
         and any(isinstance(name,ast.Name) and name.id=="APACHE" for name in row.targets)]
 if len(values)!=1 or not isinstance(values[0],str) or not 0<len(values[0])<=16384: sys.exit(1)
 print(values[0],end="")
+if sys.argv[2]=="dedicated":
+    alias=next(ast.literal_eval(row.value) for row in tree.body if isinstance(row,ast.Assign)
+               and any(isinstance(name,ast.Name) and name.id=="ADMIN_ALIAS" for name in row.targets))
+    print(alias,end="")
 PYSLLROUTES
 )" || return 1
   elif [ "$mode" = active ]; then
@@ -2550,15 +2598,24 @@ try {
   local SLS_LOCAL_WEB_CONFIG_DUMP="$SLS_LOCAL_WEB_CONFIG_DUMP"$'\n'"$overlay"
   if ! result="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 12 /usr/bin/php -r "$program"'
 try {
-    $admin=[];
+    $admin=[]; $failures=[];
     $paths=["/admin/config.php", "/api/sls-mass-notify/", "/api/sipnotify/desktop/stream", "/api/sipnotify/desktop",
             "/api/sls-mass-notify/sms-callback.php", "/sls_mass_notify/installer-probe.png"];
     if ($argv[2]==="1") { $paths[]="/mass-notify/"; }
+    if ($argv[3]==="dedicated") { $paths[]="/sll-admin"; }
     foreach ($paths as $path) {
         $host=$argv[1];
         if ($host==="" && $path==="/mass-notify/" && $admin) { $host=$admin[0][3]; }
         $routes=SlsLocalWebProbe::targets($host,null,null,$path,$diag);
-        if (!$routes) { echo $diag["category"],"|",$path,"|",implode(",",$diag["candidate_ports"]); exit(1); }
+        if ($path==="/sll-admin") {
+            $routes=array_filter($routes,static fn($r)=>str_starts_with($r["connect_url"],"https://")
+                && in_array(["https",trim(parse_url($r["connect_url"],PHP_URL_HOST),"[]"),parse_url($r["connect_url"],PHP_URL_PORT),$r["host"]],$admin,true));
+            if (!$routes && $diag["category"]==="qualified") { $diag["category"]="apache_no_qualified_route"; }
+        }
+        if (!$routes) {
+            $failures[]=implode("|",[$diag["category"],$path,implode(",",$diag["candidate_ports"]),implode(",",$diag["rejection_codes"] ?? [])]);
+            continue;
+        }
         if ($path === "/admin/config.php") {
             foreach ($routes as $route) {
                 $connect=parse_url($route["connect_url"]);
@@ -2566,21 +2623,24 @@ try {
             }
         }
     }
+    if ($failures) { echo implode("\n",$failures); exit(1); }
     echo json_encode($admin,JSON_THROW_ON_ERROR);
-} catch (\Throwable $error) { echo "apache_inventory_invalid"; exit(1); }' "$host" "$portal" 2>/dev/null)"; then
-    IFS='|' read -r reason route_path observed_ports <<< "$result"
-    case "$reason" in apache_inventory_invalid|apache_rewrite_unqualified|apache_hostname_mismatch|apache_no_qualified_route) category="$reason" ;; *) category=apache_inventory_unavailable ;; esac
-    case "$route_path" in
-      /admin/config.php|/api/sls-mass-notify/|/api/sipnotify/desktop/stream|/api/sipnotify/desktop|/api/sls-mass-notify/sms-callback.php|/sls_mass_notify/installer-probe.png|/mass-notify/)
-        detail=" path=$route_path"
-        if [ -z "$observed_ports" ]; then
-          detail+=" candidate_ports=none"
-        elif [[ "$observed_ports" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4}){0,31}$ ]]; then
-          detail+=" candidate_ports=$observed_ports"
-        fi ;;
-    esac
-    INSTALL_ERROR_CATEGORY="$category"
-    log "Apache route preflight failed ($category)$detail. Review the active admin virtual host, API and generated-media paths."
+} catch (\Throwable $error) { echo "apache_inventory_invalid"; exit(1); }' "$host" "$portal" "$SELECTED_ADMIN_UI" 2>/dev/null)"; then
+    while IFS='|' read -r reason route_path observed_ports codes; do
+      case "$reason" in apache_inventory_invalid|apache_rewrite_unqualified|apache_hostname_mismatch|apache_no_qualified_route) category="$reason" ;; *) category=apache_inventory_unavailable ;; esac
+      first_category="${first_category:-$category}"
+      detail=""
+      case "$route_path" in
+        /admin/config.php|/api/sls-mass-notify/|/api/sipnotify/desktop/stream|/api/sipnotify/desktop|/api/sls-mass-notify/sms-callback.php|/sls_mass_notify/installer-probe.png|/mass-notify/|/sll-admin)
+          detail=" path=$route_path"
+          if [ -z "$observed_ports" ]; then detail+=" candidate_ports=none"
+          elif [[ "$observed_ports" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4}){0,31}$ ]]; then detail+=" candidate_ports=$observed_ports"; fi
+          local reason_pattern='(document_root|directory_override|directory_access|routing_directive|reverse_mapping|request_header)'
+          if [[ "$codes" =~ ^$reason_pattern(,$reason_pattern){0,5}$ ]]; then detail+=" rejected=$codes"; fi ;;
+      esac
+      log "Apache route preflight failed ($category)$detail. Review the active admin virtual host, API and generated-media paths."
+    done <<< "$result"
+    INSTALL_ERROR_CATEGORY="${first_category:-apache_inventory_unavailable}"
     return 1
   fi
   ports="$(printf '%s' "$result" | /usr/bin/python3 -I -c 'import json,sys; rows=json.load(sys.stdin); print(",".join(str(i) for i in sorted({r[2] for r in rows})))')" || return 1
@@ -10440,7 +10500,7 @@ module_registry_state() {
 $bootstrap_settings = ["freepbx_auth" => false, "skip_astman" => true];
 require "/etc/freepbx.conf";
 $module = getenv("SLS_NATIVE_REGISTRY_MODULE");
-if (!in_array($module, ["slsmassnotifyserver", "framework", "dashboard", "backup", "recordings"], true)) { exit(2); }
+if (!in_array($module, ["slsmassnotifyserver", "framework", "core", "dashboard", "backup", "recordings"], true)) { exit(2); }
 $statement = \FreePBX::Database()->prepare("SELECT version, enabled FROM modules WHERE modulename = ?");
 $statement->execute([$module]); $rows = $statement->fetchAll(\PDO::FETCH_ASSOC);
 if (count($rows) === 0) { echo "absent\n"; exit(0); }
@@ -10454,11 +10514,62 @@ exit(0);
 '
 }
 
+native_admin_pair() {
+  case "$1/$2" in
+    17.0.35/17.0.5) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+choose_admin_ui() {
+  local framework dashboard suggested=freepbx choice answer compatible=0
+  local managed=/etc/apache2/conf-available/sls-mass-notify.conf
+  framework="$(module_registry_state framework)" || return 1
+  dashboard="$(module_registry_state dashboard)" || return 1
+  framework="${framework#*$'\t'}"
+  dashboard="${dashboard#*$'\t'}"
+  if [ "$dashboard" = absent ]; then dashboard="${SLS_MASS_NOTIFY_BOOTSTRAP_DASHBOARD_VERSION:-17.0.5}"; fi
+  if native_admin_pair "$framework" "$dashboard"; then compatible=1; fi
+  if [ -f "$managed" ] && [ ! -L "$managed" ] && grep -Fxq 'AliasMatch "^/sll-admin/?$" "/var/www/html/mass-notify/index.php"' "$managed"; then
+    suggested=dedicated
+  fi
+  choice="$REQUESTED_ADMIN_UI"
+  if [ -z "$choice" ] && [ -t 0 ]; then
+    printf '\nSLL administration on Framework %s and Dashboard %s\n' "$framework" "$dashboard"
+    printf '  1. FreePBX menu and Dashboard widget\n  2. Dedicated SLL settings at /sll-admin (HTTPS and FreePBX sign-in)\n'
+    if [ "$compatible" = 0 ]; then
+      printf '  3. Review native module updates in FreePBX Module Admin\n'
+      suggested=dedicated
+    fi
+    printf 'Choose an interface [%s]: ' "$suggested"
+    IFS= read -r answer || return 1
+    case "$answer" in '') choice="$suggested" ;; 1|freepbx) choice=freepbx ;; 2|dedicated) choice=dedicated ;;
+      3) log 'Open /admin/config.php?display=modules on this PBX. Review Framework and Dashboard updates and back up local overlays. Rerun the installer after applying the reviewed update.'; return 1 ;;
+      *) log 'Choose FreePBX or dedicated administration.'; return 1 ;; esac
+  fi
+  choice="${choice:-$suggested}"
+  if [ "$choice" = freepbx ] && [ "$compatible" = 0 ]; then
+    log "FreePBX UI requires Framework 17.0.35 with Dashboard 17.0.5. Found $framework and $dashboard. Review updates at /admin/config.php?display=modules or retry with --admin-ui dedicated. Preserve newer installed modules."
+    return 1
+  fi
+  if [ "$choice" = dedicated ]; then
+    if [ -e /var/www/html/sll-admin ] || [ -L /var/www/html/sll-admin ]; then log 'An existing site owns /var/www/html/sll-admin. Resolve that path before selecting dedicated administration.'; return 1; fi
+    local auth_mode
+    if ! auth_mode="$(php -r '$bootstrap_settings=["freepbx_auth"=>false,"skip_astman"=>true]; require "/etc/freepbx.conf"; $mode=strtolower((string)\FreePBX::Config()->get("AUTHTYPE")); if (in_array($mode,["database","usermanager"],true)) { echo "sll-auth-".$mode; }')" \
+      || [[ "$auth_mode" != sll-auth-database && "$auth_mode" != sll-auth-usermanager ]]; then
+      log 'Dedicated administration requires native database or User Manager authentication. Review Authentication Type in FreePBX Advanced Settings.'; return 1
+    fi
+  fi
+  SELECTED_ADMIN_UI="$choice"
+  log "Selected SLL administration interface: $choice."
+}
+
 preflight_native_dependency_versions() {
-  local module floor state version
-  for module in framework dashboard backup recordings; do
+  local module floor state version failed=0
+  for module in framework core dashboard backup recordings; do
     case "$module" in
-      framework) floor=17.0.33 ;;
+      framework) floor=17.0.35 ;;
+      core) floor=17.0.19 ;;
       dashboard) floor=17.0.5 ;;
       backup) floor=17.0.13 ;;
       recordings) floor=17.0.6 ;;
@@ -10468,8 +10579,16 @@ preflight_native_dependency_versions() {
       return 1
     }
     # Missing optional prerequisites follow the authenticated installation path;
-    # Framework must already exist to establish a functioning FreePBX host.
-    if [ "$state" = absent ] && [ "$module" != framework ]; then continue; fi
+    # Framework and Core must be active on the existing FreePBX host.
+    case "$module" in
+      framework|core)
+        if [[ "$state" != enabled$'\t'* ]]; then
+          log "Enable or restore FreePBX $module in Module Admin, then rerun the SLL installer."
+          failed=1
+          continue
+        fi ;;
+      *) [ "$state" != absent ] || continue ;;
+    esac
     if [[ "$state" != enabled$'\t'* && "$state" != disabled$'\t'* ]]; then
       log "The native $module registration is missing or invalid; no SLL transaction was started."
       return 1
@@ -10477,10 +10596,12 @@ preflight_native_dependency_versions() {
     version="${state#*$'\t'}"
     if [[ ! "$version" =~ ^17\.[0-9]+(\.[0-9]+){1,3}$ ]] \
       || ! /usr/bin/dpkg --compare-versions "$version" ge "$floor"; then
-      log "FreePBX $module $version is below the reviewed vendor floor $floor or is an unqualified version. Update this module through native FreePBX Module Admin, then retry; no SLL transaction was started."
-      return 1
+      log "FreePBX $module $version does not meet the reviewed $floor requirement. Both SLL interfaces require supported native dependencies."
+      printf 'Update %s using FreePBX Module Admin on this PBX. Open /admin/config.php?display=modules over HTTPS, select %s, choose Upgrade, review the proposed changes, then apply and rerun this installer.\n' "$module" "$module" >&2
+      failed=1
     fi
   done
+  return "$failed"
 }
 
 module_known() {
@@ -10841,7 +10962,10 @@ if (count($rows) !== 1 || ($rows[0]["version"] ?? null) !== $expected
 echo "Native FreePBX module installation and registration verified.\n";
 $sllStatus = 0;
 exit(0);
-'
+' || return $?
+  if [[ $1 = slsmassnotifyserver && ${2:-install} = install ]]; then
+    /usr/bin/python3 -I "${RECOVERY_TOOL:?}" --cron-action install-user
+  fi
 }
 
 enable_native_module() {
@@ -11303,6 +11427,15 @@ verify_dashboard_integration() {
     log "Dashboard announcement view is missing or does not match the installed module."
     exit 1
   }
+
+  if [ "$SELECTED_ADMIN_UI" = dedicated ]; then
+    local workspace_body code
+    workspace_body="$(mktemp "$INSTALL_TEMP_ROOT/sll-admin.XXXXXXXX")" || return 1
+    code="$(local_web_probe /sll-admin "$workspace_body" '^200$' application)" || return 1
+    [ "$code" = 200 ] || return 1
+    log 'Dedicated SLL administration verified over the qualified HTTPS route.'
+    return 0
+  fi
 
   php -r '
 $verified = false;
@@ -12663,6 +12796,13 @@ main() {
   for coordination_utility in flock timeout runuser; do
     command -v "$coordination_utility" >/dev/null || { printf 'Installation coordination requires %s before bootstrap. Install coreutils/util-linux and retry; no PBX state was changed.\n' "$coordination_utility" >&2; exit 2; }
   done
+  # Make interactive decisions before taking the shared maintenance lock.
+  # Recheck the selected interface against the live registry under that lock.
+  if [ -t 0 ] && [ -z "$REQUESTED_ADMIN_UI" ]; then
+    preflight_native_dependency_versions || return 1
+    choose_admin_ui || return 1
+    REQUESTED_ADMIN_UI="$SELECTED_ADMIN_UI"
+  fi
   # Coordinate before appending the shared transaction log or starting repairs.
   acquire_update_coordination || exit 1
   acquire_maintenance_coordination || exit 1
@@ -12698,6 +12838,8 @@ main() {
   set_install_stage "platform validation" "Review the local services and served PHP configuration before retrying the installer."
   verification_operation php_security_preflight_failed "Check the PHP version and vendor security updates for each handler serving the PBX."
   verify_php_security_versions_before_mutation
+  verification_operation freepbx_web_preflight_failed "Check the selected administration interface, its FreePBX login requirements and native module versions."
+  choose_admin_ui || exit 1
   verification_operation freepbx_web_preflight_failed "Check the FreePBX administrative page on the qualified local listeners and the PHP handler named in the installer log."
   preflight_local_web_authority || exit 1
   verify_freepbx_web_response
@@ -12755,6 +12897,12 @@ main() {
   apply_factory_branding_defaults
   validate_staged_central_config
   ensure_freepbx_prerequisites
+  if [ "$SELECTED_ADMIN_UI" = freepbx ]; then
+    local ui_framework ui_dashboard
+    ui_framework="$(module_registry_state framework)" || exit 1
+    ui_dashboard="$(module_registry_state dashboard)" || exit 1
+    native_admin_pair "${ui_framework#*$'\t'}" "${ui_dashboard#*$'\t'}" || { log 'The installed native UI versions changed during preparation. Review Module Admin and retry.'; exit 1; }
+  fi
   preflight_platform
   set_install_stage "timezone validation" "Choose a valid IANA timezone listed by timedatectl or repair the host timezone configuration."
   configure_system_timezone

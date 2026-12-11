@@ -15,11 +15,20 @@ INSTALLER = ROOT / 'tools/install_release.sh'
 
 
 class NativeRegistration(unittest.TestCase):
-    def run_install(self, result='true', *, enabled=1, version=CURRENT_VERSION, status='enabled', operation='install', rows=1):
+    def run_install(self, result='true', *, enabled=1, version=CURRENT_VERSION, status='enabled', operation='install', rows=1, cron_exit=0):
         # The real installer PHP program runs against only its native boundary:
         # the registry and native install return. No hook or PBX bootstrap runs.
         with tempfile.TemporaryDirectory(prefix='sls-native-registration-') as folder:
             root = Path(folder)
+            recovery = root / 'recovery.py'
+            recovery.write_text('''import os, sys
+from pathlib import Path
+if sys.argv[1:] != ['--cron-action', 'install-user']:
+    raise SystemExit(64)
+with Path(os.environ['FIXTURE_CALLS']).open('a') as trace:
+    trace.write('install-user\\n')
+raise SystemExit(int(os.environ['FIXTURE_CRON_EXIT']))
+''')
             fixture = root / 'native.php'
             fixture.write_text('''<?php
 define('MODULE_STATUS_ENABLED',2); define('MODULE_STATUS_DISABLED',1);
@@ -59,6 +68,7 @@ class module_functions {
             harness = r'''source "$1"
 CANDIDATE_RELEASE_VERSION="$FIXTURE_SOURCE_VERSION"
 LOG_FILE="$2/log"; fixture_php="$2/native.php"
+RECOVERY_TOOL="$2/recovery.py"
 php() {
  local program="$2"
  /usr/bin/php -r '$program=str_replace("require \"/etc/freepbx.conf\";", "", $argv[1]); array_splice($argv,1,1); require getenv("FIXTURE_BOOTSTRAP"); eval($program);' "$program" "${@:3}"
@@ -83,7 +93,7 @@ esac
                    'FIXTURE_STATUS': status,
                    'FIXTURE_OPERATION': operation, 'FIXTURE_ROWS': str(rows),
                    'FIXTURE_BOOTSTRAP': str(fixture),
-                   'FIXTURE_CALLS': str(root / 'calls')}
+                   'FIXTURE_CALLS': str(root / 'calls'), 'FIXTURE_CRON_EXIT': str(cron_exit)}
             proc = subprocess.run(['/bin/bash', '-c', harness, 'fixture', str(INSTALLER), str(root)],
                                   env=env, text=True, capture_output=True, timeout=10)
             if (root / 'log').exists():
@@ -110,7 +120,7 @@ esac
     def test_success_requires_native_result_and_enabled_matching_registration(self):
         proc, calls = self.run_install()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(calls, 'install\n')
+        self.assertEqual(calls, 'install\ninstall-user\n')
         for kwargs in ({'enabled': 0}, {'version': '0.1.8-beta'}):
             with self.subTest(**kwargs):
                 proc, calls = self.run_install(**kwargs)
@@ -120,7 +130,12 @@ esac
     def test_disabled_module_is_enabled_once_before_the_native_install(self):
         proc, calls = self.run_install(status='disabled')
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(calls, 'enable\ninstall\n')
+        self.assertEqual(calls, 'enable\ninstall\ninstall-user\n')
+
+    def test_install_propagates_scheduling_failure_after_native_registration(self):
+        proc, calls = self.run_install(cron_exit=9)
+        self.assertEqual(proc.returncode, 9, proc.stdout + proc.stderr)
+        self.assertEqual(calls, 'install\ninstall-user\n')
 
     def test_sync_cannot_write_a_version_to_conceal_a_refused_native_install(self):
         proc, calls = self.run_install(operation='sync')

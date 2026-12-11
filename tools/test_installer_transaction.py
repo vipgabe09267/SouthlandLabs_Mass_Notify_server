@@ -35,7 +35,8 @@ require_freepbx() { :; }
 # version preflight active; only this fixture's database observation is inert.
 module_registry_state() {
  case "$1" in
-  framework) printf 'enabled\t17.0.33\n' ;;
+  framework) printf 'enabled\t17.0.35\n' ;;
+  core) printf 'enabled\t17.0.19\n' ;;
   dashboard) printf 'enabled\t17.0.5\n' ;;
   backup) printf 'enabled\t17.0.13\n' ;;
   recordings) printf 'enabled\t17.0.6\n' ;;

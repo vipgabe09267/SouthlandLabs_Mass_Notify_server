@@ -53,7 +53,7 @@ class FreePBX {
 }
 ''')
 
-    def call(self, method, mode):
+    def call(self, method, mode, authority=b'{"vhosts":"fixture-vhost","config":"fixture-config"}'):
         source = ACTIONS[method].read_text()
         chunks = re.findall(r"""(?:/usr/bin/)?php -r '([^']*)'""", source)
         body, = [body for body in chunks if '->' + method + '(' in body]
@@ -62,7 +62,13 @@ class FreePBX {
         return subprocess.run(
             ['/usr/bin/php', '-r', body, 'approved-before', 'approved-after'],
             env=dict(os.environ, CASE=mode), capture_output=True, timeout=5,
+            input=authority,
         ).returncode
+
+    def test_verification_requires_sanitized_route_input(self):
+        for invalid in (b'', b'{}', b'{"config":true,"vhosts":"fixture"}', b'{"config":"bad\\u0000value","vhosts":"fixture"}'):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(self.call('verifyUnprivilegedIntegration', 'ok', invalid), 0)
 
     def test_successful_callbacks(self):
         for method in ACTIONS:

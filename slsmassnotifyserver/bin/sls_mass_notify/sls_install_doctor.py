@@ -68,7 +68,7 @@ JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
 PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
-PROBE_DIGEST = '935e80300888b43e11ee3b9e5a1d51f2fdc58d21a32e42a7e45332a488aba8ce'
+PROBE_DIGEST = '35aa1f2178acb0737469796d367d701d727c02d4bee245582002cc1239a8bc36'
 ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
                   'apache_no_qualified_route','apache_rewrite_unqualified'}
 
@@ -579,6 +579,12 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick', public_host=
 
 
 def main():
+    if sys.argv[1:] == ['--repair-apache-authority']:
+        authority = capture_apache_authority() if os.geteuid() == 0 else None
+        if authority is None:
+            return 1
+        print(json.dumps(authority, ensure_ascii=False, separators=(',', ':')))
+        return 0
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--json',action='store_true',help='Print a redacted JSON support profile to stdout.')
     parser.add_argument('--desktop-limit',type=int,default=25)

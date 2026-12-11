@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.3-beta (unpublished)
+
+- Qualify named Apache admin sites with the two reviewed early client-certificate header removals and unrelated literal reverse proxy mappings. Failed route checks list every affected path and bounded rejection reasons.
+- Preserve unrelated PBX cron schedules during install, repair and removal. FreePBX runs its reload against a private copy of the Asterisk account’s crontab. Queued repair checks the loaded dialplan and preserves staged settings. Its API checks use a redacted Apache configuration snapshot captured by the protected worker.
+- Update the bundled enterprise sign-in and passkey dependencies, including Guzzle, phpseclib, XMLSecLibs, CBOR and PKI Framework.
+- Choose the FreePBX administration interface or a dedicated HTTPS page at `/sll-admin` that uses the same settings, FreePBX login, section permissions and SLL form protections.
+- Require FreePBX Framework 17.0.35 and Core 17.0.19 for the vendor security fix. The installer directs administrators to native Module Admin for updates.
+
 ## 0.2.2-beta
 
 - Updated the passkey worker to Symfony Serializer 7.4.25 and WebAuthn library 5.3.18, and the enterprise sign-in dependencies to phpseclib 3.0.58. These updates address upstream security advisories.

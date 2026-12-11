@@ -42,7 +42,8 @@ foreach (['modules', 'updates'] as $page) {
  foreach (['upgrade', 'force_upgrade', 'upgradeignoreconflicts', 'install', 'installignoreconflicts', 'downloadinstall', 'reinstall', 'rollback'] as $action) {
   $_REQUEST = ['action' => 'confirm', 'moduleaction' => ['core' => 'upgrade', 'framework' => $action], 'version' => '<unsafe>'];
   ob_start(); $betaHook->doConfigPageInit($page); $notice = ob_get_clean();
-  verify(str_contains($notice, 'role="alert"') && str_contains($notice, '17.0.33') && str_contains($notice, '17.0.34')
+  verify(str_contains($notice, 'role="alert"') && str_contains($notice, 'Framework 17.0.35 or later')
+   && str_contains($notice, 'Dashboard 17.0.5 and Framework 17.0.35') && str_contains($notice, 'dedicated administration')
    && !str_contains($notice, '<unsafe>'), 'Show the SLL compatibility advisory before a Framework version change');
  }
  foreach ([[], ['action'=>'confirm','moduleaction'=>['core'=>'upgrade']], ['action'=>'confirm','moduleaction'=>['framework'=>'noaction']],

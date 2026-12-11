@@ -5,7 +5,7 @@ namespace FreePBX\modules;
 final class SlsLocalWebProbe
 {
 	private const CURRENT_DESKTOP_INDEX_SHA256 = '0a05d9849532131312df40ac5cfb42ca7669b79e04a64303915acfa068b1a750';
-	private const CURRENT_CONTROL_INDEX_SHA256 = '63af6e843a9064f8f441f0a5b72c60d1c7ffde863a7d53066532ffeb887c1e09';
+	private const CURRENT_CONTROL_INDEX_SHA256 = '4ef412395756d3a62f3104447963c9f75182770ed97e6d2ddaa88f51f6c4cd43';
 
 	public static function mediaAccess(array $settings, ?iterable $observations = null): array
 	{
@@ -123,7 +123,7 @@ final class SlsLocalWebProbe
 			$wrapper = "<?php\n// Southland Servers Mass Notifications Server by the Southland Servers Group\n"
 				. "require __DIR__ . '/sls-mass-notify/index.php';\n";
 			// Current API dispatcher and signed predecessor indexes needed for recovery.
-			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, 'b732725aa85db432f332d2a54c20681d3d402826ffc58e4965b1c1aeb00757ff', 'a49dfb656228bedeea8c36529419c96394214b0d68a8cdab84a1d9f06b4eb512',
+			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, '63af6e843a9064f8f441f0a5b72c60d1c7ffde863a7d53066532ffeb887c1e09', 'b732725aa85db432f332d2a54c20681d3d402826ffc58e4965b1c1aeb00757ff', 'a49dfb656228bedeea8c36529419c96394214b0d68a8cdab84a1d9f06b4eb512',
 				'96f18216454c27c22650b6f8d187ee9a0e97e9b133ea126eb3520d83918b7cde',
 				'41fedcb511ae952bf26d414a38244771c6309486b68e4df72512a1ef6f4bd809',
 				'd68f3ad291af0d4340c3141c447e3488cde313935a185a087500e1e1cca5c9d1',
@@ -156,6 +156,14 @@ final class SlsLocalWebProbe
 	private static function routeRelevant(array $sections, string $path): bool
 	{
 		foreach ($sections as [$name,$value]) {
+			if ($name === 'if') {
+				// The actual socket peer of these requests is always loopback.
+				// Keep all other conditions, including Else/ElseIf, potentially active.
+				$peer = '%\{CONN_REMOTE_ADDR\}';
+				$local = $peer . " == '127\\.0\\.0\\.1' \\|\\| " . $peer . " == '::1'";
+				$subnet = '(?:' . $peer . " -ipmatch '[0-9.]{7,15}/[0-9]{1,2}' \\|\\| )?";
+				if (preg_match("~^(?:%\\{HTTPS\\} == 'on' && )?! \\(" . $subnet . $local . '\)$~D', $value)) { return false; }
+			}
 			if ($name === 'directory') {
 				if (!str_starts_with($value, '/') || strpbrk($value, '*?[') !== false || str_contains($value, '${') || str_contains($value, '%{')) { continue; }
 				$value = rtrim($value, '/'); $file = '/var/www/html' . $path;
@@ -202,7 +210,7 @@ final class SlsLocalWebProbe
 		if ($extensions) { return true; }
 		// Publisher API directory/extensionless routes dispatch through PHP.
 		// Unknown extensionless routes have no independently qualified filename.
-		return $path==='/mass-notify/' || (bool)preg_match('#^/api/(?:sipnotify|sls-mass-notify)(?:/|$)#D', $path);
+		return in_array($path,['/mass-notify/', '/sll-admin'],true) || (bool)preg_match('#^/api/(?:sipnotify|sls-mass-notify)(?:/|$)#D', $path);
 	}
 
 	/** Apache does not expand per-directory files into DUMP_CONFIG. */
@@ -257,6 +265,7 @@ final class SlsLocalWebProbe
 	{
 		$paths = [$path];
 		if ($path==='/mass-notify/') { $paths[]='/mass-notify/index.php'; }
+		if ($path==='/sll-admin') { $paths[]='/mass-notify/index.php'; }
 		if (str_starts_with($path, '/sls_mass_notify/')) { $paths[] = '/api/sls-mass-notify/media.php'; }
 		if (preg_match('#^(/api/(?:sipnotify|sls-mass-notify))(?:/|$)#D', $path, $match)) {
 			$paths[] = $match[1] . '/index.php';
@@ -272,7 +281,9 @@ final class SlsLocalWebProbe
 			|| substr_count($pattern, '|') > 12 || substr_count($pattern, '?') > 12) { return null; }
 		// Only slash, literal basename characters, escaped dot, group/optional-group,
 		// alternation and end-anchor tokens. No inline modes, escapes or repetitions.
-		$tokens = preg_replace('~[A-Za-z0-9/_-]+|\\\\\.|\(\?:|\(|\)\??|\||\$~', '', substr($pattern, 1));
+		// A literal optional slash or slash followed by PATH_INFO is bounded by the probe URI.
+		$grammar = str_replace(['(/.*)?', '(?:/.*)?', '/?'], ['/', '/', '/'], substr($pattern, 1));
+		$tokens = preg_replace('~[A-Za-z0-9/_-]+|\\\\\.|\(\?:|\(|\)\??|\||\$~', '', $grammar);
 		if ($tokens !== '') { return null; }
 		$result = @preg_match('~(*LIMIT_MATCH=2048)(*LIMIT_DEPTH=32)' . $pattern . '~D' . ($noCase ? 'i' : ''), $path);
 		return $result === false ? null : $result === 1;
@@ -376,7 +387,7 @@ final class SlsLocalWebProbe
 		foreach ($paths as $path) {
 			// API DirectoryIndex and media rewrite targets are included in $paths.
 			// For other extensionless requests the served filename isn't proven.
-			if ($path!=='/mass-notify/' && !str_contains(basename($path), '.') && !preg_match('#^/api/(?:sls-mass-notify|sipnotify)(?:/|$)#D', $path)) { return false; }
+			if (!in_array($path,['/mass-notify/','/sll-admin'],true) && !str_contains(basename($path), '.') && !preg_match('#^/api/(?:sls-mass-notify|sipnotify)(?:/|$)#D', $path)) { return false; }
 			foreach (explode('/', strtolower($path)) as $component) {
 				// PATH_INFO and mod_mime's multi-extension handling both matter.
 				$extensions = array_slice(explode('.', $component), 1);
@@ -395,6 +406,23 @@ final class SlsLocalWebProbe
 			if (str_starts_with($prefix, '/') && strpbrk($prefix, '*?[') === false && !str_contains($prefix, '${') && !str_contains($prefix, '%{')) {
 				return str_starts_with($path, $prefix);
 			}
+		}
+		return true;
+	}
+
+	private static function reverseMappingUnrelated(string $value, array $dispatchPaths): bool
+	{
+		$args = preg_split('/[ \t]+/', $value);
+		if (count($args) !== 2) { return false; }
+		[$prefix, $backend] = preg_replace('/^(["\x27])([^"\x27\s]+)\1$/D', '$2', $args);
+		if (!preg_match('~^/[A-Za-z0-9_./-]{0,255}$~D', $prefix) || str_contains($prefix, '//')
+			|| array_intersect(['.', '..'], explode('/', $prefix))
+			|| ($backend !== 'SLS_REDACTED_REVERSE' && !preg_match('~^(?:https?|wss?|balancer)://[A-Za-z0-9_./:@\[\]-]{1,2048}$~iD', $backend))) {
+			return false;
+		}
+		$prefix = rtrim($prefix, '/');
+		foreach ($dispatchPaths as $uri) {
+			if (str_starts_with($uri, $prefix) || str_starts_with($prefix, $uri)) { return false; }
 		}
 		return true;
 	}
@@ -454,12 +482,51 @@ final class SlsLocalWebProbe
 		return null;
 	}
 
+	/** Bind a split public hostname to the administrator's explicit local TLS origin. */
+	private static function configuredOrigin(string $host, string $hostPattern): ?string
+	{
+		if ($host === '') { return null; }
+		$file = '/etc/sls-mass-notify-apache-origin.conf';
+		clearstatcache(true, $file);
+		$before = @lstat($file);
+		if ($before === false) { return null; }
+		$dir = lstat(dirname($file));
+		if (!$dir || ($dir['mode'] & 0170022) !== 0040000 || $dir['uid'] !== 0
+			|| ($before['mode'] & 0170022) !== 0100000 || $before['uid'] !== 0 || $before['nlink'] !== 1
+			|| $before['size'] < 2 || $before['size'] > 1024) {
+			throw new \RuntimeException('apache_origin_policy_invalid');
+		}
+		$input = @fopen($file, 'rb');
+		if (!$input) { throw new \RuntimeException('apache_origin_policy_invalid'); }
+		try {
+			$opened = fstat($input);
+			$body = fread($input, 1025);
+			clearstatcache(true, $file);
+			$after = @lstat($file);
+			foreach (['dev','ino','mode','uid','gid','nlink','size','ctime','mtime'] as $field) {
+				if (!$opened || !$after || $opened[$field] !== $before[$field] || $after[$field] !== $before[$field]) {
+					throw new \RuntimeException('apache_origin_policy_invalid');
+				}
+			}
+		} finally { fclose($input); }
+		$record = is_string($body) && strlen($body) === $before['size'] ? json_decode($body, true, 3) : null;
+		if (!is_array($record) || count($record) !== 2) { throw new \RuntimeException('apache_origin_policy_invalid'); }
+		foreach (['public_host', 'origin_host'] as $field) {
+			if (!is_string($record[$field] ?? null) || !preg_match($hostPattern, $record[$field])) {
+				throw new \RuntimeException('apache_origin_policy_invalid');
+			}
+		}
+		return $host === $record['public_host'] ? $record['origin_host'] : null;
+	}
+
 	private static function routeTargets($publicHost, $vhostDump, $configurationDump, string $path, ?array &$diagnostics = null): array
 	{
 		$diagnostics = ['category'=>'apache_inventory_invalid','candidate_ports'=>[],'candidate_count'=>0];
 		$host = is_string($publicHost) ? strtolower(trim($publicHost)) : '';
 		$hostPattern = '/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/D';
 		if ($host !== '' && !preg_match($hostPattern, $host)) { $diagnostics['category']='apache_hostname_mismatch'; throw new \RuntimeException('The configured PBX hostname cannot establish local route authority.'); }
+		$origin = self::configuredOrigin($host, $hostPattern);
+		if ($origin !== null) { $host = $origin; }
 		try {
 			$vhosts = self::nativeInventory($vhostDump, 'SLS_LOCAL_WEB_VHOST_DUMP', 'DUMP_VHOSTS');
 			$config = self::nativeInventory($configurationDump, 'SLS_LOCAL_WEB_CONFIG_DUMP', 'DUMP_CONFIG');
@@ -581,15 +648,29 @@ final class SlsLocalWebProbe
 				}
 				if ($record !== null && !$sections && (
 					($name==='proxypreservehost' && strtolower($value)==='on')
-					|| ($name==='requestheader' && preg_match('/^unset[ \t]+X-Client-(?:Verify|S-DN):?$/iD',$value))
+					|| ($name==='requestheader' && preg_match('/^unset[ \t]+X-Client-(?:Verify|S-DN):?(?:[ \t]+early)?$/iD',$value))
 				)) { continue; }
+				if ($name==='proxypassreverse') {
+					if ($sections || !self::reverseMappingUnrelated($value, $dispatchPaths)) {
+						$target['blocked'] = true;
+						$target['reasons']['reverse_mapping'] = true;
+					}
+					continue;
+				}
 				if (in_array($name,['fallbackresource','directoryindexredirect','authmerging','accessfilename','action','script','setinputfilter','requestheader','proxypassinterpolateenv','proxypreservehost','proxyerroroverride','vhostalias','virtualdocumentroot','virtualdocumentrootip','substitute','forcetype','order','deny','allow','satisfy'],true)) {
 					if (!(($name==='fallbackresource' && strtolower($value)==='disabled')
 						|| (in_array($name,['authmerging','directoryindexredirect','proxypassinterpolateenv','proxypreservehost','proxyerroroverride'],true) && strtolower($value)==='off')
-						|| ($name==='accessfilename' && $value==='.htaccess'))) { $target['blocked']=true; }
+						|| ($name==='accessfilename' && $value==='.htaccess'))) {
+						$target['blocked']=true;
+						$target['reasons'][$name==='requestheader' ? 'request_header' : 'routing_directive']=true;
+					}
 					continue;
 				}
 				if ($name==='proxypass' && !array_filter($dispatchPaths, static fn($uri) => self::proxyRelevant($value, $uri))) { continue; }
+				if (!$sections && $name==='aliasmatch' && $value==='"^/sll-admin/?$" "/var/www/html/mass-notify/index.php"') {
+					$target['admin_alias']=true;
+					continue;
+				}
 				if (!$sections && $name==='redirectmatch' && self::redirectMatchUnrelated($value, $dispatchPaths)) { continue; }
 				if (!$sections && $name==='rewriterule' && self::serverRewriteUnrelated($value, $conditions, $dispatchPaths, $host)) { continue; }
 				if (str_contains($value,'UNQUALIFIED_REMOTE_HANDLER')) { $target['blocked']=true; }
@@ -675,16 +756,25 @@ final class SlsLocalWebProbe
 			}
 		}
 		unset($item);
-		$targets=[]; $ports=[];
+		$targets=[]; $ports=[]; $reasons=[];
 		foreach ($records as $index=>$item) {
-			if ($item['root']!=='/var/www/html' || $item['blocked']) { continue; }
-			if (!self::directoryOverridesQualified($dispatchPaths,$main['directory_overrides']??[],$item['directory_overrides']??[])) { continue; }
+			if ($origin !== null && (!$item['ssl'] || !empty($item['main']) || !empty($item['names_inferred'])
+				|| !in_array($origin, $item['names'], true))) { continue; }
+			if ($path==='/sll-admin' && (!$item['ssl'] || (empty($item['admin_alias']) && empty($main['admin_alias'])))) { continue; }
+			if ($item['root']!=='/var/www/html') { $reasons['document_root']=true; continue; }
+			if ($item['blocked']) {
+				$reasons += (($main['reasons']??[]) + ($item['reasons']??[])) ?: ['routing_directive'=>true];
+				continue;
+			}
+			if (!self::directoryOverridesQualified($dispatchPaths,$main['directory_overrides']??[],$item['directory_overrides']??[])) {
+				$reasons['directory_override']=true; continue;
+			}
 			foreach ($dispatchPaths as $uri) {
 				// VirtualHost directory sections apply after main-server sections.
 				$auth=$item['directory_auth'][$uri]??$main['directory_auth'][$uri]??[];
 				if ($auth) {
 					uksort($auth,static fn($a,$b)=>strlen($a)<=>strlen($b));
-					if (!end($auth)) { continue 2; }
+					if (!end($auth)) { $reasons['directory_access']=true; continue 2; }
 				}
 			}
 			$names=$item['names'];
@@ -717,7 +807,8 @@ final class SlsLocalWebProbe
 		$observedPorts=array_unique(array_column($listeners,'port'));
 		sort($observedPorts,SORT_NUMERIC);
 		$diagnostics=['category'=>$targets?'qualified':($rejectedRewrite?'apache_rewrite_unqualified':($nameMismatch?'apache_hostname_mismatch':'apache_no_qualified_route')),
-			'candidate_ports'=>array_slice($observedPorts,0,32),'candidate_count'=>count($targets)];
+			'candidate_ports'=>array_slice($observedPorts,0,32),'candidate_count'=>count($targets),
+			'rejection_codes'=>$targets ? [] : array_keys($reasons)];
 		return array_values($targets);
 	}
 
@@ -742,6 +833,11 @@ final class SlsLocalWebProbe
 	/** Select the expected media bytes or the endpoint's documented unauthenticated reply. */
 	public static function installerResponseMatches(string $path, int $code, string $body, string $mediaDigest): bool
 	{
+		if ($path==='/sll-admin') {
+			return $code===200 && strlen($body)<=16384
+				&& str_contains($body,'<meta name="application-name" content="SLL Mass Notify Admin">')
+				&& str_contains($body,'src="/admin/config.php?display=slsmassnotifyserver_other"');
+		}
 		if ($mediaDigest !== '' && $code === 200) {
 			return preg_match('/^[a-f0-9]{64}$/D', $mediaDigest) === 1 && hash_equals($mediaDigest, hash('sha256', $body));
 		}

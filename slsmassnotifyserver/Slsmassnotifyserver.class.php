@@ -100,7 +100,7 @@ class Slsmassnotifyserver implements \BMO
 	use SlsEnterpriseCluster;
 	use SlsEnterpriseLabs;
 	use SlsEnterpriseIntegrations;
-	const MODULE_VERSION = '0.2.2-beta';
+	const MODULE_VERSION = '0.2.3-beta';
 	const INCIDENT_JOB_CONTRACT = 1;
 	const EVENTS_LOG = '/var/log/sls_mass_notify_events.jsonl';
 	const LEGACY_EVENTS_LOG = '/var/log/nws_weather_alert_events.jsonl';
@@ -987,7 +987,7 @@ class Slsmassnotifyserver implements \BMO
 				], true)) {
 				echo '<div class="alert alert-warning" role="alert"><strong>'
 					. _('SLL Mass Notify Server — Framework compatibility') . '</strong> '
-					. _('Check the proposed Framework version below before confirming. SLL requires FreePBX 17 with Framework 17.0.33 or later. Verified stock packages include 17.0.33, 17.0.33.1 through 17.0.33.5, and 17.0.34. Other versions may require compatibility review. Back up any custom Framework files before proceeding.')
+					. _('Check the proposed Framework version below before confirming. SLL requires FreePBX 17 with Framework 17.0.35 or later. The native administration interface requires Dashboard 17.0.5 and Framework 17.0.35. Other supported FreePBX 17 builds can use dedicated administration after verification. Back up any custom Framework files before proceeding.')
 					. '</div>';
 			}
 			return;
@@ -1192,7 +1192,7 @@ class Slsmassnotifyserver implements \BMO
 			case 'help':
 				return load_view(__DIR__ . '/views/help.php', [
 					'csrf_token' => $csrfToken,
-					'can_export_installation_profile' => ($this->currentOperator()['operator_role'] ?? '') === 'administrator',
+					'can_export_installation_profile' => $this->canExportInstallationProfile(),
 					'settings' => $activeSettings,
 					'control_api_url' => $this->getControlApiUrl($activeSettings),
 					'diagnostics' => $this->getDiagnosticsSummary(),
@@ -5798,6 +5798,7 @@ class Slsmassnotifyserver implements \BMO
 
 	public function dashboardService()
 	{
+		if (\SLS\MassNotify\AdminWorkspace::enabled()) { return []; }
 		$status = [
 			'title' => _('Mass Notifications Module'),
 			'order' => 4,
@@ -6240,9 +6241,18 @@ class Slsmassnotifyserver implements \BMO
 		return $tones;
 	}
 
+	private function canExportInstallationProfile(): bool
+	{
+		try {
+			return ($this->currentOperator()['operator_role'] ?? '') === 'administrator';
+		} catch (\Throwable $error) {
+			return false;
+		}
+	}
+
 	public function getInstallationProfile(): array
 	{
-		if (($this->currentOperator()['operator_role'] ?? '') !== 'administrator') {
+		if (!$this->canExportInstallationProfile()) {
 			return ['success'=>false,'message'=>_('An SLL administrator is required to export the installation profile.')];
 		}
 		if (!function_exists('proc_open')) {
@@ -12643,6 +12653,7 @@ PY;
 
 	private function refreshDashboardHookIndex()
 	{
+		if (\SLS\MassNotify\AdminWorkspace::enabled()) { return; }
 		$hooksFile = '/var/www/html/admin/modules/dashboard/classes/DashboardHooks.class.php';
 		if (!is_readable($hooksFile)) {
 			throw new \RuntimeException(_('FreePBX Dashboard hook loader is missing or unreadable.'));
@@ -17060,8 +17071,9 @@ PY;
 			}
 		}
 		$this->verifyFrameworkMenuRegistration();
-		$dashboardHooks = (array)\FreePBX::Dashboard()->getConfig('allhooks');
-		$dashboardFound = false;
+		$dedicated = \SLS\MassNotify\AdminWorkspace::enabled();
+		$dashboardHooks = $dedicated ? [] : (array)\FreePBX::Dashboard()->getConfig('allhooks');
+		$dashboardFound = $dedicated;
 		foreach ($dashboardHooks as $page) {
 			foreach ((array)($page['entries'] ?? []) as $entry) {
 				if (($entry['rawname'] ?? '') === 'SlsMassNotifyAnnouncement'
@@ -17229,25 +17241,27 @@ PY;
 		if (!$this->hasCanonicalSlsUserCron($cronLines)) {
 			throw new \RuntimeException(_('Post-restore verification found an incomplete scheduler integration.'));
 		}
-		$commands = [
-			'/usr/bin/timeout --signal=TERM --kill-after=10 300 /usr/sbin/fwconsole reload',
-			'/usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/sbin/asterisk -rx ' . escapeshellarg('dialplan show sls-alert-audio'),
-		];
-		foreach ($commands as $command) {
-			$output = [];
-			$status = 1;
-			@exec($command . ' 2>&1', $output, $status);
-			if ($status !== 0) {
-				throw new \RuntimeException(_('Post-restore FreePBX or Asterisk reload verification failed.'));
-			}
-			if (strpos($command, 'dialplan show') !== false) {
-				$dialplanText = implode("\n", $output);
-				if (stripos($dialplanText, "context 'sls-alert-audio'") === false
-					|| !preg_match('/Page\(\$\{SLS_DIAL\},b\(sls-alert-autoanswer\^s\^1\(\$\{EXTEN\}\)\)A\(\$\{SLS_SAFE_SOUND\}\)inq,[1-5]\)/', $dialplanText)
-					|| strpos($dialplanText, 'Dial(${SLS_DIAL}') !== false) {
-					throw new \RuntimeException(_('Post-restore verification found an invalid multi-contact paging context.'));
-				}
-			}
+		// The maintenance worker already completed its protected reload before calling
+		// the unprivileged verifier. A second reload can apply staged user settings.
+		if ($rootChecks) {
+			$reloadOutput = [];
+			$reloadStatus = 1;
+			@exec('/usr/bin/env -u GITHUB_TOKEN -u GH_TOKEN -u SLS_MASS_NOTIFY_GITHUB_TOKEN /usr/bin/python3 -I '
+				. escapeshellarg(self::RUNTIME_DIR . '/sls_installer_recovery.py') . ' --private-reload /usr/sbin/runuser -u asterisk -- '
+				. '/usr/bin/timeout --signal=TERM --kill-after=10 300 /usr/bin/env SLS_MASS_NOTIFY_PRESERVE_PENDING=1 '
+				. '/usr/sbin/fwconsole reload 2>&1', $reloadOutput, $reloadStatus);
+			if ($reloadStatus !== 0) { throw new \RuntimeException(_('Post-restore FreePBX configuration reload failed.')); }
+		}
+		$output = [];
+		$status = 1;
+		@exec('/usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/sbin/asterisk -rx '
+			. escapeshellarg('dialplan show sls-alert-audio') . ' 2>&1', $output, $status);
+		if ($status !== 0) { throw new \RuntimeException(_('Post-restore verification could not read the active paging context.')); }
+		$dialplanText = implode("\n", $output);
+		if (stripos($dialplanText, "context 'sls-alert-audio'") === false
+			|| !preg_match('/Page\(\$\{SLS_DIAL\},b\(sls-alert-autoanswer\^s\^1\(\$\{EXTEN\}\)\)A\(\$\{SLS_SAFE_SOUND\}\)inq,[1-5]\)/', $dialplanText)
+			|| strpos($dialplanText, 'Dial(${SLS_DIAL}') !== false) {
+			throw new \RuntimeException(_('Post-restore verification found an invalid multi-contact paging context.'));
 		}
 		$autoanswerOutput = [];
 		$autoanswerStatus = 1;

@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Private Dashboard repair and installer verification fixtures."""
+import grp
 import json
 import os
 from pathlib import Path
@@ -159,7 +160,8 @@ function load_view($path, $data) {
              'php() { /usr/sbin/runuser -u asterisk -- /usr/bin/php "$@"; }\n'
              + self.script + '\nverify_dashboard_integration'],
             env={**os.environ, 'MODULE': 'slsmassnotifyserver', 'LOG_FILE': str(log_file),
-                 'DASHBOARD_CASE': scenario}, capture_output=True, text=True, timeout=15)
+                 'DASHBOARD_CASE': scenario, 'SELECTED_ADMIN_UI': 'freepbx'},
+            capture_output=True, text=True, timeout=15)
         output = result.stdout + result.stderr + (log_file.read_text() if log_file.exists() else '')
         self.assertEqual(result.returncode, expected, output)
 
@@ -191,6 +193,34 @@ function load_view($path, $data) {
                 for view in self.views:
                     view.write_text('<?php if (' + incomplete + ') { echo "<style>#dashboard-sls-mass-notify-announcement{}</style>"; return; } ?>' + original)
                 self.verify('healthy', 1)
+
+
+class ReloadCronPreservation(unittest.TestCase):
+    def test_native_cron_edits_stay_inside_the_reload_process(self):
+        self.assertNotEqual(os.environ['SLS_TEST_PARENT_MOUNT_NS'], os.readlink('/proc/self/ns/mnt'))
+        temporary = tempfile.TemporaryDirectory(prefix='sll-cron-view-', dir='/run')
+        self.addCleanup(temporary.cleanup)
+        helper = Path(temporary.name) / 'sls_installer_recovery.py'
+        shutil.copyfile(ROOT / 'slsmassnotifyserver/bin/sls_mass_notify' / helper.name, helper)
+        spool = Path('/var/spool/cron/crontabs')
+        gid = grp.getgrnam('crontab').gr_gid
+        subprocess.run(['mount', '-t', 'tmpfs', '-o', f'mode=1730,gid={gid}', 'tmpfs', str(spool)], check=True)
+        self.addCleanup(subprocess.run, ['umount', str(spool)], check=True)
+        original = b'37 4 * * * /usr/bin/true # existing schedule\n'
+        table = ['/usr/bin/crontab', '-u', 'asterisk']
+        private = ['/usr/bin/python3', '-I', str(helper), '--private-reload', '/usr/sbin/runuser', '-u', 'asterisk', '--']
+        for existing in (False, True):
+            if existing:
+                subprocess.run([*table, '-'], input=original, check=True)
+            rewrite = 'test "$(id -un)" = asterisk && { crontab -l 2>/dev/null || :; } && ' \
+                      'echo "15 9 * * * /usr/bin/true" | crontab - && crontab -l'
+            seen = subprocess.check_output([*private, '/bin/sh', '-ec', rewrite])
+            if existing:
+                self.assertIn(original, seen)
+                self.assertEqual(subprocess.check_output([*table, '-l']), original)
+            else:
+                self.assertFalse((spool / 'asterisk').exists())
+            self.assertIn(b'15 9 * * * /usr/bin/true', seen)
 
 
 if __name__ == '__main__':

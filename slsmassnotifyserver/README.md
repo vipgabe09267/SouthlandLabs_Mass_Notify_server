@@ -14,6 +14,8 @@ This release fixes installation on Apache admin sites that preserve the proxy ho
 
 [Installation](#install-or-update) · [Requirements](#requirements) · [Features](#features) · [Documentation](#documentation) · [Report an issue](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/issues)
 
+The unpublished **0.2.3-beta** candidate adds an optional dedicated administration page at `/sll-admin`. The commands below install the published 0.2.2-beta.
+
 ## Install or update
 
 Use the checksum-pinned bootstrap below. For an existing installation, use `--upgrade` so the bootstrap verifies the release against your installed publisher policy. Preserve any failed transaction directory for recovery.

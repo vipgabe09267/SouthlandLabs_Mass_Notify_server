@@ -1,12 +1,22 @@
 # Qualification boundaries
 
+## 0.2.3-beta (unpublished)
+
+Qualification covers the Apache proxy and header forms, both admin interfaces, a signed upgrade, failed activation and preservation of PBX data. Results for previously published releases follow.
+
 ## 0.2.2-beta (published)
 
 The installer’s Apache route checks passed on isolated HTTP and HTTPS virtual hosts with the PBX hostname as an alias, proxy host preservation and client-certificate header cleanup. A route with an explicit access denial remained ineligible.
 
 Six focused installer and recovery suites passed 236 tests covering generated-media permissions, existing images, native FreePBX ownership resets and interrupted rollback. An isolated Asterisk 22.12.0 sent complete text and image SIP NOTIFY bodies to a simulated Yealink T85W. The receiver retrieved a 480 × 272 PNG. Physical handset display and audio playback still require an endpoint test.
 
-For the SHA-256 checksums of the signed package, installer and bootstrap, see the [published qualification matrix](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/blob/v0.2.2-beta/docs/QUALIFICATION_MATRIX.md).
+Two deterministic builds reproduced the package below. All 2,624 packaged files matched the source. [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta).
+
+| Release file | SHA-256 |
+| --- | --- |
+| install_bootstrap.sh | `4cb772cb82f3c2c7ce7754efcc25d3cf265ce50b388b3f00b5dd042a05b20aa1` |
+| install_release.sh | `ff3a15793037afe6d3929cc1137301dc46c1b4627c9ebe41ed85843f15a08d25` |
+| slsmassnotifyserver-0.2.2-beta.tgz | `a134cebb1188acde6919539bba61321f418f590394e3df38eca411f26dc34b10` |
 
 ## 0.2.1-beta
 

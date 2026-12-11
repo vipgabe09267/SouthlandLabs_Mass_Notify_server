@@ -5,11 +5,20 @@ use DOMElement;
 use Exception;
 use phpseclib3\Crypt\AES;
 use phpseclib3\Crypt\Common\AsymmetricKey;
+use phpseclib3\Crypt\DSA;
+use phpseclib3\Crypt\EC;
+use phpseclib3\Crypt\EC\Formats\Keys\PKCS8 as ECPKCS8Format;
+use phpseclib3\Crypt\EC\PrivateKey as ECPrivateKey;
+use phpseclib3\Crypt\EC\PublicKey as ECPublicKey;
 use phpseclib3\Crypt\PublicKeyLoader;
+use phpseclib3\Exception\NoKeyLoadedException;
 use phpseclib3\Crypt\RSA;
+use phpseclib3\Crypt\RSA\Formats\Keys\PKCS8 as PKCS8Format;
 use phpseclib3\Crypt\RSA\PrivateKey as RSAPrivateKey;
 use phpseclib3\Crypt\RSA\PublicKey as RSAPublicKey;
 use phpseclib3\Crypt\TripleDES;
+use phpseclib3\File\ASN1;
+use phpseclib3\File\ASN1\Maps;
 use phpseclib3\File\X509;
 
 /**
@@ -69,6 +78,9 @@ class XMLSecurityKey
     const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
     const RSA_SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384';
     const RSA_SHA512 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha512';
+    const ECDSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
+    const ECDSA_SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384';
+    const ECDSA_SHA512 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512';
     const HMAC_SHA1 = 'http://www.w3.org/2000/09/xmldsig#hmac-sha1';
     const RSA_SHA256_MGF1 = 'http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1';
     const AUTHTAG_LENGTH = 16;
@@ -87,6 +99,16 @@ class XMLSecurityKey
      * padding / ciphertext-validity oracle from distinguishable errors.
      */
     const DECRYPTION_FAILURE = 'Failure decrypting Data';
+
+    /**
+     * Default allowlist of named curves for ECDSA keys (sign, verify and
+     * ECKeyValue), as phpseclib curve name => OID. See $allowedECCurves.
+     */
+    const EC_CURVE_OIDS = array(
+        'secp256r1' => '1.2.840.10045.3.1.7',
+        'secp384r1' => '1.3.132.0.34',
+        'secp521r1' => '1.3.132.0.35',
+    );
 
     /**
      * @var array{
@@ -130,6 +152,21 @@ class XMLSecurityKey
 
     /** @var mixed|null */
     public $guid = null;
+
+    /**
+     * Allowlist of named curves accepted for ECDSA keys, as phpseclib curve
+     * name => OID (without the "urn:oid:" prefix).
+     *
+     * When null (the default), only EC_CURVE_OIDS (P-256, P-384 and P-521) are
+     * accepted. Keys on any other curve are rejected when signing, verifying,
+     * and reading or writing ECKeyValue. To accept another curve, add it
+     * explicitly, e.g.
+     * $objKey->allowedECCurves = XMLSecurityKey::EC_CURVE_OIDS + array('brainpoolP256r1' => '1.3.36.3.3.2.8.1.1.7');
+     * Set it before loading the key from KeyInfo (XMLSecEnc::staticLocateKeyInfo()).
+     *
+     * @var array<string, string>|null
+     */
+    public $allowedECCurves = null;
 
     /**
      * This variable contains the certificate as a string if this key represents an X509-certificate.
@@ -305,6 +342,39 @@ class XMLSecurityKey
                     }
                 }
                 throw new Exception('Certificate "type" (private/public) must be passed via parameters');
+            case (self::ECDSA_SHA256):
+                $this->cryptParams['library'] = 'phpseclib';
+                $this->cryptParams['method'] = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
+                $this->cryptParams['digest'] = 'sha256';
+                if (is_array($params) && ! empty($params['type'])) {
+                    if ($params['type'] == 'public' || $params['type'] == 'private') {
+                        $this->cryptParams['type'] = $params['type'];
+                        break;
+                    }
+                }
+                throw new Exception('Certificate "type" (private/public) must be passed via parameters');
+            case (self::ECDSA_SHA384):
+                $this->cryptParams['library'] = 'phpseclib';
+                $this->cryptParams['method'] = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384';
+                $this->cryptParams['digest'] = 'sha384';
+                if (is_array($params) && ! empty($params['type'])) {
+                    if ($params['type'] == 'public' || $params['type'] == 'private') {
+                        $this->cryptParams['type'] = $params['type'];
+                        break;
+                    }
+                }
+                throw new Exception('Certificate "type" (private/public) must be passed via parameters');
+            case (self::ECDSA_SHA512):
+                $this->cryptParams['library'] = 'phpseclib';
+                $this->cryptParams['method'] = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512';
+                $this->cryptParams['digest'] = 'sha512';
+                if (is_array($params) && ! empty($params['type'])) {
+                    if ($params['type'] == 'public' || $params['type'] == 'private') {
+                        $this->cryptParams['type'] = $params['type'];
+                        break;
+                    }
+                }
+                throw new Exception('Certificate "type" (private/public) must be passed via parameters');
             case (self::HMAC_SHA1):
                 $this->cryptParams['library'] = $type;
                 $this->cryptParams['method'] = 'http://www.w3.org/2000/09/xmldsig#hmac-sha1';
@@ -460,16 +530,19 @@ class XMLSecurityKey
 
         /*
          * Prevent signature key/algorithm confusion: an HMAC (shared-secret)
-         * key must never be created from asymmetric public material such as an
-         * X.509 certificate or a PEM public key. Otherwise an attacker who can
+         * key must never be created from asymmetric material such as an X.509
+         * certificate or a public/private key. Otherwise an attacker who can
          * choose the SignatureMethod (e.g. downgrading rsa-sha1 to hmac-sha1)
-         * can forge signatures using the public certificate as the HMAC secret.
+         * can forge signatures using that public material as the HMAC secret.
+         *
+         * Recognition is by parsing the bytes (PEM, DER, bare base64, and the
+         * other encodings phpseclib accepts), not by looking for PEM armor.
          */
         if (($this->cryptParams['library'] ?? null) === self::HMAC_SHA1) {
             if ($isCert) {
                 throw new Exception('An X.509 certificate cannot be used as an HMAC key');
             }
-            if (strpos($this->key, '-----BEGIN') !== false) {
+            if (is_string($this->key) && self::isAsymmetricKeyMaterial($this->key)) {
                 throw new Exception('Asymmetric key material cannot be used as an HMAC key');
             }
         }
@@ -498,6 +571,205 @@ class XMLSecurityKey
             }
             /* Overlong keys (e.g. RSA-unwrapped session keys) are truncated at use time. */
         }
+    }
+
+    /**
+     * Whether $key is asymmetric key material and therefore unsafe as an HMAC secret.
+     *
+     * Recognition does not depend on whether phpseclib can instantiate the
+     * key's algorithm:
+     *
+     * - Any PEM-armored blob (`-----BEGIN`) is rejected, matching the original
+     *   guard and covering algorithms the library does not support.
+     * - Values that parse as a public/private key or X.509 certificate are
+     *   rejected (PEM, DER, bare base64, and the other encodings phpseclib
+     *   accepts).
+     * - ASN.1 SubjectPublicKeyInfo and PKCS#8 / OneAsymmetricKey containers
+     *   are recognized by structure alone, so unsupported standalone keys
+     *   (e.g. SM2, Diffie–Hellman) are still rejected as DER or bare base64.
+     * - Password-protected PKCS#8 is recognized as EncryptedPrivateKeyInfo
+     *   without decrypting it. OpenSSL traditional encrypted PEM
+     *   (Proc-Type / DEK-Info), OpenSSH private keys, and PuTTY key files are
+     *   recognized from their defined headers.
+     *
+     * A failed parse is not key material. Arbitrary binary and base64 strings
+     * that are not valid keys remain usable as HMAC secrets.
+     *
+     * @param string $key
+     * @return bool
+     */
+    private static function isAsymmetricKeyMaterial($key)
+    {
+        if ($key === '') {
+            return false;
+        }
+
+        /*
+         * Preserve the original PEM rejection. Algorithms phpseclib cannot
+         * load still arrive as -----BEGIN PUBLIC KEY----- (and similar).
+         */
+        if (strpos($key, '-----BEGIN') !== false) {
+            return true;
+        }
+
+        /*
+         * Garbage input makes phpseclib's ASN.1 parser emit warnings.
+         * Keep those from escaping loadKey() / verifySignature().
+         */
+        set_error_handler(static function () {
+            return true;
+        });
+        try {
+            if (self::parsesAsPublicKeyOrCertificate($key)) {
+                return true;
+            }
+
+            try {
+                PKCS8Format::extractEncryptionAlgorithm($key);
+                return true;
+            } catch (\Throwable $e) {
+            }
+
+            if (self::parsesAsAsn1KeyContainer($key)) {
+                return true;
+            }
+        } finally {
+            restore_error_handler();
+        }
+
+        if (self::isTraditionalEncryptedPem($key)
+            || self::isOpenSshPrivateKey($key)
+            || self::isPuttyKey($key)
+        ) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * True when phpseclib can read $key as a public key, private key, or certificate.
+     *
+     * PublicKeyLoader tries EC, then RSA, then DSA, then X.509. Two failure
+     * modes need extra work:
+     *
+     * 1. An error other than NoKeyLoadedException (phpseclib's ASN.1 parser
+     *    can throw ValueError on garbage) aborts that sequence early. Each
+     *    algorithm is tried on its own so a fault while inspecting one format
+     *    cannot hide a key or certificate of another.
+     * 2. NoKeyLoadedException after PublicKeyLoader has already tried X.509
+     *    still happens when the certificate parses but its public-key
+     *    algorithm is unsupported (e.g. X25519). PublicKeyLoader only returns
+     *    success when getPublicKey() yields a usable key. A standalone
+     *    X509::loadX509() check always runs after unsuccessful key loading so
+     *    certificate recognition does not depend on algorithm support.
+     *
+     * @param string $key
+     * @return bool
+     */
+    private static function parsesAsPublicKeyOrCertificate($key)
+    {
+        try {
+            PublicKeyLoader::load($key);
+            return true;
+        } catch (NoKeyLoadedException $e) {
+            /* Fall through to the standalone X.509 check. */
+        } catch (\Throwable $e) {
+            foreach (array(EC::class, RSA::class, DSA::class) as $algorithm) {
+                try {
+                    $algorithm::load($key);
+                    return true;
+                } catch (\Throwable $ignored) {
+                }
+            }
+        }
+
+        try {
+            $x509 = new X509();
+            return is_array($x509->loadX509($key));
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * True when $key is an ASN.1 public- or private-key container, regardless
+     * of whether the algorithm OID is supported.
+     *
+     * SubjectPublicKeyInfo covers SPKI public keys (including SM2 and
+     * Diffie–Hellman). OneAsymmetricKey covers PKCS#8 private keys (v1 and
+     * v2). AlgorithmIdentifiers are matched by structure; unknown OIDs still
+     * parse.
+     *
+     * @param string $key
+     * @return bool
+     */
+    private static function parsesAsAsn1KeyContainer($key)
+    {
+        try {
+            $ber = ASN1::extractBER($key);
+            if ($ber === false) {
+                $ber = $key;
+            }
+            $decoded = ASN1::decodeBER($ber);
+            if (! $decoded) {
+                return false;
+            }
+
+            if (is_array(ASN1::asn1map($decoded[0], Maps\SubjectPublicKeyInfo::MAP))) {
+                return true;
+            }
+            if (is_array(ASN1::asn1map($decoded[0], Maps\OneAsymmetricKey::MAP))) {
+                return true;
+            }
+        } catch (\Throwable $e) {
+        }
+
+        return false;
+    }
+
+    /**
+     * OpenSSL traditional PEM encryption (RFC 1421 Proc-Type / DEK-Info).
+     *
+     * @param string $key
+     * @return bool
+     */
+    private static function isTraditionalEncryptedPem($key)
+    {
+        return preg_match('/(?:^|\R)Proc-Type:[ \t]*4,ENCRYPTED\b/i', $key) === 1
+            && preg_match('/(?:^|\R)DEK-Info:[ \t]*\S+/i', $key) === 1;
+    }
+
+    /**
+     * OpenSSH private key (unencrypted or bcrypt-encrypted), PEM or raw/base64.
+     *
+     * @param string $key
+     * @return bool
+     */
+    private static function isOpenSshPrivateKey($key)
+    {
+        $magic = "openssh-key-v1\0";
+        if (strpos($key, $magic) !== false) {
+            return true;
+        }
+
+        $compact = preg_replace('/-----(?:BEGIN|END) [^-]+-----|\s+/', '', $key);
+        if (! is_string($compact) || preg_match('/^[A-Za-z0-9+\/=]+$/', $compact) !== 1) {
+            return false;
+        }
+        $decoded = base64_decode($compact, true);
+        return is_string($decoded) && strncmp($decoded, $magic, strlen($magic)) === 0;
+    }
+
+    /**
+     * PuTTY private-key file (v2 or v3), encrypted or not.
+     *
+     * @param string $key
+     * @return bool
+     */
+    private static function isPuttyKey($key)
+    {
+        return strncmp(ltrim($key), 'PuTTY-User-Key-File-', 20) === 0;
     }
 
     /**
@@ -725,6 +997,80 @@ class XMLSecurityKey
     }
 
     /**
+     * Whether this key represents an ECDSA signature algorithm.
+     *
+     * @return bool
+     */
+    private function isECDSA()
+    {
+        return $this->type === self::ECDSA_SHA256
+            || $this->type === self::ECDSA_SHA384
+            || $this->type === self::ECDSA_SHA512;
+    }
+
+    /**
+     * The curves accepted for ECDSA keys: $allowedECCurves, or EC_CURVE_OIDS
+     * when it is not set.
+     *
+     * @return array<string, string>
+     */
+    private function getAllowedECCurves(): array
+    {
+        return is_array($this->allowedECCurves) ? $this->allowedECCurves : self::EC_CURVE_OIDS;
+    }
+
+    /**
+     * Reject keys whose curve is not in the ECDSA curve allowlist.
+     *
+     * EdDSA and Montgomery keys are also EC instances in phpseclib but are not
+     * valid ECDSA keys, so they are rejected even if they are allowlisted.
+     *
+     * @param mixed $curve Curve name (string), or array for explicit curve parameters
+     * @throws Exception
+     */
+    private function assertAllowedECCurve($curve): void
+    {
+        if (! is_string($curve)
+            || in_array($curve, array('Ed25519', 'Ed448', 'Curve25519', 'Curve448'), true)) {
+            throw new Exception('ECDSA requires a key on a named prime curve');
+        }
+        if (! isset($this->getAllowedECCurves()[$curve])) {
+            throw new Exception("EC curve is not allowed: '$curve'");
+        }
+    }
+
+    /**
+     * Apply digest and signature encoding options to a phpseclib EC key.
+     *
+     * XML Signature encodes ECDSA signatures as the concatenation r || s of
+     * two integers, each as wide as the curve order (IEEE P1363), not as the
+     * ASN.1 DER sequence produced by default.
+     *
+     * Only keys on an allowlisted curve are accepted (see $allowedECCurves).
+     *
+     * @throws Exception
+     */
+    private function configureECKey(AsymmetricKey $key): EC
+    {
+        if (! $key instanceof EC) {
+            throw new Exception('Expected an EC key');
+        }
+        $this->assertAllowedECCurve($key->getCurve());
+        if (empty($this->cryptParams['digest'])) {
+            throw new Exception('ECDSA digest is not configured');
+        }
+        $configured = $key->withHash($this->cryptParams['digest']);
+        if (! $configured instanceof EC) {
+            throw new Exception('Expected an EC key');
+        }
+        $configured = $configured->withSignatureFormat('IEEE');
+        if (! $configured instanceof EC) {
+            throw new Exception('Expected an EC key');
+        }
+        return $configured;
+    }
+
+    /**
      * Encrypts the given data (string) using phpseclib.
      *
      * @param string $data
@@ -851,15 +1197,25 @@ class XMLSecurityKey
                 } else {
                     $private = PublicKeyLoader::load($this->key);
                 }
-                $private = $this->configureRSAKey($private);
-                if (! $private instanceof RSAPrivateKey) {
-                    throw new Exception('Expected an RSA private key');
+                if ($this->isECDSA()) {
+                    $private = $this->configureECKey($private);
+                    if (! $private instanceof ECPrivateKey) {
+                        throw new Exception('Expected an EC private key');
+                    }
+                } else {
+                    $private = $this->configureRSAKey($private);
+                    if (! $private instanceof RSAPrivateKey) {
+                        throw new Exception('Expected an RSA private key');
+                    }
                 }
                 return self::requireString(
                     $private->sign($data),
                     'Failure Signing Data'
                 );
             case (self::HMAC_SHA1):
+                if (self::isAsymmetricKeyMaterial($this->key)) {
+                    throw new Exception('Asymmetric key material cannot be used as an HMAC key');
+                }
                 return hash_hmac("sha1", $data, $this->key, true);
             default:
                 throw new Exception('Unsupported key type for signing');
@@ -890,6 +1246,25 @@ class XMLSecurityKey
                     if (! is_string($this->key)) {
                         return -1;
                     }
+                    if ($this->isECDSA()) {
+                        $public = $this->configureECKey(PublicKeyLoader::load($this->key));
+                        if (! $public instanceof ECPublicKey) {
+                            return -1;
+                        }
+                        /*
+                         * r || s must not be wider than twice the curve size.
+                         * Shorter values are accepted on purpose: some signers
+                         * (e.g. Apache Santuario) strip leading zero bytes, so
+                         * about 1 in 4 of their P-521 signatures are 130 bytes
+                         * instead of 132. phpseclib splits the value in half.
+                         */
+                        $maxLength = 2 * (int) ceil($public->getLength() / 8);
+                        if (strlen($signature) > $maxLength) {
+                            return 0;
+                        }
+                        $result = $public->verify($data, $signature);
+                        return $result === true ? 1 : 0;
+                    }
                     $public = $this->configureRSAKey(PublicKeyLoader::load($this->key));
                     if (! $public instanceof RSAPublicKey) {
                         return -1;
@@ -901,8 +1276,9 @@ class XMLSecurityKey
                 }
             case (self::HMAC_SHA1):
                 /* Defense in depth against key/algorithm confusion: refuse to
-                 * HMAC with asymmetric public material (see loadKey()). */
-                if (! is_string($this->key) || strpos($this->key, '-----BEGIN') !== false) {
+                 * HMAC with asymmetric material even if it was assigned to
+                 * $key without loadKey() (see loadKey()). */
+                if (! is_string($this->key) || self::isAsymmetricKeyMaterial($this->key)) {
                     return -1;
                 }
                 $expectedSignature = hash_hmac("sha1", $data, $this->key, true);
@@ -1003,6 +1379,76 @@ class XMLSecurityKey
             $offset += 64;
         }
         return $encoding."-----END PUBLIC KEY-----\n";
+    }
+
+    /**
+     * Convert the content of an ECKeyValue element to a PEM public key.
+     *
+     * Hint: the point must already be base64 decoded
+     * @param string $curveOID Named curve OID, without the "urn:oid:" prefix
+     * @param string $point Uncompressed EC point (0x04 || X || Y)
+     * @param array<string, string>|null $allowedCurves Curve allowlist (phpseclib name => OID); null for EC_CURVE_OIDS
+     * @return string
+     * @throws Exception
+     */
+    public static function convertEC($curveOID, $point, $allowedCurves = null)
+    {
+        if (! is_array($allowedCurves)) {
+            $allowedCurves = self::EC_CURVE_OIDS;
+        }
+        $curveName = array_search($curveOID, $allowedCurves, true);
+        if (! is_string($curveName)
+            || in_array($curveName, array('Ed25519', 'Ed448', 'Curve25519', 'Curve448'), true)) {
+            throw new Exception('Unsupported ECKeyValue curve');
+        }
+        $curveClass = '\\phpseclib3\\Crypt\\EC\\Curves\\'.$curveName;
+        if (! class_exists($curveClass)) {
+            throw new Exception('Unsupported ECKeyValue curve');
+        }
+        $curve = new $curveClass();
+        $pointLength = 1 + 2 * $curve->getLengthInBytes();
+        if (strlen($point) !== $pointLength || $point[0] !== "\x04") {
+            throw new Exception('Unable to convert EC key');
+        }
+        try {
+            /* extractPoint() rejects points that are not on the curve. */
+            $publicPoint = ECPKCS8Format::extractPoint("\0".$point, $curve);
+            return ECPKCS8Format::savePublicKey($curve, $publicPoint)."\n";
+        } catch (\Throwable $e) {
+            throw new Exception('Unable to convert EC key');
+        }
+    }
+
+    /**
+     * Return the data needed to write an ECKeyValue element for this key.
+     *
+     * The key may be a certificate, a public key or a private key.
+     *
+     * @return array{oid: string, point: string} Named curve OID and uncompressed EC point
+     * @throws Exception
+     */
+    public function getECPublicKeyData(): array
+    {
+        if (! is_string($this->key)) {
+            throw new Exception('Key is not loaded');
+        }
+        if ($this->passphrase !== '') {
+            $key = PublicKeyLoader::load($this->key, $this->passphrase);
+        } else {
+            $key = PublicKeyLoader::load($this->key);
+        }
+        if ($key instanceof ECPrivateKey) {
+            $key = $key->getPublicKey();
+        }
+        if (! $key instanceof ECPublicKey) {
+            throw new Exception('Expected an EC key');
+        }
+        $curve = $key->getCurve();
+        $this->assertAllowedECCurve($curve);
+        return array(
+            'oid' => $this->getAllowedECCurves()[$curve],
+            'point' => $key->getEncodedCoordinates(),
+        );
     }
 
     /**

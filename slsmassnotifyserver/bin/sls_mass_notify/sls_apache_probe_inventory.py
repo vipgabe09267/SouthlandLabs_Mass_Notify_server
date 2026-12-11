@@ -55,6 +55,18 @@ for line in config.splitlines():
     if pending_conditions and name!="rewriterule":
         lines.append("SLSRewriteBoundary reset")
     pending_conditions=False
+    if re.match(r"^<If\s",value,re.I):
+        # Preserve only a connection-peer guard that excludes both loopbacks.
+        # Redact private subnet details and every other expression.
+        peer=r"%\{CONN_REMOTE_ADDR\}"
+        loopbacks=peer+r" == \x27127\.0\.0\.1\x27 \|\| "+peer+r" == \x27::1\x27"
+        subset=r"(?:"+peer+r" -ipmatch \x27[0-9.]{7,15}/[0-9]{1,2}\x27 \|\| )?"
+        expression=r"(?:%\{HTTPS\} == \x27on\x27 && )?! \("+subset+loopbacks+r"\)"
+        known=re.fullmatch(r"<(?i:If) \""+expression+r"\">",value)
+        lines.append("<If \"! (%{CONN_REMOTE_ADDR} == \x27127.0.0.1\x27 || %{CONN_REMOTE_ADDR} == \x27::1\x27)\">" if known else "<If UNKNOWN>")
+        continue
+    if value.lower()=="</if>":
+        lines.append("</If>");continue
     if re.match(r"^</?(?:VirtualHost|Directory|DirectoryMatch|Location|LocationMatch|Files|FilesMatch)\b",value,re.I):
         lines.append(value);continue
     if value.startswith("<"):
@@ -69,10 +81,22 @@ for line in config.splitlines():
     if name in controlled:
         argument=" ".join(parts[1:]).lower()
         lines.append(name+" "+(argument if argument in controlled[name] else "UNKNOWN"));continue
-    if name=="requestheader" and len(parts)==3 and parts[1].lower()=="unset":
+    if name=="requestheader" and len(parts) in (3,4) and parts[1].lower()=="unset":
         header=parts[2].lower().removesuffix(":")
-        if header in {"x-client-verify","x-client-s-dn"}:
-            lines.append("requestheader unset "+header);continue
+        modifier=[word.lower() for word in parts[3:]]
+        if header in {"x-client-verify","x-client-s-dn"} and modifier in ([],["early"]):
+            lines.append(" ".join(["requestheader","unset",header]+modifier));continue
+    if name=="proxypassreverse":
+        # Only the local literal prefix matters to the classifier. Never
+        # forward a backend URI, including for an unsupported mapping.
+        args=[re.sub(r"^([\x22\x27])([^\x22\x27\s]+)\1$",r"\2",word) for word in parts[1:]]
+        if (len(args)==2 and re.fullmatch(r"/[A-Za-z0-9_./-]{0,255}",args[0])
+                and "//" not in args[0] and not {".",".."}.intersection(args[0].split("/"))
+                and re.fullmatch(r"(?:https?|wss?|balancer)://[A-Za-z0-9_./:@\[\]-]{1,2048}",args[1],re.I)):
+            lines.append("ProxyPassReverse "+args[0]+" SLS_REDACTED_REVERSE")
+        else:
+            lines.append("ProxyPassReverse UNKNOWN")
+        continue
     if name in blocked_values:
         lines.append(name+" UNKNOWN");continue
     if name in {"addtype","removetype"}:

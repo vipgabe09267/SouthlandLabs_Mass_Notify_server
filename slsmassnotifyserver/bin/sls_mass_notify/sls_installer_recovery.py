@@ -8,6 +8,8 @@ previous runtime before the snapshot. A snapshot alone never grants execution.
 """
 from __future__ import annotations
 import argparse
+import grp
+import ctypes
 import hashlib
 import json
 import os
@@ -87,6 +89,7 @@ APACHE_CONFIGURATION='/etc/apache2/conf-available/sls-mass-notify.conf'
 PUBLISHED_APACHE_CONFIGURATION_SHA256='de799134881e7f48be7bf63b4d03e89fd72c6a44865d37d293e05fda5473a63e'
 SERVICE_CONFIGURATION='/etc/systemd/system/'+SERVICE
 ROTATION_CONFIGURATION='/etc/logrotate.d/sls-mass-notify'
+DEDICATED_APACHE_SHA256='3cd8b4ca27bf120db8eecdd749e0b68bbf04f8513fa00bf01188ddd72e1312c4'
 MANAGED_CONFIGURATION=(APACHE_CONFIGURATION,SERVICE_CONFIGURATION,ROTATION_CONFIGURATION)
 
 # Checked against tagged publisher helpers from 0.1.5–0.2.0. A legacy
@@ -189,8 +192,8 @@ def _native_cron_metadata_probe(command,environment):
     try:
         output,diagnostic=process.communicate(timeout=NATIVE_CRON_PHP_STARTUP_SECONDS)
     except BaseException:
-        # runuser may have spawned PHP. Stop our whole fresh session so a
-        # timed-out read-only metadata child cannot outlive the admission probe.
+        # The privilege drop execs PHP in this process group. Reap it before
+        # reporting the timeout so no metadata reader outlives admission.
         try:os.killpg(process.pid,signal.SIGKILL)
         except ProcessLookupError:pass
         try:process.communicate(timeout=2)
@@ -206,7 +209,9 @@ def _native_cron_php():
     account=pwd.getpwnam('asterisk')
     if account.pw_uid<=0 or os.geteuid() not in (0,account.pw_uid):
         raise RecoveryError('Native cron coordination requires root or the PBX runtime account')
-    prefix=[] if os.geteuid()==account.pw_uid else [_protected_os_file('/usr/sbin/runuser'),'-u','asterisk','--']
+    prefix=[] if os.geteuid()==account.pw_uid else [
+        _protected_os_file('/usr/bin/setpriv'), '--reuid', str(account.pw_uid),
+        '--regid', str(account.pw_gid), '--clear-groups', '--no-new-privs', '--']
     php=_protected_os_file('/usr/bin/php')
     environment={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C'}
     try:
@@ -671,7 +676,7 @@ class Recovery:
         # when appending its block. Internal administrator bytes stay exact.
         return body.rstrip()
 
-    def managed_configuration_intent(self, *, publish_days=None):
+    def managed_configuration_intent(self, *, publish_days=None, apache_sha256=PUBLISHED_APACHE_CONFIGURATION_SHA256):
         """Bind the exact proposed administrator-controlled retention to the original snapshot."""
         fd=self.directory(self.snapshot,protected=True)
         try:
@@ -688,22 +693,27 @@ class Recovery:
                 receipt=None
             if receipt is None and publish_days is not None:
                 rotation_body(publish_days)
-                expected={'schema':1,'manifest_sha256':manifest_hash,'rotation_days':publish_days}
+                if apache_sha256 not in (PUBLISHED_APACHE_CONFIGURATION_SHA256, DEDICATED_APACHE_SHA256):
+                    raise RecoveryError('Unrecognized administration route configuration')
+                expected={'schema':2,'manifest_sha256':manifest_hash,'rotation_days':publish_days,'apache_sha256':apache_sha256}
                 encoded=(json.dumps(expected,sort_keys=True,separators=(',',':'))+'\n').encode()
                 self.write_at(fd,'managed-configuration-intent.json',encoded,expected={'kind':'absent'})
                 receipt=encoded
             if receipt is None: return manifest,None
             value=strict_json(receipt)
-            if (not isinstance(value,dict) or set(value)!={'schema','manifest_sha256','rotation_days'}
-                    or type(value['schema']) is not int or value['schema']!=1 or value['manifest_sha256']!=manifest_hash):
+            if (not isinstance(value,dict) or type(value.get('schema')) is not int
+                    or not ((value['schema']==1 and set(value)=={'schema','manifest_sha256','rotation_days'})
+                        or (value['schema']==2 and set(value)=={'schema','manifest_sha256','rotation_days','apache_sha256'}
+                            and value['apache_sha256'] in (PUBLISHED_APACHE_CONFIGURATION_SHA256,DEDICATED_APACHE_SHA256))) or value['manifest_sha256']!=manifest_hash):
                 raise RecoveryError('Managed configuration intent does not belong to this snapshot')
             rotation_body(value['rotation_days'])
-            if publish_days is not None and value['rotation_days']!=publish_days:
+            published_apache=value.get('apache_sha256', PUBLISHED_APACHE_CONFIGURATION_SHA256)
+            if publish_days is not None and (value['rotation_days']!=publish_days or published_apache!=apache_sha256):
                 raise RecoveryError('Managed rotation settings changed since protected preparation')
-            return manifest,value['rotation_days']
+            return manifest,(value['rotation_days'], published_apache)
         finally: os.close(fd)
 
-    def bind_managed_configuration(self, days):
+    def bind_managed_configuration(self, days, apache_sha256=PUBLISHED_APACHE_CONFIGURATION_SHA256):
         manifest,existing_days=self.managed_configuration_intent()
         if manifest.get('managed_configuration_intent') is not True:
             raise RecoveryError('Managed configuration preparation requires a current protected snapshot')
@@ -712,7 +722,7 @@ class Recovery:
         # Prior to publication only the baseline can be present. A retry may
         # also see this transaction's exact intent, recorded before its writes.
         observed=self.observe_managed_configuration(records,current,existing_days)
-        self.managed_configuration_intent(publish_days=days)
+        self.managed_configuration_intent(publish_days=days, apache_sha256=apache_sha256)
         return observed
 
     def legacy_managed_configuration(self, days):
@@ -735,7 +745,8 @@ class Recovery:
     def observe_managed_configuration(self, records, current, days, *, legacy_expected=None):
         expected=legacy_expected or {}
         if days is not None:
-            expected={APACHE_CONFIGURATION:PUBLISHED_APACHE_CONFIGURATION_SHA256,
+            days,apache_sha256=days
+            expected={APACHE_CONFIGURATION:apache_sha256,
                       SERVICE_CONFIGURATION:hashlib.sha256(SAFE_UNIT).hexdigest()}
         if days is not None:
             expected[ROTATION_CONFIGURATION]=hashlib.sha256(rotation_body(days)).hexdigest()
@@ -1367,17 +1378,21 @@ class Recovery:
         return {'ok':True,'snapshot_verified':True,'restored_static_verified':True,'automatic_activation_safe':False,
                 'retained_additional_recording_audio':static['retained_additional_recording_audio']}
 
+def canonical_cron_jobs(account):
+    jobs = {'root': ('maintenance', 'update'), 'asterisk': ('weather', 'scheduling', 'announcement_reconcile')}
+    return [(('17 * * * * ' if job == 'update' else '* * * * * ') + '/usr/bin/python3 -I '
+             + RUNTIME + '/sls_cron_runner.py ' + job + ' >/dev/null 2>&1').encode() for job in jobs[account]]
+
+
 def verify_installed_cron(tables):
     """Require the exact silent five-job set while preserving unrelated data."""
     if not isinstance(tables,dict) or set(tables)!={'root','asterisk'}:
         raise RecoveryError('Invalid installed cron table inventory')
-    for account,jobs in (('root',('maintenance','update')),
-                         ('asterisk',('weather','scheduling','announcement_reconcile'))):
+    for account in ('root','asterisk'):
         body=tables[account]
         if not isinstance(body,bytes) or len(body)>1024*1024:
             raise RecoveryError('Installed cron table exceeds its bounded inspection size')
-        expected=[(('17 * * * * ' if job=='update' else '* * * * * ')
-            +'/usr/bin/python3 -I '+RUNTIME+'/sls_cron_runner.py '+job+' >/dev/null 2>&1').encode() for job in jobs]
+        expected=canonical_cron_jobs(account)
         actual=[line for line in body.splitlines() if sls_cron_job(line,account)]
         if sorted(actual)!=sorted(expected):
             raise RecoveryError('The '+account+' SLL schedule is missing, duplicated, or differs from the canonical silent jobs')
@@ -1391,10 +1406,10 @@ def reconcile_cron(action, *, evidence=None, cron=None, cron_lock=native_cron_lo
     the first only if its current bytes still match this attempt's output;
     administrator changes and recovery originals are retained for review.
     """
-    if action not in ('preflight','remove','verify','verify-installed'):
+    if action not in ('preflight','remove','verify','verify-installed','install-user'):
         raise RecoveryError('Invalid coordinated cron action')
     backend=cron or Recovery.system_cron
-    accounts=('root','asterisk')
+    accounts=('asterisk',) if action=='install-user' else ('root','asterisk')
     with cron_lock(accounts) as lease:
         def access(body=None,user='root'):
             if lease is not None:lease.check()
@@ -1405,6 +1420,15 @@ def reconcile_cron(action, *, evidence=None, cron=None, cron_lock=native_cron_lo
             return value
         before={user:access(user=user) for user in accounts}
         if action=='verify-installed':return verify_installed_cron(before)
+        if action=='install-user':
+            original=before['asterisk']
+            jobs=canonical_cron_jobs('asterisk')
+            present=[line for line in original.splitlines() if sls_cron_job(line,'asterisk')]
+            if sorted(present)==sorted(jobs):
+                return {'ok':True,'cron_action':action,'changed_accounts':[]}
+            replacement=replace_sls_cron_jobs(original,'asterisk',jobs)
+            write_recovery_cron(lambda body=None:access(body,user='asterisk'), 'asterisk', original, replacement)
+            return {'ok':True,'cron_action':action,'changed_accounts':['asterisk']}
         after={user:replace_sls_cron_jobs(before[user],user) for user in accounts}
         changed=[user for user in accounts if before[user]!=after[user]]
         if action=='verify' and changed:
@@ -1459,21 +1483,68 @@ def reconcile_cron(action, *, evidence=None, cron=None, cron_lock=native_cron_lo
     return {'ok':True,'cron_action':action,'changed_accounts':changed,'cron_originals':archive}
 
 
+def private_reload(arguments):
+    """Keep native reload's schedule regeneration private to its service account."""
+    if arguments[:4] != ['/usr/sbin/runuser', '-u', 'asterisk', '--'] or not arguments[4:]:
+        raise RecoveryError('Private reload requires the fixed service account transition')
+    # Never change the mount table of our caller, even on failure or interruption.
+    library = ctypes.CDLL(None, use_errno=True)
+    if library.unshare(0x00020000) != 0:  # Linux CLONE_NEWNS
+        raise OSError(ctypes.get_errno(), 'FreePBX cron mount namespace unavailable')
+    subprocess.run(['/usr/bin/mount', '--make-rprivate', '/'], check=True)
+    spool = Path('/var/spool/cron/crontabs')
+    user = pwd.getpwnam('asterisk').pw_uid
+    group = grp.getgrnam('crontab').gr_gid
+    if not user or not group or spool.resolve(strict=True) != spool:
+        raise SystemExit('Cannot isolate the native FreePBX cron spool.')
+    directory = spool.stat()
+    if directory.st_uid != 0 or directory.st_gid != group or stat.S_IMODE(directory.st_mode) != 0o1730:
+        raise SystemExit('Unexpected Debian cron spool ownership or permissions.')
+    source = spool / 'asterisk'
+    try:
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        body = None
+    else:
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != user or info.st_nlink != 1 or info.st_mode & 0o077:
+                raise SystemExit('Unexpected native FreePBX crontab metadata.')
+            body = stream.read(1024 * 1024 + 4096)
+            if len(body) != info.st_size or len(body) >= 1024 * 1024 + 4096:
+                raise SystemExit('Native FreePBX crontab exceeds its bounded copy.')
+    subprocess.run(['/usr/bin/mount', '-t', 'tmpfs', '-o', f'nodev,nosuid,noexec,size=4m,mode=1730,gid={group}',
+                    'tmpfs', str(spool)], check=True)
+    if body is not None:
+        fd = os.open(source, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(body)
+            os.fchown(fd, user, group)
+    os.execv('/usr/sbin/runuser', arguments)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--snapshot')
     parser.add_argument('--legacy-rotation-days',type=int,help='Legacy candidate retention from the authenticated original settings snapshot')
     parser.add_argument('--approval',help='root-protected previous execution approval established before mutation')
-    parser.add_argument('--cron-action',choices=('preflight','remove','verify','verify-installed'))
+    parser.add_argument('--cron-action',choices=('preflight','remove','verify','verify-installed','install-user'))
     parser.add_argument('--cron-evidence',help='protected persistent uninstall transaction for original schedules')
     parser.add_argument('action',nargs='?',choices=('snapshot','restore','verify','service-state','restore-services','restore-maintenance','preflight-services','preflight-inventory'))
-    args=parser.parse_args()
+    parser.add_argument('--private-reload', action='store_true', help='run the native reload with an isolated crontab')
     if os.geteuid()!=0: raise RecoveryError('Static recovery requires root')
     # Do not load sibling Python or installed PHP. Installer must authenticate
     # this standalone helper before placing it in a protected bootstrap directory.
     here=Path(__file__).absolute(); parent=Recovery.directory(here.parent,protected=True)
     try: Recovery.read_at(parent,here.name,MAX_FILE,True)
     finally: os.close(parent)
+    if sys.argv[1:2] == ['--private-reload']:
+        # Preserve the literal runuser -- delimiter and the inner command's flags.
+        private_reload(sys.argv[2:])
+        return
+    args=parser.parse_args()
+    if args.private_reload:
+        parser.error('Private reload cannot include static recovery arguments')
     if args.legacy_rotation_days is not None:
         if args.action!='restore': parser.error('Legacy retention applies only to static restoration')
         rotation_body(args.legacy_rotation_days)

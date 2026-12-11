@@ -1,5 +1,9 @@
 # Qualification boundaries
 
+## 0.2.3-beta (unpublished)
+
+Qualification covers the Apache proxy and header forms, both admin interfaces, a signed upgrade, failed activation and preservation of PBX data. Results for previously published releases follow.
+
 ## 0.2.2-beta (published)
 
 The installer’s Apache route checks passed on isolated HTTP and HTTPS virtual hosts with the PBX hostname as an alias, proxy host preservation and client-certificate header cleanup. A route with an explicit access denial remained ineligible.

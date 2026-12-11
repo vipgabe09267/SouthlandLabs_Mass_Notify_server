@@ -38,7 +38,7 @@ for prerequisite in ensure_installer_log_prerequisites preflight_profile_identit
     preflight_hardware_requirements require_freepbx preflight_native_dependency_versions \
     preflight_platform preflight_python detect_served_php_profiles download_tgz verify_tgz \
     stage_module_directory prepare_installer_bootstrap verify_php_security_versions_before_mutation \
-    preflight_local_web_authority verify_freepbx_web_response; do
+    choose_admin_ui preflight_local_web_authority verify_freepbx_web_response; do
     eval "$prerequisite() { [ '$prerequisite' != \"\$failure\" ]; }"
 done
 bootstrap_missing_dashboard() { exit 98; }
@@ -48,6 +48,7 @@ main
         cases = (
             ('verify_tgz', 'release download and validation', 'install_command_failed', 'checksum'),
             ('verify_php_security_versions_before_mutation', 'platform validation', 'php_security_preflight_failed', 'PHP'),
+            ('choose_admin_ui', 'platform validation', 'freepbx_web_preflight_failed', 'interface'),
             ('verify_freepbx_web_response', 'platform validation', 'freepbx_web_preflight_failed', 'administrative'),
         )
         with tempfile.TemporaryDirectory() as tmp:

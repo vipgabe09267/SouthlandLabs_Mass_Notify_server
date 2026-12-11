@@ -122,6 +122,10 @@ APACHE = '''# SLL Mass Notify Server
 '''
 
 
+ADMIN_ALIAS = 'AliasMatch "^/sll-admin/?$" "/var/www/html/mass-notify/index.php"\n'
+DEDICATED_APACHE = (APACHE + ADMIN_ALIAS).encode()
+
+
 # Exact shipped Apache configuration from the supported tagged releases.
 # A retained branding-only variant uses the same reviewed routing policy.
 PREVIOUS_APACHE_SHA256 = {
@@ -133,7 +137,7 @@ PREVIOUS_APACHE_SHA256 = {
 
 
 def reviewed_apache_configuration(body):
-    return body == APACHE.encode() or hashlib.sha256(body).hexdigest() in PREVIOUS_APACHE_SHA256
+    return body in (APACHE.encode(), DEDICATED_APACHE) or hashlib.sha256(body).hexdigest() in PREVIOUS_APACHE_SHA256
 
 
 class InstallError(RuntimeError):
@@ -898,7 +902,8 @@ def runner(arguments, *, timeout=30, input=None, allowed=(0,), network=False):
 
 
 class PrivilegedInstall:
-    def __init__(self, trust, trust_root, *, files=None, run=runner, cron_lock=None):
+    def __init__(self, trust, trust_root, *, files=None, run=runner, cron_lock=None, admin_ui=None):
+        self.admin_ui = admin_ui
         self.trust = trust; self.trust_root = Path(trust_root)
         self.files = files or Files(); self.run = run
         data, generation = trust.load(self.trust_root, 'slsmassnotifyserver')
@@ -1076,7 +1081,7 @@ class PrivilegedInstall:
         observed={}
         if configuration_snapshot is not None:
             recovery=self.recovery.Recovery(configuration_snapshot,prefix=self.files.prefix)
-            observed=recovery.bind_managed_configuration(days)
+            observed=recovery.bind_managed_configuration(days, hashlib.sha256(self.apache_body()).hexdigest())
         self.files.piper_compatibility(apply=True)
         for path in (DATA, DATA + '/sipnotify', DATA + '/sipnotify/history', DATA + '/config-backups', DATA + '/piper', DATA + '/cron-diagnostics'):
             self.files.mkdir(path, 0o750, user=True)
@@ -1108,9 +1113,20 @@ class PrivilegedInstall:
             self.files.write(path,body,0o644,reviewed=review,expected=observed.get(path))
         self.admit()
 
+    def apache_body(self):
+        if self.admin_ui is None:
+            try:
+                if self.files.read(APACHE_PATH, 16384) == DEDICATED_APACHE:
+                    return DEDICATED_APACHE
+            except FileNotFoundError:
+                pass
+        elif self.admin_ui not in ('freepbx', 'dedicated'):
+            raise InstallError('unknown administration interface')
+        return DEDICATED_APACHE if self.admin_ui == 'dedicated' else APACHE.encode()
+
     def managed_configuration(self, days):
         return ((SERVICE_PATH,UNIT.encode(),self.recovery.SUPPORTED_UNITS.__contains__),
-                (APACHE_PATH,APACHE.encode(),reviewed_apache_configuration),
+                (APACHE_PATH,self.apache_body(),reviewed_apache_configuration),
                 (LOGROTATE_PATH,self.recovery.rotation_body(days),self.recovery.reviewed_rotation))
 
     def preflight(self):
@@ -1178,7 +1194,7 @@ class PrivilegedInstall:
 
     def activate(self):
         self.admit()
-        if self.files.read(SERVICE_PATH) != UNIT.encode() or self.files.read(APACHE_PATH) != APACHE.encode():
+        if self.files.read(SERVICE_PATH) != UNIT.encode() or self.files.read(APACHE_PATH) != self.apache_body():
             raise InstallError('protected service configuration differs; run the prepare phase first')
         self.run(['/usr/sbin/a2enmod', 'rewrite', 'setenvif'])
         self.run(['/usr/sbin/a2enconf', 'sls-mass-notify'])
@@ -1199,7 +1215,7 @@ class PrivilegedInstall:
                     raise InstallError('managed payload directory ownership or traversal mode differs: ' + path)
             finally:
                 os.close(descriptor)
-        for path, body in ((SERVICE_PATH, UNIT.encode()), (APACHE_PATH, APACHE.encode()), (LOGROTATE_PATH, self.rotation())):
+        for path, body in ((SERVICE_PATH, UNIT.encode()), (APACHE_PATH, self.apache_body()), (LOGROTATE_PATH, self.rotation())):
             info = self.files.metadata(path)
             if info is None or not self.files.regular(info) or info.st_uid != 0 or info.st_mode & 0o022 or self.files.read(path) != body:
                 raise InstallError('protected integration file failed verification: ' + path)
@@ -1233,12 +1249,13 @@ def main():
     parser.add_argument('phase', choices=('plan', 'preflight', 'prepare', 'admit', 'dependencies', 'activate', 'verify', 'timezone'))
     parser.add_argument('--apply', action='store_true', help='required for prepare/dependencies/activate')
     parser.add_argument('--offline-assets',type=Path,help='Root-protected directory containing hash-locked wheels and pinned voices; dependencies phase only.')
+    parser.add_argument('--admin-ui', choices=('freepbx', 'dedicated'), help='Administration interface selected by the release installer.')
     parser.add_argument('--resource-profile', choices=('standard', 'lite'), help='Selected installation profile for speech dependency storage checks.')
     args = parser.parse_args()
     if os.geteuid() != 0: raise InstallError('protected installation operations require root')
     protect_entrypoint()
     trust = load_trust()
-    action = PrivilegedInstall(trust, args.trust_root)
+    action = PrivilegedInstall(trust, args.trust_root, admin_ui=args.admin_ui)
     if args.configuration_snapshot is not None and args.phase != 'prepare': raise InstallError('--configuration-snapshot is only valid during prepare')
     if args.offline_assets is not None and args.phase != 'dependencies': raise InstallError('--offline-assets is only supported by the dependencies phase')
     if args.resource_profile is not None and args.phase != 'dependencies':

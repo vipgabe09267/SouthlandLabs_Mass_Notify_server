@@ -98,6 +98,7 @@ run_without_maintenance_lock() {
             script='''set -euo pipefail
 LOG_FILE="$1/log"
 exec {LOG_FD}>>"$LOG_FILE"
+RUNTIME_DIR=/usr/local/bin/sls_mass_notify
 PRIVILEGED_HELPER=/usr/local/bin/sls_mass_notify/sls_privileged_install.py
 SIGNER=/usr/local/sbin/sign_sls_mass_notify_local_sig.sh
 run_without_maintenance_lock() {
@@ -107,13 +108,20 @@ args=sys.argv[1:]
 with open(os.environ['CALLS'],'a') as output: output.write(json.dumps(args)+'\\n')
 failure=os.environ.get('FAILURE')
 if failure and any(failure == item or failure in item for item in args): raise SystemExit(29)
+if '--repair-apache-authority' in args:
+    with open(os.environ['CALLS']) as recorded:
+        captures=sum('--repair-apache-authority' in json.loads(line) for line in recorded)
+    digest='b' if failure=='changed-apache' and captures==2 else 'a'
+    print(json.dumps({'vhosts':'fixture','config':'fixture','digest':digest*64}))
 if '/usr/sbin/fwconsole' in args:
     # Execute the real env prefix with an inert child in place of fwconsole.
     # This proves the flag reaches the child, without invoking a PBX command.
     boundary=args.index('/usr/sbin/runuser')
     # Keep the real credential scrub; replace only the account transition
     # with an inert child because the fixture must not run PBX commands.
-    command=args[:boundary]+args[boundary+4:]
+    private=args.index('--private-reload')
+    assert args[private-3:private] == ['/usr/bin/python3','-I','/usr/local/bin/sls_mass_notify/sls_installer_recovery.py']
+    command=args[:private-3]+args[boundary+4:]
     index=command.index('/usr/sbin/fwconsole')
     command[index:]=[sys.executable, '-c', "import os; print('RELOAD_PENDING=' + os.environ.get('SLS_MASS_NOTIFY_PRESERVE_PENDING', 'missing'))"]
     subprocess.run(command, check=True)
@@ -210,15 +218,25 @@ fail_maintenance() { log "$*"; exit "$3"; }
         scrub=['/usr/bin/env','-u','GITHUB_TOKEN','-u','GH_TOKEN','-u','SLS_MASS_NOTIFY_GITHUB_TOKEN']
         transition=['/usr/sbin/runuser','-u','asterisk','--']
         bounded=['/usr/bin/timeout','--signal=TERM','--kill-after=10','600']
-        self.assertEqual(reload_calls[0],scrub+transition+bounded+['/usr/bin/env','SLS_MASS_NOTIFY_PRESERVE_PENDING=1','/usr/sbin/fwconsole','reload'])
+        private=['/usr/bin/python3','-I','/usr/local/bin/sls_mass_notify/sls_installer_recovery.py','--private-reload']
+        self.assertEqual(reload_calls[0],scrub+private+transition+bounded+['/usr/bin/env','SLS_MASS_NOTIFY_PRESERVE_PENDING=1','/usr/sbin/fwconsole','reload'])
         for args in calls:
             if '/usr/bin/php' in args or '/usr/sbin/fwconsole' in args:
-                self.assertEqual(args[:11],scrub+transition)
+                expected = scrub + (private if '/usr/sbin/fwconsole' in args else []) + transition
+                self.assertEqual(args[:len(expected)], expected)
         root_ops=[args for args in calls if '/usr/bin/python3' in args and PRIVILEGED_HELPER in args]
         self.assertEqual([args[args.index(PRIVILEGED_HELPER)+1] for args in root_ops],
                          ['prepare','dependencies','activate','verify'])
         self.assertFalse(any('chown' in args for args in calls))
         self.assertTrue(any('finalizeVerifiedUnprivilegedRestore' in arg for args in calls for arg in args))
+
+    def test_repair_requires_stable_apache_authority_before_finalization(self):
+        for failure in ('--repair-apache-authority', 'changed-apache'):
+            with self.subTest(failure=failure):
+                result,calls,log=self.run_repair(failure)
+                self.assertNotEqual(result.returncode,0)
+                self.assertNotIn('cleared',log)
+                self.assertFalse(any('finalizeVerifiedUnprivilegedRestore' in arg for call in calls for arg in call))
 
     def test_guard_release_closes_original_coprocess_writer(self):
         definitions=SOURCE[:SOURCE.index('[ "${EUID:-$(id -u)}" -eq 0 ] || exit 1')]

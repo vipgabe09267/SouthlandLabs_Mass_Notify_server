@@ -79,8 +79,11 @@ The 0.2.1-beta installer applies the November 2026 PHP security floors to the CL
 
 A held package which satisfies the checks can stay held. For an older interpreter, inspect the distribution, source package and full installed revision with `dpkg-query -W -f='${binary:Package} ${source:Package} ${source:Version}\n' php8.2-cli libapache2-mod-php8.2 php8.2-fpm`, limiting the command to installed SAPIs. A vendor suffix alone cannot qualify an older PHP patch level. A new upstream branch or an older branch with a separately maintained fix requires publisher review of the advisory and affected SAPIs. [Debian security FAQ](https://www.debian.org/security/faq).
 
-Required native module floors are Framework `17.0.33`, Dashboard `17.0.5`, Backup `17.0.13` and Recordings `17.0.6`. Existing older or unqualified registrations stop before an SLL transaction starts; update them through native Module Admin and retry. SLL does not run an automatic `upgradeall`. These reviewed floors cover the vendor advisories cited below and do not certify the entire host as vulnerability-free:
+For the 0.2.3-beta candidate the native module floors are Framework `17.0.35`, Core `17.0.19`, Dashboard `17.0.5`, Backup `17.0.13` and Recordings `17.0.6`. Existing older or unqualified registrations stop before an SLL transaction starts; update them through native Module Admin and retry. SLL does not run an automatic `upgradeall`. These reviewed floors cover the vendor advisories cited below and do not certify the entire host as vulnerability-free:
 
+During installation, repair and removal, SLL isolates the native FreePBX reload in a private mount namespace. The reload sees a copy of its service account’s crontab. FreePBX can regenerate playback and update schedules there while the live scheduler continues to use the existing entries.
+
+- [Core reviewed security fixes](https://github.com/FreePBX/core/blob/release/17.0/module.xml)
 - [Framework reviewed security fixes](https://github.com/FreePBX/framework/blob/release/17.0/module.xml)
 - [Dashboard fixed version](https://github.com/FreePBX/security-reporting/security/advisories/GHSA-hw7v-v2jp-wc4v)
 - [Backup fixed version](https://github.com/FreePBX/security-reporting/security/advisories/GHSA-5457-hm39-pcfc)
@@ -313,7 +316,7 @@ Competing or unclassified bindings still prevent this exception. Named virtual
 hosts retain strict hostname matching. Discovery uses Apache's parsed vhost and effective
 configuration dumps, accounting for address specificity, first matching names,
 the canonical PBX document root and relevant handler scopes before sending
-credentials to loopback. The root installer passes only bounded, sanitized route
+credentials to loopback. A browser redirect that explicitly excludes both loopback connection peers can coexist with the installer checks. The root installer passes only bounded, sanitized route
 authority to the runtime account when included configuration is root-private;
 remote destinations and credentials are excluded. Unavailable or ambiguous
 authority stops the probe. The installer checks the actual desktop, control API,
@@ -325,6 +328,14 @@ corrected recovery carrier, including when the restored module has an older
 helper. A missing or damaged carrier or an unqualified route yields HTTP 000
 in the installer verification log. Review that transaction and the native
 Apache route for the reported path before retrying.
+
+If a reverse proxy advertises a different hostname from its HTTPS origin, the root administrator can bind that single public name to the explicitly named Apache TLS virtual host. Create `/etc/sls-mass-notify-apache-origin.conf` as a regular root-owned file with mode `0644` and this JSON, using the site's actual names.
+
+```json
+{"public_host":"notify.example.org","origin_host":"pbx.example.org"}
+```
+
+The installer, repair and Doctor apply this mapping only when checking the matching saved public hostname. They still require the named TLS virtual host to serve every relevant path locally. The mapping leaves client URLs, Apache configuration, certificate management and public authentication at the proxy under site control. Verify the public TLS endpoint and the admin gateway separately through their advertised URLs. Remove the file when the proxy stops using that origin.
 
 If the installer reports `apache_config_reader_unverified`, the staged or installed settings reader could not be verified against the signed installer. Obtain the matching authenticated installer and archive, keep the log and rerun verification. The installer checks this before using a saved hostname to select an Apache route.
 

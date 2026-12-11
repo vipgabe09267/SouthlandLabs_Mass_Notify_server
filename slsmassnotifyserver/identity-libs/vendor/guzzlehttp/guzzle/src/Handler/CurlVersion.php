@@ -36,6 +36,14 @@ final class CurlVersion
 
     private const HTTP_VERSION_REUSE_MATCH_RESTORED = '8.13.0';
 
+    // libcurl 8.14.0 started failing every transfer on an easy handle that
+    // still wants to rewind the request body of an earlier one (curl commit
+    // 5e95556), and curl_easy_reset() only forgets that from 8.16.0 (curl
+    // commit a93113b), so 8.14.0 through 8.15.x cannot reuse such a handle.
+    private const HANDLE_REUSE_AFTER_REWIND_REGRESSION = '8.14.0';
+
+    private const HANDLE_REUSE_AFTER_REWIND_RESTORED = '8.16.0';
+
     // CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE restricts the ALPN offer to h2 only
     // since libcurl 8.10.0, and connection reuse matching stopped handing
     // lower-version connections to prior-knowledge transfers in 8.14.0; below
@@ -84,6 +92,11 @@ final class CurlVersion
     // from 8.13.0 (df67269) until then, the limit check on share-owned pools
     // always passed (curl #22265).
     public const SHARED_POOL_CONNECTION_CAP_VERSION = '8.22.0';
+
+    // curl 7.83.1 started comparing CURLOPT_SSL_OPTIONS when matching
+    // connections and TLS sessions for reuse (CVE-2022-27782); older libcurl
+    // can reuse either across requests with different SSL options.
+    private const SSL_OPTIONS_REUSE_MATCH_VERSION = '7.83.1';
 
     // curl 7.83.1 added proxy TLS-SRP to the connection-reuse match
     // (CVE-2022-27782); the proxy client certificate was matched from 7.52.0,
@@ -157,6 +170,15 @@ final class CurlVersion
 
         return version_compare($version, self::HTTP_VERSION_REUSE_MATCH_REGRESSION, '<')
             || version_compare($version, self::HTTP_VERSION_REUSE_MATCH_RESTORED, '>=');
+    }
+
+    public static function supportsHandleReuseAfterPendingRewind(): bool
+    {
+        $version = self::get();
+
+        return null !== $version
+            && (version_compare($version, self::HANDLE_REUSE_AFTER_REWIND_REGRESSION, '<')
+                || version_compare($version, self::HANDLE_REUSE_AFTER_REWIND_RESTORED, '>='));
     }
 
     public static function supportsRequiredHttp2Multiplex(): bool
@@ -286,6 +308,14 @@ final class CurlVersion
         // opaque share safeguards fail closed.
         return null === $version
             || version_compare($version, self::SHARE_CONNECTION_CACHE_VERSION, '>=');
+    }
+
+    public static function supportsSslOptionsReuseMatching(): bool
+    {
+        $version = self::get();
+
+        return null !== $version
+            && version_compare($version, self::SSL_OPTIONS_REUSE_MATCH_VERSION, '>=');
     }
 
     public static function supportsProxyTlsCredentialAwareConnectionReuse(): bool

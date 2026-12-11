@@ -619,13 +619,17 @@ run_runtime_account() (
   cd / || return 1
   local -a native_deadline=()
   if [ "$mode" = bounded ]; then native_deadline=(/usr/bin/timeout --signal=TERM --kill-after=5 1200); fi
+  local -a cron_view=()
+  if [[ $# -eq 5 && $1 = /usr/bin/php && $2 = -d && $3 = pcre.jit=0 && $4 = /usr/sbin/fwconsole && $5 = reload ]]; then
+    cron_view=(/usr/bin/python3 -I "${RECOVERY_SIGNER_DIR:?}/sls_installer_recovery.py" --private-reload)
+  fi
   local -a native_operation=("${native_deadline[@]}" "$@")
   [ "${native_operation[0]:-}" = /usr/bin/timeout ] && \
     [ "${native_operation[1]:-}" = --signal=TERM ] && \
     [[ "${native_operation[2]:-}" = --kill-after=* ]] || return 64
   run_without_uninstall_worker_descriptors sls_bounded_native_command \
     "${native_operation[3]}" "${native_operation[2]#--kill-after=}" \
-    /usr/bin/env -i "${child_environment[@]}" /usr/sbin/runuser -u asterisk -- \
+    /usr/bin/env -i "${child_environment[@]}" "${cron_view[@]}" /usr/sbin/runuser -u asterisk -- \
     "${native_operation[@]}"
 )
 

@@ -7,8 +7,17 @@ class SlsMassNotifyAnnouncement
 {
 	public $rawname = 'SlsMassNotifyAnnouncement';
 
+	private function dedicated(): bool
+	{
+		$file = '/var/www/html/admin/modules/slsmassnotifyserver/AdminWorkspace.php';
+		if (!is_file($file)) { return false; }
+		require_once $file;
+		return \SLS\MassNotify\AdminWorkspace::enabled();
+	}
+
 	public function getSections($order)
 	{
+		if ($this->dedicated()) { return []; }
 		$order = is_array($order) ? $order : [];
 		return [[
 			'title' => _('SLL Mass Notify Server Announcements'),
@@ -24,6 +33,12 @@ class SlsMassNotifyAnnouncement
 		if ($section !== 'sls_mass_notify_announcement') {
 			return '';
 		}
+		if ($this->dedicated()) { return '<a href="/sll-admin?section=announce">Open SLL announcements</a>'; }
+		return $this->renderComposer();
+	}
+
+	public function renderComposer()
+	{
 		try {
 			// Dashboard authorizes its own section. The composer reads recipients
 			// from, and submits to, a separately permissioned FreePBX page.

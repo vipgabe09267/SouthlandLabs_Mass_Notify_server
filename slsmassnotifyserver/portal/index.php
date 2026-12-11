@@ -1,6 +1,11 @@
 <?php
 declare(strict_types=1);
 ini_set('display_errors', '0');
+if (in_array(explode('?', $_SERVER['REQUEST_URI'] ?? '', 2)[0], ['/sll-admin', '/sll-admin/'], true)) {
+    require_once '/var/www/html/admin/modules/slsmassnotifyserver/AdminWorkspace.php';
+    \SLS\MassNotify\AdminWorkspace::render();
+    exit;
+}
 require_once '/var/www/html/admin/modules/slsmassnotifyserver/OperatorPortal.php';
 use SLS\MassNotify\{OperatorPortal, OperatorLoginRate, LivePagingSession, ApiSecurity};
 

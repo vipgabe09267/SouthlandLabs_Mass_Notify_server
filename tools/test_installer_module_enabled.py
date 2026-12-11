@@ -19,7 +19,7 @@ PHP_LINT = 'lint_staged_module_php() {' + SOURCE.split('lint_staged_module_php()
 
 class InstallerModuleEnabled(unittest.TestCase):
     def test_registered_native_dependencies_meet_reviewed_vendor_floors_before_mutation(self):
-        floors={'framework':'17.0.33','dashboard':'17.0.5','backup':'17.0.13','recordings':'17.0.6'}
+        floors={'framework':'17.0.35','core':'17.0.19','dashboard':'17.0.5','backup':'17.0.13','recordings':'17.0.6'}
         metadata=ET.parse(ROOT/'slsmassnotifyserver/module.xml')
         declarations=[node.text for node in metadata.findall('./depends/module')]
         for name,floor in floors.items():
@@ -37,7 +37,13 @@ class InstallerModuleEnabled(unittest.TestCase):
                     result=check({'FIXTURE_'+name.upper():state})
                     self.assertNotEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertEqual(check({'FIXTURE_'+name.upper():'enabled\t17.0.999'}).returncode,0)
-        self.assertNotEqual(check({'FIXTURE_FRAMEWORK':'absent'}).returncode,0)
+        for name in ('framework','core'):
+            for state in ('absent','disabled\t'+floors[name]):
+                self.assertNotEqual(check({'FIXTURE_'+name.upper():state}).returncode,0)
+        both=check({'FIXTURE_FRAMEWORK':'enabled\t17.0.34','FIXTURE_CORE':'enabled\t17.0.18.54'})
+        self.assertNotEqual(both.returncode,0)
+        for name in ('core','framework'):
+            self.assertIn('Update '+name+' using FreePBX Module Admin',both.stderr)
         for name in ('dashboard','backup','recordings'):
             self.assertEqual(check({'FIXTURE_'+name.upper():'absent'}).returncode,0)
         main=SOURCE[SOURCE.index('main() {'):]

@@ -12,7 +12,6 @@ use GuzzleHttp\Psr7\DiagnosticValue;
 use GuzzleHttp\Psr7\Exception\TimeoutException;
 use GuzzleHttp\Psr7\HttpFactory;
 use GuzzleHttp\RequestOptions;
-use GuzzleHttp\Utils;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
@@ -130,6 +129,12 @@ final class EasyHandle
     public ?\Throwable $bodyReadException = null;
 
     /**
+     * @var bool Whether libcurl read from the request body and may still want
+     *           to rewind it.
+     */
+    public bool $bodyRewindPending = false;
+
+    /**
      * @var TimeoutException|null Exception during response sink write timeout.
      */
     public ?TimeoutException $sinkWriteTimeoutException = null;
@@ -184,7 +189,7 @@ final class EasyHandle
             $framingFailure = $e;
         }
 
-        $normalizedKeys = Utils::normalizeHeaderKeys($headers);
+        $normalizedKeys = HeaderProcessor::normalizeHeaderKeys($headers);
         $decodeContent = $this->options['decode_content'] ?? false;
         if ($framingFailure === null && $decodeContent !== false && isset($normalizedKeys['content-encoding'])) {
             $headers['x-encoded-content-encoding'] = $headers[$normalizedKeys['content-encoding']];
@@ -192,15 +197,6 @@ final class EasyHandle
             $encodedContentLength = HeaderProcessor::removeHeader('Content-Length', $headers);
             if ($encodedContentLength !== []) {
                 $headers['x-encoded-content-length'] = $encodedContentLength;
-
-                try {
-                    $bodyLength = $this->sink->getSize();
-                } catch (\Exception $e) {
-                    $bodyLength = null;
-                }
-                if ($bodyLength) {
-                    $headers['Content-Length'] = [(string) $bodyLength];
-                }
             }
         }
 

@@ -192,6 +192,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['slsmassnotifyserver_action
 
 // Only the foreground page consumes the setup result. Dashboard polls and
 // other JSON actions can run while the setup redirect is still in flight.
+if ($view === 'compose' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+	if (!class_exists(\FreePBX\modules\Dashboard\Sections\SlsMassNotifyAnnouncement::class, false)) {
+		require_once __DIR__.'/dashboard/sections/SlsMassNotifyAnnouncement.class.php';
+	}
+	$section = new \FreePBX\modules\Dashboard\Sections\SlsMassNotifyAnnouncement();
+	echo $section->renderComposer();
+	return;
+}
 $setupResult = $_SESSION['slsmassnotifyserver_setup_result'] ?? null;
 unset($_SESSION['slsmassnotifyserver_setup_result']);
 echo $slsmassnotifyserver->showPage($view, [

@@ -324,7 +324,8 @@ verify_tgz
             script = r'''
 source "$1"
 LOG_FILE="$2"
-run_without_install_maintenance_lock() {
+install_native_module() {
+  [[ $# -eq 1 && $1 = slsmassnotifyserver ]] || return 64
   /usr/bin/python3 -c 'import sys; sys.stdout.write("x" * 262144 + "\nEND-SENTINEL\n"); raise SystemExit(7)'
 }
 if install_module_with_autoenable; then
@@ -352,7 +353,8 @@ printf '%s\n' "$status"
 source "$1"
 LOG_FILE="$2"
 calls="$3"
-run_without_install_maintenance_lock() {
+install_native_module() {
+  [[ $# -eq 1 && $1 = slsmassnotifyserver ]] || return 64
   count=0
   [[ ! -f "$calls" ]] || count="$(cat "$calls")"
   count=$((count + 1)); printf '%s' "$count" >"$calls"

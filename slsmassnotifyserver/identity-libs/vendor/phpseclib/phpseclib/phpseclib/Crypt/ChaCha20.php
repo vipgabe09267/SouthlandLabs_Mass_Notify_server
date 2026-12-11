@@ -130,9 +130,14 @@ class ChaCha20 extends Salsa20
 
         $newciphertext = substr($ciphertext, 0, strlen($plaintext));
 
-        $this->newtag = $this->usingGeneratedPoly1305Key && strlen($this->nonce) == 12 ?
-            substr($ciphertext, strlen($plaintext)) :
-            $this->poly1305($newciphertext);
+        if ($this->usingGeneratedPoly1305Key && strlen($this->nonce) == 12) {
+            $this->newtag = substr($ciphertext, strlen($plaintext));
+        } else {
+            if ($this->usePoly1305 && (!isset($this->poly1305Key) || $this->changed)) {
+                $this->createPoly1305Key();
+            }
+            $this->newtag = $this->poly1305($newciphertext);
+        }
 
         return $newciphertext;
     }
@@ -160,6 +165,9 @@ class ChaCha20 extends Salsa20
                     throw new BadDecryptionException('Derived authentication tag and supplied authentication tag do not match');
                 }
                 return $plaintext;
+            }
+            if ($this->changed || !isset($this->poly1305Key)) {
+                $this->createPoly1305Key();
             }
             $newtag = $this->poly1305($ciphertext);
             if (!hash_equals($this->oldtag, substr($newtag, 0, strlen($this->oldtag)))) {
@@ -199,7 +207,7 @@ class ChaCha20 extends Salsa20
             case 12: // 96 bits
                 break;
             default:
-                throw new \LengthException('Nonce of size ' . strlen($nonce) . ' not supported by this algorithm. Only 64-bit nonces or 96-bit nonces are supported');
+                throw new \LengthException('Nonce of size ' . strlen($nonce) . ' not supported by this algorithm. Only nonces of 8 bytes (96-bits) or 12 bytes (96-bits) are supported');
         }
 
         $this->nonce = $nonce;

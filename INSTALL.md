@@ -2,6 +2,14 @@
 
 The published release is **0.2.2-beta**. Choose the fresh installation or upgrade command for your PBX. [Installation commands](README.md#install-or-update).
 
+## Administration in the 0.2.3-beta candidate
+
+On a fresh install or upgrade, the interactive installer offers **FreePBX** or **dedicated SLL administration**. For an unattended candidate install, pass `--admin-ui freepbx` or `--admin-ui dedicated` after any deployment profile. Unattended upgrades preserve the installed choice. An existing installation without a selection uses FreePBX.
+
+The native UI requires Framework **17.0.35** and Dashboard **17.0.5**. Both modes require Framework **17.0.35 or newer on the 17 series**, Core 17.0.19 or newer, Dashboard 17.0.5 or newer, Backup 17.0.13 or newer and Recordings 17.0.6 or newer. Review a needed native update in **Admin → Module Admin** and preserve site-specific overlays. When a newer module pair meets the common requirements, choose dedicated administration to use the SLL settings independently of Dashboard widgets.
+
+Dedicated mode opens at `https://<PBX-address>[:port]/sll-admin` on the existing admin listener. It requires a qualified HTTPS virtual host and FreePBX database or User Manager sign-in. Each section uses its native FreePBX authorization, SLL role and form security token. **Open this section in FreePBX** supports sites that require top-level sign-in or disallow embedded admin pages. Operator accounts continue to use `/mass-notify/`.
+
 ## Requirements
 
 - FreePBX 17

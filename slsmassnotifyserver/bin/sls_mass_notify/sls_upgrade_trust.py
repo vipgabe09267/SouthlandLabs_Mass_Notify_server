@@ -48,7 +48,7 @@ SPINNER = 'amp_conf/htdocs/admin/images/spinner.gif'
 # packages have the same tooling and init file with the same inventory rules.
 NATIVE_FRAMEWORK_VERSIONS = frozenset((
     '17.0.33', '17.0.33.1', '17.0.33.2', '17.0.33.3',
-    '17.0.33.4', '17.0.33.5', '17.0.34',
+    '17.0.33.4', '17.0.33.5', '17.0.34', '17.0.35',
 ))
 NATIVE_FRAMEWORK_INIT = 'amp_conf/etc/init.d/freepbx.init'
 NATIVE_FRAMEWORK_INIT_SHA256 = '8d6af9b7278b78ce4d10faf142a6e62ae0d72e746d0f303cce429f6ca768cbe0'

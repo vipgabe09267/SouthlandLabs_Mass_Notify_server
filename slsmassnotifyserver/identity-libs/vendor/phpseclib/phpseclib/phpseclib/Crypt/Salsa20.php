@@ -161,6 +161,7 @@ class Salsa20 extends StreamCipher
         // The libsodium AEAD API starts payload encryption at block one and
         // does not expose the RFC 8439 block-zero key material.
         $c->setPreferredEngine('PHP');
+        $c->changed = true;
         $c->setCounter(0);
         $block = $c->encrypt(str_repeat("\0", 256));
         $this->setPoly1305Key(substr($block, 0, 32));

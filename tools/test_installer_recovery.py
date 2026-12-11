@@ -165,6 +165,37 @@ echo (new ServiceTemplateFixture())->contents();'''
         self.assertEqual(updated.read_bytes(),r.rotation_body(19))
         self.assertFalse((self.private/'static/managed-configuration-intent.json').exists())
 
+    def test_admin_ui_intent_survives_retry_and_restores_original_mode(self):
+        from importlib.util import spec_from_file_location, module_from_spec
+        spec = spec_from_file_location('admin_mode_templates', ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_privileged_install.py')
+        templates = module_from_spec(spec)
+        spec.loader.exec_module(templates)
+        native, dedicated = templates.APACHE.encode(), templates.DEDICATED_APACHE
+        self.assertEqual(hashlib.sha256(native).hexdigest(), r.PUBLISHED_APACHE_CONFIGURATION_SHA256)
+        self.assertEqual(hashlib.sha256(dedicated).hexdigest(), r.DEDICATED_APACHE_SHA256)
+        original = self.file(r.APACHE_CONFIGURATION, native)
+        self.snapshot()
+        self.helper.bind_managed_configuration(7, r.DEDICATED_APACHE_SHA256)
+        original.write_bytes(dedicated)
+        self.helper.bind_managed_configuration(7, r.DEDICATED_APACHE_SHA256)
+        with self.assertRaises(r.RecoveryError):
+            self.helper.bind_managed_configuration(7, r.PUBLISHED_APACHE_CONFIGURATION_SHA256)
+        self.assertEqual(original.read_bytes(), dedicated)
+        self.helper.restore()
+        self.assertEqual(original.read_bytes(), native)
+
+    def test_previous_admin_configuration_receipt_identifies_only_the_native_template(self):
+        self.snapshot()
+        self.helper.bind_managed_configuration(7)
+        path = self.private/'static/managed-configuration-intent.json'
+        old = json.loads(path.read_bytes())
+        old.pop('apache_sha256')
+        old['schema'] = 1
+        path.write_text(json.dumps(old))
+        self.assertEqual(self.helper.managed_configuration_intent()[1], (7, r.PUBLISHED_APACHE_CONFIGURATION_SHA256))
+        with self.assertRaises(r.RecoveryError):
+            self.helper.bind_managed_configuration(7, r.DEDICATED_APACHE_SHA256)
+
     def test_known_rotation_days_changed_after_preparation_require_review(self):
         self.snapshot()
         self.helper.bind_managed_configuration(37)
@@ -882,6 +913,22 @@ echo (new ServiceTemplateFixture())->contents();'''
             self.assertEqual(original.read_bytes(),before[account])
             self.assertEqual((original.stat().st_uid,stat.S_IMODE(original.stat().st_mode)),(0,0o600))
         reconcile('verify',cron=backend,cron_lock=guard)
+
+    def test_registering_sll_only_changes_its_three_service_jobs(self):
+        before = b'# operator record\n* * * * * /usr/bin/true\n# trailing record\n'
+        table = [before]
+        def cron(body=None, user='root'):
+            self.assertEqual(user, 'asterisk')
+            if body is not None: table[0] = body
+            return table[0]
+        def guard(accounts):
+            self.assertEqual(accounts, ('asterisk',))
+            return nullcontext()
+        result = r.reconcile_cron('install-user', cron=cron, cron_lock=guard)
+        self.assertEqual(result['changed_accounts'], ['asterisk'])
+        self.assertEqual(r.replace_sls_cron_jobs(table[0], 'asterisk'), before)
+        self.assertEqual(table[0].splitlines()[-3:], r.canonical_cron_jobs('asterisk'))
+        self.assertEqual(r.reconcile_cron('install-user', cron=cron, cron_lock=guard)['changed_accounts'], [])
 
     def test_uninstall_cron_preflight_refuses_unknown_execution_before_writes(self):
         reconcile=getattr(r,'reconcile_cron',None)

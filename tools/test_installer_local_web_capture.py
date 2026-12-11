@@ -98,6 +98,12 @@ class RootRouteCapture(unittest.TestCase):
         self.assertIn('nativeLocalApiProbeResponses($settings, $path,',method)
         self.assertIn('SlsLocalWebProbe::installerResponseMatches($path,',method)
         self.assertNotIn('SlsLocalWebProbe::targets($probeHost)',method)
+        reload=method[method.index('if ($rootChecks)',method.index('hasCanonicalSlsUserCron')):method.index('$dialplanText =')]
+        self.assertIn('--private-reload /usr/sbin/runuser -u asterisk --',reload)
+        self.assertIn('SLS_MASS_NOTIFY_PRESERVE_PENDING=1',reload)
+        self.assertEqual(method.count('/usr/sbin/fwconsole reload'),1)
+        self.assertLess(reload.index('/usr/sbin/fwconsole reload'),reload.index('\n\t\t}\n'))
+        self.assertGreater(reload.index('dialplan show sls-alert-audio'),reload.index('\n\t\t}\n'))
         desktop=source.split('private function verifyNativeLocalApiAuthentication(',1)[1].split('private function nativeLocalApiProbeResponses(',1)[0]
         self.assertIn('SlsDesktopTransportProbe::verify($desktopClient, $responses)',desktop)
         self.assertIn('$this->nativeLocalApiProbeResponses(',desktop)
@@ -133,6 +139,60 @@ class RootRouteCapture(unittest.TestCase):
                                   host,fixture['vhosts'],config],capture_output=True,text=True,check=True)
                 self.assertEqual(int(r.stdout),expected,(guard,host))
 
+    def test_loopback_peer_guard_and_legacy_admin_redirect(self):
+        native = '*:443 pbx (/fixture/admin.conf:1)\n alias notify.example.test'
+        site = ('Listen 443\n<VirtualHost *:443>\nServerName pbx\nServerAlias notify.example.test\n'
+                'SSLEngine on\nDocumentRoot /var/www/html\n')
+        peer = "%{CONN_REMOTE_ADDR}"
+        excluded = f"! ({peer} -ipmatch '192.0.2.0/24' || {peer} == '127.0.0.1' || {peer} == '::1')"
+        redirect = r'RedirectMatch 302 "^/admin(?:/?|/(?:config|index|ajax)\.php(?:/.*)?)$" "https://login.example.test/admin/config.php"'
+        legacy = (r'RewriteCond %{HTTP_HOST} ^legacy\.example\.test(?::[0-9]+)?$ [NC]' + '\n'
+                  + r'RewriteCond %{REQUEST_URI} ^/($|admin(/?|/(config|index|ajax)\.php(/.*)?)$) [NC]' + '\n'
+                  + 'RewriteRule ^ https://login.example.test%{REQUEST_URI} [R=302,L,NE]')
+        sanitizer=ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_apache_probe_inventory.py'
+        for condition, alternate, host, expected in [
+                (excluded, '', 'notify.example.test', 2),
+                ("%{HTTPS} == 'on' && "+excluded, '', 'notify.example.test', 2),
+                (excluded.replace('::1', '::2'), '', 'notify.example.test', 0),
+                (excluded.replace('CONN_REMOTE_ADDR','REMOTE_ADDR'), '', 'notify.example.test', 0),
+                (excluded.replace('||', '&&'), '', 'notify.example.test', 0),
+                (excluded, '<Else>\n'+redirect+'\n</Else>', 'notify.example.test', 0),
+                (excluded, '', 'legacy.example.test', 0)]:
+            raw=(site+'ServerAlias legacy.example.test\n'+legacy+'\n<If "'+condition+'">\n'+redirect
+                 +'\n</If>\n'+alternate+'\n</VirtualHost>')
+            projected=json.loads(subprocess.check_output(['/usr/bin/python3','-I',str(sanitizer)],text=True,
+                input=native+'\n# In file: /fixture/admin.conf\n'+raw))['config']
+            self.assertNotIn('192.0.2.0/24',projected)
+            self.assertNotIn('login.example.test',projected)
+            for config in (raw,projected):
+                result=self.unnamed_routes(native,config,host,'/admin/config.php')
+                self.assertEqual(len(result['media']),expected,(condition,alternate,host,config==projected))
+
+    def test_split_origin_policy_binds_only_an_explicit_tls_name(self):
+        native = '*:443 pbx.example.test (/fixture/admin.conf:1)'
+        site = ('Listen 443\n<VirtualHost *:443>\nServerName pbx.example.test\n'
+                'SSLEngine on\nDocumentRoot /var/www/html\n</VirtualHost>')
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); policy=root/'origin.conf'; helper=root/'probe.php'
+            helper.write_text((ROOT/'slsmassnotifyserver/LocalWebProbe.php').read_text().replace(
+                '/etc/sls-mass-notify-apache-origin.conf',str(policy)))
+            public='notify.example.test'; origin='pbx.example.test'
+            program=r"""require $argv[1];try{$r=\FreePBX\modules\SlsLocalWebProbe::targets($argv[2],$argv[3],$argv[4],'/admin/config.php');echo json_encode(array_column($r,'host'));}catch(\Throwable $e){echo $e->getMessage();}"""
+            def run(host=public,authority=native,config=site):
+                return subprocess.check_output(['php','-r',program,str(helper),host,authority,config],text=True)
+            self.assertEqual(json.loads(run()),[])
+            policy.write_text(json.dumps({'public_host':public,'origin_host':origin}));policy.chmod(0o644)
+            self.assertEqual(json.loads(run()),[origin,origin])
+            self.assertEqual(json.loads(run(host='other.example.test')),[])
+            self.assertEqual(json.loads(run(config=site.replace('SSLEngine on','SSLEngine off'))),[])
+            self.assertEqual(json.loads(run(config=site.replace('ServerName '+origin,'ServerName other\nServerAlias *.example.test'),
+                                            authority=native.replace(origin,'other'))),[])
+            self.assertEqual(json.loads(run(config=site.replace('ServerName '+origin,''))),[])
+            self.assertEqual(json.loads(run(config=site.replace('SSLEngine on','SSLEngine on\nRequire all denied'))),[])
+            policy.chmod(0o666);self.assertEqual(run(),'apache_origin_policy_invalid');policy.chmod(0o644)
+            target=root/'other';policy.rename(target);policy.symlink_to(target);self.assertEqual(run(),'apache_origin_policy_invalid')
+            policy.unlink();policy.write_text('{"bad":true}');self.assertEqual(run(),'apache_origin_policy_invalid')
+
     def test_freepbx_gui_uses_its_own_qualified_paths_before_or_after_activation(self):
         shell=(ROOT/'tools/install_release.sh').read_text()
         wrapper=shell.split('preflight_local_web_authority() {',1)[1].split('local_web_probe() {',1)[0]
@@ -154,14 +214,16 @@ class RootRouteCapture(unittest.TestCase):
                 ('RequestHeader "unset" "X-Client-S-DN"', 2),
                 ('RequestHeader unset X-Client-S-DN:', 2),
                 ('RequestHeader "unset X-Client-Verify"', 0),
-                ('RequestHeader unset "X-Client-Verify:" early', 0),
+                ('RequestHeader unset "X-Client-Verify:" early', 2),
                 ('RequestHeader unset X-Client-Verify::', 0),
                 ('RequestHeader unset "X-Client-S-DN " ', 0),
                 ('<Location /epm/>\n'+proxy+'\n</Location>', 2),
                 (proxy+'\nProxyPass / http://other.invalid/', 0),
                 (cleanup+'\nRequire all denied', 0),
                 ('RequestHeader unset Authorization', 0),
-                ('RequestHeader unset X-Client-Verify early', 0),
+                ('RequestHeader unset X-Client-Verify early', 2),
+                ('RequestHeader unset X-Client-Verify early other', 0),
+                ('RequestHeader unset X-Client-Verify env=early', 0),
                 ('RequestHeader set X-Client-Verify SUCCESS', 0)]:
             raw = site + directives + '\n</VirtualHost>'
             projected = json.loads(subprocess.check_output(
@@ -173,6 +235,45 @@ class RootRouteCapture(unittest.TestCase):
                     for kind in ('api', 'media'):
                         self.assertEqual(len(routes[kind]), count)
                         self.assertTrue(all(row['host']=='admin.example.test' for row in routes[kind]))
+
+    def test_litenet_reverse_mappings_and_early_headers_on_every_dispatch_path(self):
+        native = '*:443 admin.example.test (/fixture/ssl.conf:1)\n alias pbx.example.test'
+        site = ('Listen 443\n<VirtualHost *:443>\nServerName admin.example.test\n'
+                'ServerAlias pbx.example.test\nDocumentRoot /var/www/html\nSSLEngine on\n'
+                'ProxyPreserveHost On\nRequestHeader unset X-Client-Verify early\n'
+                'RequestHeader unset X-Client-S-DN early\n')
+        paths = ['/admin/config.php', '/api/sls-mass-notify/', '/api/sipnotify/desktop/stream',
+                 '/api/sipnotify/desktop', '/api/sls-mass-notify/sms-callback.php',
+                 '/sls_mass_notify/installer-probe.png', '/mass-notify/']
+        php = r"""require $argv[1]; $data=json_decode(stream_get_contents(STDIN),true,16,JSON_THROW_ON_ERROR);
+            foreach ($data['paths'] as $path) {
+                $routes=\FreePBX\modules\SlsLocalWebProbe::targets('pbx.example.test',$data['vhosts'],$data['config'],$path);
+                $result[$path]=array_column($routes,'connect_url');
+            } echo json_encode($result,JSON_THROW_ON_ERROR);"""
+        sanitizer = ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_apache_probe_inventory.py'
+        destination = 'https://backend-fixture.invalid/private-backend/'
+        reverse = ('ProxyPassReverse /callGen/ '+destination+'\nProxyPassReverse "/ws" '
+                   '"wss://backend-fixture.invalid/socket"\nProxyPassReverse /epm/ '+destination+'\n')
+        for line, denied in [
+                ('', []), ('ProxyPassReverse /admin '+destination, paths[:1]),
+                ('ProxyPassReverse /api/sipnotify/index.php '+destination, paths[2:4]),
+                ('ProxyPassReverse /api/sls-mass-notify/media.php '+destination, [paths[1], paths[5]]),
+                ('ProxyPassReverse /mass-notify/index.php '+destination, [paths[-1]]),
+                ('ProxyPassReverse / '+destination, paths), ('ProxyPassReverse /epm/ '+destination+' interpolate', paths),
+                ('ProxyPassReverse /epm/../admin '+destination, paths), ('ProxyPassReverse '+destination, paths),
+                ('ProxyPass / '+destination, paths), ('RequestHeader set X-Client-Verify SUCCESS', paths)]:
+            raw = site+reverse+line+'\n</VirtualHost>'
+            projected = json.loads(subprocess.check_output(['/usr/bin/python3','-I',str(sanitizer)],
+                input=native+'\n# In file: /fixture/ssl.conf\n'+raw, text=True))
+            self.assertNotIn('backend-fixture', projected['config'])
+            self.assertNotIn('private-backend', projected['config'])
+            for config in [raw, projected['config']]:
+                with self.subTest(directive=line, sanitized=config!=raw):
+                    actual = json.loads(subprocess.check_output(['/usr/bin/php','-r',php,
+                        str(ROOT/'slsmassnotifyserver/LocalWebProbe.php')], text=True,
+                        input=json.dumps({'vhosts':native,'config':config,'paths':paths})))
+                    self.assertEqual(actual, {p: [] if p in denied else
+                        ['https://127.0.0.1:443','https://[::1]:443'] for p in paths})
 
     def test_admin_static_500_response_preserves_route_authority(self):
         address = '127.0.0.1:50443'

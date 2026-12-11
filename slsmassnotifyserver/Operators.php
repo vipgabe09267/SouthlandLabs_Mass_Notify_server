@@ -2,6 +2,7 @@
 declare(strict_types=1);
 namespace FreePBX\modules;
 require_once __DIR__.'/AdminResponse.php';
+require_once __DIR__.'/AdminWorkspace.php';
 require_once __DIR__.'/ImmediateSettings.php';
 require_once __DIR__ . '/OperatorAccess.php';
 require_once __DIR__ . '/OperatorRecoveryService.php';
@@ -59,6 +60,13 @@ trait SlsOperators
 
     public function operatorPageAllowed(string $page): bool
     {
+        if (\SLS\MassNotify\AdminWorkspace::enabled() && !isset($GLOBALS['sls_operator_portal_principal'])) {
+            $user = $_SESSION['AMP_user'] ?? null;
+            if (!in_array(strtolower((string)($GLOBALS['amp_conf']['AUTHTYPE'] ?? '')), ['database','usermanager'], true)
+                || !is_object($user) || !method_exists($user, 'checkSection') || !$user->checkSection($page)) {
+                return false;
+            }
+        }
         if (!in_array($page, ['slsmassnotifyserver_operations', 'slsmassnotifyserver_operators'], true)
             && empty($this->getActiveSettings()['operator_access']['enabled'])) { return true; }
         try {

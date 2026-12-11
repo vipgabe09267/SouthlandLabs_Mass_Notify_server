@@ -2,7 +2,7 @@
 	<rawname>slsmassnotifyserver</rawname>
 	<repo>custom</repo>
 	<name>SLL Mass Notify Server</name>
-	<version>0.2.2-beta</version>
+	<version>0.2.3-beta</version>
 	<publisher>Southland Labs</publisher>
 	<license>AGPLv3+</license>
 	<licenselink>https://www.gnu.org/licenses/agpl-3.0.txt</licenselink>
@@ -32,7 +32,8 @@
 	</supported>
 	<depends>
 		<version>17.0</version>
-		<module>framework ge 17.0.33</module>
+		<module>framework ge 17.0.35</module>
+		<module>core ge 17.0.19</module>
 		<module>dashboard ge 17.0.5</module>
 		<module>backup ge 17.0.13</module>
 		<module>recordings ge 17.0.6</module>

@@ -4,6 +4,7 @@ import os
 import ast
 import json
 import fcntl
+import grp
 import shutil
 import pwd
 import signal
@@ -20,6 +21,22 @@ import unittest
 if os.environ.get('SLS_TEST_NAMESPACE') != 'entered':
     raise RuntimeError('Use tools/run_isolated_tests.sh')
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def setUpModule():
+    if os.readlink('/proc/self/ns/mnt') == os.environ['SLS_TEST_PARENT_MOUNT_NS']:
+        raise RuntimeError('A private mount namespace is required')
+    spool = '/var/spool/cron/crontabs'
+    gid = grp.getgrnam('crontab').gr_gid
+    subprocess.run(['mount', '-t', 'tmpfs', '-o', f'mode=1730,gid={gid}', 'tmpfs', spool], check=True)
+    unittest.addModuleCleanup(subprocess.run, ['umount', spool], check=True)
+
+
+def prepare_reload_helper(directory):
+    source = ROOT / 'slsmassnotifyserver/bin/sls_mass_notify/sls_installer_recovery.py'
+    helper = directory / source.name
+    shutil.copyfile(source, helper)
+    return f'RECOVERY_TOOL={shlex.quote(str(helper))}; RECOVERY_SIGNER_DIR={shlex.quote(str(directory))}; '
 
 
 class AsteriskCliDeadline(unittest.TestCase):
@@ -142,7 +159,7 @@ class NativePbxWholeCommandDeadline(unittest.TestCase):
                 prefix=('id() { printf 0; }; ' if invalid_uid else '')
                 if invalid_group=='zero':prefix='id() { if [ "$1" = -g ]; then printf 0; else /usr/bin/id "$@"; fi; }; '
                 elif invalid_group=='foreign':prefix='id() { if [ "$1" = -g ]; then printf 424242; else /usr/bin/id "$@"; fi; }; '
-                code='source "$1"; '+prefix+operation
+                code='source "$1"; '+prepare_reload_helper(base)+prefix+operation
                 completion_before=set(Path('/run').glob('sls-native-command-*'))
                 before=time.monotonic()
                 result=subprocess.run(['/bin/bash','-c',code,'fixture',str(installer),php],capture_output=True,text=True,timeout=4,env={**os.environ,'GH_TOKEN':'must-not-cross-runtime-boundary'})
@@ -308,7 +325,7 @@ exec(compile(body,name,'exec'),{'__name__':'__main__','__file__':'/dev/fd/3'})
                 invoke='run_fwconsole reload'
             # The actual command-substitution consumer must complete even when
             # a successful background service inherits its parent's output.
-            shell='source "$1"; DATA_DIR="$2/data"; SLS_MASS_NOTIFY_MAINTENANCE_LOCK="$2/maintenance.lock"; exec {maintenance_fd}>"$2/maintenance.lock"; flock -x "$maintenance_fd"; '+prefix+'if value="$('+invoke+')"; then printf "CALLER_FINISHED\\n"; else exit "$?"; fi'
+            shell='source "$1"; '+prepare_reload_helper(helper)+'DATA_DIR="$2/data"; SLS_MASS_NOTIFY_MAINTENANCE_LOCK="$2/maintenance.lock"; exec {maintenance_fd}>"$2/maintenance.lock"; flock -x "$maintenance_fd"; '+prefix+'if value="$('+invoke+')"; then printf "CALLER_FINISHED\\n"; else exit "$?"; fi'
             process=subprocess.Popen(['/bin/bash','-c',shell,'fixture',str(entry),str(base),'success' if success else ('stubborn' if stubborn else 'timeout')],stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
             pidfd=None;lock=None;maintenance=None;started=time.monotonic()
             try:
