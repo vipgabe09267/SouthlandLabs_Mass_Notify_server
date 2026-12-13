@@ -54,6 +54,12 @@ jobs:
           python3 slsmassnotifyserver/bin/sls_mass_notify/sls_release_verify.py \
             --manifest provenance-assets/release-manifest.json --signature provenance-assets/release-manifest.sig \
             --installer provenance-assets/install_release.sh --package "provenance-assets/$package" --version "$version" --tag "$SLS_RELEASE_TAG"
+          if grep -q '^ADMIN_UI_SHA256=' provenance-assets/install_release.sh; then
+            digest="$(sed -n 's/^ADMIN_UI_SHA256="\([0-9a-f]\{64\}\)"$/\1/p' provenance-assets/install_release.sh)"
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            gh release download "$SLS_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir provenance-assets --pattern sll-admin.html
+            printf '%s  provenance-assets/sll-admin.html\n' "$digest" | sha256sum --check
+          fi
       - name: Attest the verified release bytes
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:

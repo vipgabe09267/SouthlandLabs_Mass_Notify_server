@@ -1,14 +1,41 @@
 # Installation Notes
 
-The published release is **0.2.2-beta**. Choose the fresh installation or upgrade command for your PBX. [Installation commands](README.md#install-or-update).
+Use the [0.2.3-beta installation or upgrade command](README.md#install-or-update) for your PBX. Back up an existing system before upgrading.
 
-## Administration in the 0.2.3-beta candidate
+## Administration modes
 
-On a fresh install or upgrade, the interactive installer offers **FreePBX** or **dedicated SLL administration**. If you choose the FreePBX menu on a newer, untested module pair, the installer lets you choose the dedicated page in the same session or open Module Admin to review updates. For an unattended candidate install, pass `--admin-ui freepbx` or `--admin-ui dedicated` after any deployment profile. Unattended upgrades preserve the installed choice. An existing installation without a selection uses FreePBX.
+Choose an interface during installation or upgrade. For an unattended install, put the option after any deployment profile. Unattended upgrades keep the previous selection, including dedicated-only installations. Older installations with no selection use FreePBX.
 
-The native UI requires Framework **17.0.35** and Dashboard **17.0.5**. Both modes require Framework **17.0.35 or newer on the 17 series**, Core 17.0.19 or newer, Dashboard 17.0.5 or newer, Backup 17.0.13 or newer and Recordings 17.0.6 or newer. Review a needed native update in **Admin → Module Admin** and preserve site-specific overlays. When a newer module pair meets the common requirements, choose dedicated administration to use the SLL settings independently of Dashboard widgets.
+| Installer choice | What you get | Command option |
+| --- | --- | --- |
+| FreePBX | Native SLL pages and the Announcements widget on the FreePBX home page | `--admin-ui freepbx` |
+| Dedicated | SLL settings and announcements at `/sll-admin` with the FreePBX Dashboard widget hidden | `--admin-ui dedicated` |
+| Both | FreePBX with the Announcements widget in its saved position, plus `/sll-admin` | `--admin-ui both` |
 
-Dedicated mode opens at `https://<PBX-address>[:port]/sll-admin` on the existing admin listener. It requires a qualified HTTPS virtual host and FreePBX database or User Manager sign-in. Each section uses its native FreePBX authorization, SLL role and form security token. On a phone, use **Sections** to switch pages. Keyboard users can skip directly to the selected page. **Open this section in FreePBX** supports sites that require top-level sign-in or disallow embedded admin pages. Operator accounts continue to use `/mass-notify/`.
+To restore the home page widget on a dedicated installation, select **Both** during an upgrade. The two interfaces share the same settings and history.
+
+**FreePBX** and **Both** require Framework **17.0.35** with Dashboard **17.0.5**. All choices require Framework 17.0.35 or newer on the 17 series, Core 17.0.19 or newer, Dashboard 17.0.5 or newer, Backup 17.0.13 or newer and Recordings 17.0.6 or newer. If a newer pair meets the common requirements, use **Dedicated**. The installer also offers directions to review updates in **Admin → Module Admin**. Preserve site-specific overlays.
+
+The separate page in **Dedicated** and **Both** opens at `https://<PBX-address>[:port]/sll-admin` on the existing admin listener. It requires a qualified HTTPS virtual host and FreePBX database or User Manager sign-in. Each section uses its native FreePBX authorization, SLL role and form security token. On a phone, use **Sections** to switch pages. Keyboard users can skip directly to the selected page. The **FreePBX** link in the header supports sites that require top-level sign-in or disallow embedded admin pages. Operator accounts continue to use `/mass-notify/`.
+
+### Manage the dedicated page
+
+Open **Mass Notify → General Settings → Administration** in any mode to see which interface is installed and check Dashboard compatibility. Bookmark `/admin/config.php?display=slsmassnotifyserver_other#settings-administration` on your FreePBX HTTPS site so you can resume access if the dedicated page is paused.
+
+1. Choose **Check page** to verify the page or its paused state through the current HTTPS site. Then choose **Open /sll-admin**. Use **Manage page** to return to Administration. **Sign out** calls the FreePBX logout control for this browser. On a phone, use the exit icon. If you use an additional sign-in service, follow its sign-out procedure as well.
+2. A full FreePBX administrator can select a start page and change **Page access**. Select **Save page settings**. Other General Settings stay unchanged. Direct section links still open the requested section with the usual permissions.
+3. **Pause access** stops new visits, including bookmarked section links. Existing FreePBX sessions stay signed in. Use the direct FreePBX link above to select **Allow FreePBX sign-in** and save. To revoke a person's access, change their FreePBX permissions and SLL role.
+4. Expand **Change installation mode** to preview the upgrade command and its effect. Only running the signed installer as root changes Apache or the Dashboard integration. Use the [checksum-verified bootstrap](README.md#install-or-update) with the selected option.
+
+The default archive excludes the optional HTML page. With Dedicated or Both, the installer reuses the exact matching installed page or downloads `sll-admin.html` from the same release. Offline, keep that file beside the TGZ or point `SLS_MASS_NOTIFY_ADMIN_UI_ASSET` at the matching file. The publisher-signed installer and module pin its hash. A missing or mismatched view stops installation before activation. FreePBX-only installs skip this download. A switch back to FreePBX removes the managed route and verified page. Page preferences are retained for a later reinstall.
+
+### Hostnames and backups
+
+Use the same HTTPS site and port for FreePBX and `/sll-admin`. Under **General Settings → Phones and address**, choose **Edit hostname and ports**. Enter the HTTPS hostname your desktop app uses, without the scheme or a path. Check the preview, then submit and apply the settings. The browser address never overwrites this value.
+
+For example, if the desktop app connects to `https://fpbx.example.org` and phones register at `pbx.example.org`, enter `fpbx.example.org`. SLL uses that host for desktop connections, API links and phone images. SIP registration, DNS and certificates are managed separately.
+
+[FreePBX Backup](docs/RECOVERY.md) saves the dedicated page preferences. Restore keeps the installation mode on the destination PBX and leaves a paused page closed. The configuration-only export leaves these page preferences out.
 
 ## Requirements
 
@@ -51,7 +78,7 @@ The profile and integration descriptions below document the released design. Sta
 
 The updater resolves a release tag to its commit, verifies the publisher’s Ed25519 signature on `release-manifest.json`, checks both the installer and TGZ hashes, and hands the already verified local archive to the installer. Each release must publish `release-manifest.json` and `release-manifest.sig` alongside the TGZ. A fresh download still requires trusting the initial installer and its embedded public key. FreePBX’s locally generated module signatures serve a separate purpose.
 
-For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.2-beta.tgz` to `v0.2.2-beta`. Use the matching manifest and signature from the release.
+For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.3-beta.tgz` to `v0.2.3-beta`. Use the matching manifest and signature from the release.
 
 Unsupported nonstandard FreePBX runtime layouts fail early with the required path/capability instead of being rewritten speculatively. A custom-built Asterisk that already provides a required capability is accepted; a missing unmanaged provider requires administrator repair. The installer does not replace custom Asterisk binaries, alter SIP peers, disable device security, or upgrade unrelated installed FreePBX modules.
 
@@ -97,9 +124,7 @@ The module install hook prepares the local PBX integration by applying managed c
 
 ## First-Run Setup
 
-After installing the module:
-
-1. Open the FreePBX Dashboard or any page under **Mass Notify**. New installs show the setup wizard as a modal overlay.
+1. Open **Mass Notify** in FreePBX or visit `/sll-admin` if you chose Dedicated or Both. New installs show the setup wizard as a modal overlay.
 2. Read the beta/non-production warning and accept the at-your-own-risk acknowledgement.
 3. Review and accept the AGPL-3.0-or-later license notice.
 4. Read and accept the EULA.
@@ -208,9 +233,9 @@ For speech, an executable file alone is insufficient: the managed environment's 
 
 Repairs are followed by the same required postconditions as a new install, including API access under the web account, AMI capability checks after FreePBX reload, collector readiness, runtime parity, and local signatures. A failed upgrade attempts restoration and verifies the restored state. Incomplete restoration retains its recovery locations and fault notice. Hardware shortages, unrelated configuration faults, and unavailable external services cannot be fixed by skipping verification.
 
-### Why is there no terminal wizard?
+### Where do I finish setup?
 
-FreePBX module install hooks are expected to run non-interactively. The setup wizard is shown as a first-run modal when the Dashboard announcement widget or a Mass Notifications page is opened.
+The installer asks which interface to install. FreePBX runs the module installation hooks without further prompts. The setup wizard is shown as a first-run modal when the Dashboard announcement widget or a Mass Notifications page is opened.
 
 ### What is the central config file?
 
@@ -276,6 +301,8 @@ The historical uppercase V0.1.9-beta release was withdrawn. Its H hashes and bou
 
 Keep all recovery paths printed by a failed installer. Static recovery preserves the original snapshot and does not rewind notification or schedule execution history. Rollback restores the previous maintenance schedule only after its release, recovered web files and root runtime match the approval made before installation. If any recovery check fails, SLL root jobs remain disabled and the installer reports the failed postcondition and recovery paths. A restored file tree alone is not sufficient proof of a complete repair.
 
+**After rollback**, FreePBX may still show **Apply Config** because native module registration sets a PBX-wide flag. Review pending PBX changes with the other administrators before applying them. SLL leaves that flag under FreePBX control and verifies the saved and pending SLL configuration separately. A later manual FreePBX reload can reschedule its own playback cleanup and module update checks.
+
 The release separately preserves proved MFA consumption: only increasing TOTP counters and their associated operator-access revision may be carried into durable recovery targets while every other setting remains exact. Original snapshots and installer write intentions stay unchanged. Existing pending settings retain unrelated staged values; divergent operator policy, unproved changes and unfinished immediate-settings transactions remain conflicts. Future installer writes retain their exact ciphertext before publishing the hash intention, allowing later MFA progress to be proved without guessing encrypted bytes. See [MFA preservation and crash retry](docs/INSTALLER_OPERATIONS.md#mfa-consumption-during-recovery).
 
 The user reports that 0.1.10-beta installed successfully, passed 16 doctor checks and preserved MFA/settings/keys after the administrator explicitly accepted 21 missing history records. This is user-reported, not independent target qualification of the new 0.1.9-beta artifacts. Generic unknown loss still requires matching evidence or a valid explicit administrator decision. The disposable J fixture used its own full matching backup to prove 21 expired rows; that different fixture is not the administrator's acceptance of actual target loss.
@@ -313,4 +340,4 @@ The supported adapter remains Debian 12, FreePBX 17 and the documented runtime p
 
 ### Version transitions
 
-Use the signed 0.2.2-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
+Use the signed 0.2.3-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).

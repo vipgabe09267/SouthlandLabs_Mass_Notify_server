@@ -33,7 +33,13 @@
                 headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'},
                 body, signal: AbortSignal.timeout(10000)
             });
-            const result = await response.json();
+            const retry = 'FreePBX did not confirm the warning. Check your sign-in and finish FreePBX setup, then reload this page.';
+            if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) {
+                throw new Error(retry);
+            }
+            let result;
+            try { result = await response.json(); } catch { throw new Error(retry); }
+            if (!result || typeof result !== 'object') throw new Error(retry);
             if (!response.ok || result.success !== true) {
                 throw new Error(result.message || 'The acknowledgment could not be saved. Reload this page and try again.');
             }
@@ -56,7 +62,11 @@
                 throw new Error('Warning verification failed. Reload this page and try again.');
             }
             challenge = result.challenge;
-        } catch (error) { status.textContent = error.message; return; }
+        } catch (error) {
+            status.textContent = error.message;
+            button.textContent = 'Reload required';
+            return;
+        }
         let visibleMilliseconds = 0, lastTick = performance.now();
         const resetTick = () => { lastTick = performance.now(); };
         document.addEventListener('visibilitychange', resetTick);

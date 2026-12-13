@@ -11,7 +11,7 @@ $desktopDiagnostics = array_values((array)($diagnostics['desktop_clients'] ?? []
 $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? []));
 ?>
 <style>
-.sls-help-page { color:#334155; }
+.sls-help-page { color:#334155; overflow-wrap:anywhere; }
 .sls-help-page h2 { font-size:29px; font-weight:700; margin:20px 0 12px; }
 .sls-help-section { background:#fff; border:1px solid #dfe5ec; border-radius:8px; margin:14px 0; min-width:0; }
 .sls-help-section > summary { padding:16px 20px; font-size:17px; font-weight:600; cursor:pointer; overflow-wrap:anywhere; }
@@ -98,8 +98,19 @@ $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? [])
     </div></details>
 
 
+	<details class="sls-help-section"><summary><?php echo _('Administration and the optional /sll-admin page'); ?></summary><div class="sls-help-section-body">
+	<p><a href="/admin/config.php?display=slsmassnotifyserver_other#settings-administration" target="_top"><?php echo _('General Settings → Administration'); ?></a> <?php echo _('shows the installed mode and page status. A full FreePBX administrator can choose a start page or pause and resume access over HTTPS. Save page settings takes effect immediately.'); ?></p>
+	<ul>
+		<li><?php echo _('FreePBX only keeps Announcements on the Dashboard. Dedicated page only installs /sll-admin and hides the widget. Both installs the page and keeps the widget in its saved position.'); ?></li>
+		<li><?php echo _('Open /sll-admin on the same HTTPS site as FreePBX. Sign in with your FreePBX account. Existing section permissions and SLL roles still apply. Sign out uses FreePBX logout for this browser. If sign-in or sign-out requires a full browser tab, use the FreePBX link in the header.'); ?></li>
+		<li><?php echo _('Use Check page to verify that this HTTPS site reaches the installed page or confirms the pause. A paused page blocks new visits. Use the General Settings link above to restore access. The operator portal at /mass-notify/ is separate.'); ?></li>
+		<li><?php echo _('To install or remove the page, expand Change installation mode under Administration and use the signed installer. FreePBX only and Both require Framework 17.0.35 with Dashboard 17.0.5.'); ?></li>
+		<li><?php echo _('FreePBX Backup saves the start page and pause setting. A restore keeps a paused page closed and cannot install the page.'); ?></li>
+	</ul>
+	<p><?php echo _('In Phones and address, set Desktop app and API hostname to the HTTPS host your desktop app uses. It also supplies the host for phone images. SIP registration is independent.'); ?></p>
+	</div></details>
 	<details class="sls-help-section"><summary><?php echo _('Installer and recovery'); ?></summary><div class="sls-help-section-body">
-	<p><?php echo _('The 0.2.3-beta development revision adds dedicated administration at /sll-admin and recognizes early certificate-header cleanup and independent reverse proxy mappings. The signed installer verifies the selected administrative interface.'); ?></p>
+	<p><?php echo _('The 0.2.3-beta development revision offers FreePBX, the separate /sll-admin page, or both. Choose Both to keep Announcements on the FreePBX home page and also use /sll-admin. The installer verifies each selected interface and recognizes early certificate-header cleanup and independent reverse proxy mappings.'); ?></p>
 	<ul>
 		<li><?php echo _('Official FreePBX full and open-source-only installations use the same supported Asterisk account requirements. Numeric account IDs may differ. A remote console and the actual daemon are checked separately; the installer does not change the running daemon identity.'); ?></li>
 		<li><?php echo _('Installation stops before integration changes when ownership of a mutable native file cannot be preserved by the PBX account. Preserve the reported file and review the supported layout before retrying; do not change ownership broadly to bypass the check.'); ?></li>

@@ -4,6 +4,8 @@ Use **General Settings → Config Backup** for an encrypted, portable configurat
 
 Native FreePBX module backups include configuration, schedule execution state, custom tones, SMS continuity when present, and a separate `operational-evidence.jsonl` file. Protect the entire FreePBX archive with your backup system's encryption and access controls. Encrypted configuration download does **not** encrypt native archives. Install this custom module on a replacement PBX before restoring its module backup.
 
+In 0.2.3-beta, FreePBX Backup also saves the start page and access choice for `/sll-admin` if an administrator has set them. A restore keeps the page paused if either the backup or the destination had it paused. It doesn’t install the page, change the Dashboard mode or carry over a login session. Older backups and configuration-only imports leave these preferences alone. To resume access, use **Mass Notify → General Settings → Administration** in FreePBX.
+
 The central `.config` uses AES-256-GCM and a separate root-owned keyring at
 `/etc/sls-mass-notify/config-keys.json`. Retain that protected keyring with any
 older encrypted configuration or local configuration backup that needs it.

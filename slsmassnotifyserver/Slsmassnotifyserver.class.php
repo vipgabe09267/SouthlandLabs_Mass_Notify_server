@@ -581,6 +581,10 @@ class Slsmassnotifyserver implements \BMO
 					'weather_automation' => 'disable_for_review',
 				],
 			];
+			$workspace = \SLS\MassNotify\AdminWorkspace::backupPreferences();
+			if ($workspace !== null) {
+				$manifest['admin_workspace'] = $workspace;
+			}
 			$this->auditSensitiveExport('native', $backupSettings);
 			$this->updateStatusData([
 				'last_native_backup_at' => gmdate('c'),
@@ -693,8 +697,9 @@ class Slsmassnotifyserver implements \BMO
 			$payload['tones'],
 			$transactionId,
 			$prepared['warnings'],
-            $payload['sms']??null,
-			$payload['operational'] ?? null
+			$payload['sms'] ?? null,
+			$payload['operational'] ?? null,
+			$validatedManifest['admin_workspace'] ?? null
 		);
 		$this->updateStatusData([
 			'last_native_restore_at' => gmdate('c'),
@@ -993,6 +998,8 @@ class Slsmassnotifyserver implements \BMO
 			return;
 		}
 		if ($page === 'index') {
+			// Dedicated-only installations do not participate in the Dashboard.
+			if (!\SLS\MassNotify\AdminWorkspace::dashboardEnabled()) { return; }
 			// Register before Dashboard inserts widgets containing external CDN scripts.
 			$revision = substr(hash_file('sha256', __DIR__ . '/views/dashboard_assets.js'), 0, 16);
 			echo '<script src="modules/slsmassnotifyserver/views/dashboard_assets.js?v=' . $revision . '"></script>';
@@ -1162,6 +1169,8 @@ class Slsmassnotifyserver implements \BMO
 				]);
 			case 'other_settings':
 				return load_view(__DIR__ . '/views/other_settings.php', [
+					'admin_workspace' => $this->adminWorkspaceSettings(),
+					'admin_workspace_result' => $params['admin_workspace_result'] ?? null,
 					'configuration_backup_reminder' => $this->getConfigurationBackupReminder(),
 					'settings' => $pendingSettings ?? $activeSettings,
 					'active_settings' => $activeSettings,
@@ -5798,7 +5807,7 @@ class Slsmassnotifyserver implements \BMO
 
 	public function dashboardService()
 	{
-		if (\SLS\MassNotify\AdminWorkspace::enabled()) { return []; }
+		if (!\SLS\MassNotify\AdminWorkspace::dashboardEnabled()) { return []; }
 		$status = [
 			'title' => _('Mass Notifications Module'),
 			'order' => 4,
@@ -6266,7 +6275,7 @@ class Slsmassnotifyserver implements \BMO
 		}
 		$publicHost = $settings['public_pbx_host'] ?? '';
 		if (!is_string($publicHost) || strlen($publicHost)>253 || !preg_match('/^[A-Za-z0-9.-]*$/D',$publicHost)) {
-			return ['success'=>false,'message'=>_('Review the saved Public PBX Host before exporting the installation profile.')];
+			return ['success'=>false,'message'=>_('Check the Desktop app and API hostname in General Settings before exporting the installation profile.')];
 		}
 		$helper=self::RUNTIME_DIR . '/sls_install_doctor.py';
 		$meta=@lstat($helper);
@@ -12653,7 +12662,7 @@ PY;
 
 	private function refreshDashboardHookIndex()
 	{
-		if (\SLS\MassNotify\AdminWorkspace::enabled()) { return; }
+		if (!\SLS\MassNotify\AdminWorkspace::dashboardEnabled()) { return; }
 		$hooksFile = '/var/www/html/admin/modules/dashboard/classes/DashboardHooks.class.php';
 		if (!is_readable($hooksFile)) {
 			throw new \RuntimeException(_('FreePBX Dashboard hook loader is missing or unreadable.'));
@@ -15968,6 +15977,9 @@ PY;
 			}
 			$seen[$key] = true;
 		}
+		if (array_key_exists('admin_workspace', $manifest)) {
+			$normalized['admin_workspace'] = \SLS\MassNotify\AdminWorkspace::validateBackupPreferences($manifest['admin_workspace']);
+		}
 		return $normalized;
 	}
 
@@ -16311,7 +16323,43 @@ PY;
 		];
 	}
 
-	private function commitNativeRestorePayload($configRaw, $scheduleRaw, $schedulePresent, array $tones, $transactionId, array $warnings, ?array $sms = null, ?array $operational = null)
+	/** Share the page editor's permanent lock and the native restore's service-account ownership. */
+	private function restoreAdminWorkspacePreferences(array $workspace): void
+	{
+		$admin = \SLS\MassNotify\AdminWorkspace::class;
+		$next = $admin::validateBackupPreferences($workspace);
+		$path = $admin::POLICY;
+		$lockPath = $path . '.lock';
+		$failure = _('Cannot restore dedicated page settings. Check admin-workspace.json and its lock.');
+		$initial = $admin::backupPreferences();
+		if ($this->nativeRestoreStagingDir !== null && !@lstat($lockPath)) {
+			// When Backup retains the invoking group, inherit the service group from staging.
+			// Never replace a lock that another writer has already created.
+			$staged = $this->nativeRestoreStagingDir . '/workspace-lock-' . bin2hex(random_bytes(16));
+			$this->writeNativeSnapshotFile($staged, '', 0640);
+			try {
+				if (!@link($staged, $lockPath) && !@lstat($lockPath)) { throw new \RuntimeException($failure); }
+			} finally {
+				if (!@unlink($staged)) { throw new \RuntimeException($failure); }
+			}
+		}
+		$lock = $this->acquireNativeBackupFileLock($lockPath, $failure, 5);
+		try {
+			clearstatcache(true, $path);
+			$current = @lstat($path) ? $admin::backupPreferences() : null;
+			if ($current === null && ($initial !== null || fstat($lock)['size'] !== 0)) {
+				throw new \RuntimeException($failure);
+			}
+			// A restore cannot resume a locally paused page or reuse a stale form revision.
+			if (($current['access'] ?? '') === 'paused') { $next['access'] = 'paused'; }
+			$next['revision'] = bin2hex(random_bytes(16));
+			$this->writePrivateAtomicFile($path, json_encode($next, JSON_THROW_ON_ERROR) . "\n", 1024);
+		} finally {
+			$this->releaseNativeBackupFileLock($lock);
+		}
+	}
+
+	private function commitNativeRestorePayload($configRaw, $scheduleRaw, $schedulePresent, array $tones, $transactionId, array $warnings, ?array $sms = null, ?array $operational = null, ?array $workspace = null)
 	{
 		$this->ensurePluginDataDir();
 		if (is_link(self::PLUGIN_DATA_DIR) || is_link(self::TONES_DIR)) {
@@ -16478,6 +16526,10 @@ PY;
 				$this->nativeRestoreMarkerContents($transactionId, $warnings, 'committed'),
 				32768
 			);
+			// Keep rollback armed through the final atomic write. Older archives leave the page alone.
+			if ($workspace !== null) {
+				$this->restoreAdminWorkspacePreferences($workspace);
+			}
 			$committing = false;
 		} catch (\Throwable $e) {
 			if ($committing && !empty($rollback)) {
@@ -17071,9 +17123,9 @@ PY;
 			}
 		}
 		$this->verifyFrameworkMenuRegistration();
-		$dedicated = \SLS\MassNotify\AdminWorkspace::enabled();
-		$dashboardHooks = $dedicated ? [] : (array)\FreePBX::Dashboard()->getConfig('allhooks');
-		$dashboardFound = $dedicated;
+		$dashboardEnabled = \SLS\MassNotify\AdminWorkspace::dashboardEnabled();
+		$dashboardHooks = $dashboardEnabled ? (array)\FreePBX::Dashboard()->getConfig('allhooks') : [];
+		$dashboardFound = !$dashboardEnabled;
 		foreach ($dashboardHooks as $page) {
 			foreach ((array)($page['entries'] ?? []) as $entry) {
 				if (($entry['rawname'] ?? '') === 'SlsMassNotifyAnnouncement'

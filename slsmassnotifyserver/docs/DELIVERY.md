@@ -309,11 +309,12 @@ Preserve interrupted audit-cleanup evidence for review; see
 ## Hostnames, forwarded ports and media
 
 SLL does not automatically follow DNS or the operating-system hostname.
-Use **General Settings > Phone Delivery > Change advertised address** to set the
-hostname and external desktop/API/image ports, then check local HTTPS, Submit and
-Apply Config. A local probe verifies the local origin, not public DNS/NAT/proxy
-reachability. Certificates, firewall, email domain and desktop connections need
-separate review.
+Use **General Settings → Phones and address → Edit hostname and ports** to set the
+desktop app and API hostname and any forwarded ports. Run **Check local HTTPS**,
+then Submit and Apply Config. The check verifies the desktop API and certificate
+on the local PBX. If a proxy terminates HTTPS, see the [origin mapping](INSTALLER_OPERATIONS.md#read-only-diagnostics)
+and test the public address from a desktop as well. This setting leaves SIP
+registration and email domains unchanged.
 
 The configured image address may include a forwarded port without changing
 Apache listeners, SIP transport or distribution defaults. Phones must reach it

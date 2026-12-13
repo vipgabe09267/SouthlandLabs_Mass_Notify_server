@@ -175,6 +175,29 @@ $safety=LabsSafety::normalize($settings['labs_safety']??[]);
                     finally:
                         context.close()
 
+    def test_html_instead_of_an_acknowledgment_gives_an_actionable_message_and_preserves_warning(self):
+        context = self.browser.new_context()
+        try:
+            page = context.new_page()
+            def intercepted(route):
+                if route.request.method == 'POST':
+                    return route.fulfill(status=200, content_type='text/html',body='<!doctype html><title>Private sign-in screen</title>')
+                route.continue_()
+            page.route('**/config.php*',intercepted)
+            page.goto(self.origin + '/index.php')
+            dialog = page.locator('dialog.sls-beta-notice')
+            dialog.wait_for(state='visible')
+            page.wait_for_function("!document.querySelector('.sls-beta-notice-status').innerText.includes('Preparing')")
+            status = dialog.locator('[role=status]').inner_text()
+            self.assertIn('FreePBX',status)
+            self.assertIn('reload',status.lower())
+            self.assertNotIn('Unexpected token',status)
+            self.assertNotIn('Private sign-in screen',status)
+            self.assertTrue(dialog.locator('button').is_disabled())
+            self.assertEqual((self.root/'settings.json').read_text(),'{}')
+        finally:
+            context.close()
+
     def test_labs_waits_until_beta_is_saved_then_starts_its_own_timer(self):
         context = self.browser.new_context(); page = context.new_page(); errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))

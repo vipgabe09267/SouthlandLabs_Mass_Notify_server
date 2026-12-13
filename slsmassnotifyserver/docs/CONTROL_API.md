@@ -29,8 +29,8 @@ Delivery, incident, configuration, fleet and readiness requests use the module
 backend. Delivery workers run separately from HTTP requests.
 
 Use the advertised public HTTPS origin. A port forward is supported by configuring
-the external Control API port in the setup wizard or **Change advertised address**;
-the normal distribution default is port 443. Configure DNS, TLS certificates and
+the external Control API port in the setup wizard or **Edit hostname and ports**.
+The default is port 443. Configure DNS, TLS certificates and
 router mappings separately. The PBX does not discover a changed public domain.
 
 The central `.config` uses authenticated AES-256-GCM encryption. Its local keyring

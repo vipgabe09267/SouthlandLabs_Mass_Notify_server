@@ -96,24 +96,31 @@ final class SlsAdvertisedAddress
             return ['ok' => false, 'message' => _('The PHP cURL HTTPS probe is unavailable. Check the advertised address from a desktop before applying it.')];
         }
         $fields = self::fields($settings); $host = self::host($fields['host']);
-        $url = self::url('https', $host, $fields['api_port'], '/api/sipnotify/desktop');
-        try { $targets = SlsLocalWebProbe::targets($host); }
+        $path = '/api/sipnotify/desktop';
+        try { $targets = SlsLocalWebProbe::targets($host, null, null, $path); }
         catch (\RuntimeException $error) {
             return ['ok' => false, 'message' => _('Local PBX route authority is unavailable. Use the authenticated root-assisted installation check before checking this advertised address. No HTTPS request was sent without route authority.')];
         }
         $deadline = microtime(true) + 6; $seen = []; $codes = [];
         foreach ($targets as $target) {
+            if (($target['route_authorized'] ?? false) !== true) { continue; }
             $parts = parse_url($target['connect_url']);
             if (($parts['scheme'] ?? '') !== 'https') { continue; }
             $address = trim((string)($parts['host'] ?? ''), '[]'); $port = (int)($parts['port'] ?? 0);
             if (!in_array($address, ['127.0.0.1', '::1'], true) || $port < 1 || $port > 65535) { continue; }
-            $key = $address . ':' . $port;
+            // A root-configured split origin has its own TLS name and listener.
+            // The public hostname and port in the client URLs stay unchanged.
+            $name = $target['host'];
+            $mapped = $name !== $host;
+            $tlsPort = $mapped ? $port : $fields['api_port'];
+            $url = self::url('https', $name, $tlsPort, $path);
+            $key = $name . '@' . $address . ':' . $port;
             if (isset($seen[$key])) { continue; }
             $seen[$key] = true; $remaining = (int)(($deadline - microtime(true)) * 1000);
             if ($remaining < 100) { break; }
             $body = ''; $curl = curl_init($url);
             if ($curl === false) { $codes[] = -1; continue; }
-            $configured = curl_setopt_array($curl, [CURLOPT_CONNECT_TO => [$host . ':' . $fields['api_port'] . ':' . ($address === '::1' ? '[::1]' : $address) . ':' . $port],
+            $configured = curl_setopt_array($curl, [CURLOPT_CONNECT_TO => [$name . ':' . $tlsPort . ':' . ($address === '::1' ? '[::1]' : $address) . ':' . $port],
                 CURLOPT_PROTOCOLS => CURLPROTO_HTTPS, CURLOPT_NOPROXY => '*', CURLOPT_PROXY => '', CURLOPT_FOLLOWLOCATION => false, CURLOPT_MAXREDIRS => 0,
                 CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2,
                 CURLOPT_SSLVERSION => CURL_SSLVERSION_TLSv1_2,
@@ -134,11 +141,13 @@ final class SlsAdvertisedAddress
                 $leaf = is_array($certificate) ? ($certificate[0]['Cert'] ?? '') : '';
                 $details = is_string($leaf) && $leaf !== '' && strlen($leaf) <= 65536 ? @openssl_x509_parse($leaf) : false;
                 return ['ok' => true, 'certificate_expires_at' => is_array($details) && is_int($details['validTo_time_t'] ?? null) ? $details['validTo_time_t'] : null,
-                    'message' => _('The local PBX presents a trusted certificate for this hostname and serves the desktop API. Check the advertised port from a desktop to verify external routing.')];
+                    'message' => $mapped
+                        ? _('The configured local HTTPS origin serves the desktop API with a trusted certificate. Test the public hostname and port from a desktop to verify the proxy.')
+                        : _('The local PBX presents a trusted certificate for this hostname and serves the desktop API. Check the advertised port from a desktop to verify external routing.')];
             }
         }
         return ['ok' => false, 'message' => in_array(60, $codes, true)
-            ? _('The local PBX certificate is not trusted for this hostname. Check its certificate before applying. A separate HTTPS proxy may require testing from a desktop instead.')
+            ? _('The certificate for the local HTTPS origin did not verify. Check the certificate on the PBX. If you use a proxy, also test the public address from a desktop.')
             : _('The local HTTPS origin could not confirm this desktop API address. Check the PBX HTTPS listener and certificate, or test from a desktop if an external proxy terminates HTTPS.')];
     }
 }

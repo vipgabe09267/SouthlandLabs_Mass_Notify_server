@@ -55,7 +55,14 @@ def release(directory):
     if signing is not None and (not isinstance(signing,dict) or type(signing.get('expires_at')) is not int or type(signing.get('issued_at')) is not int or not signing['issued_at']<=int(time.time())+300<signing['expires_at']):
         raise ValueError('Offline signed release metadata is expired or invalid')
     for filename,field,bound in (('install_release.sh','installer_sha256',2097152),(manifest['package'],'package_sha256',54525952)):
-        if hashlib.sha256(read(directory/filename,bound)).hexdigest()!=manifest.get(field): raise ValueError('Offline artifact differs from its publisher signature: '+filename)
+        artifact=read(directory/filename,bound)
+        if hashlib.sha256(artifact).hexdigest()!=manifest.get(field): raise ValueError('Offline artifact differs from its publisher signature: '+filename)
+        if filename=='install_release.sh':
+            view=directory/'sll-admin.html'
+            if view.exists() or view.is_symlink():
+                expected=re.findall(rb'^ADMIN_UI_SHA256="([0-9a-f]{64})"$',artifact,re.M)
+                if expected!=[hashlib.sha256(read(view,14336)).hexdigest().encode()]:
+                    raise ValueError('Offline administration page differs from the signed installer')
     return manifest
 
 
@@ -212,6 +219,8 @@ def installer_environment(directory):
             'SLS_MASS_NOTIFY_MANIFEST_SIGNATURE':str(directory/'release-manifest.sig'),
             'SLS_MASS_NOTIFY_UPSTREAM_PACKAGES':str(directory/'upstream'),
             'SLS_MASS_NOTIFY_OFFLINE_ASSETS':str(directory/'assets')}
+    if (directory/'sll-admin.html').is_file():
+        values['SLS_MASS_NOTIFY_ADMIN_UI_ASSET']=str(directory/'sll-admin.html')
     if (directory/'previous').exists():
         previous=release(directory/'previous')
         values.update({'SLS_MASS_NOTIFY_PREVIOUS_TGZ':str(directory/'previous'/previous['package']),

@@ -6,6 +6,22 @@ $heroImage = is_string($hero_image ?? null) ? $hero_image : '';
 <style>
 /* FreePBX's table layout otherwise grows to a child table's minimum width. */
 #page_body { display:block; }
+.sll-workspace .sls-hero { display:none; }
+.sll-workspace #page_body { padding-top:12px; }
+.sll-workspace #page_body h1 { color:#183e39; font-size:25px; line-height:1.3; }
+.sll-workspace #page_body h1 > .fa { color:#0c6758; font-size:.85em; }
+.sll-workspace .sls-settings-intro { display:none; }
+.sll-workspace #sls-settings-navigation { gap:4px; padding:6px; border-color:#dce7e3; background:#f6f9f8; }
+.sll-workspace #sls-settings-navigation button { min-height:44px; padding:8px 10px; }
+.sll-workspace #sls-settings-navigation button[aria-selected=true] { background:#dcf6ed; border-color:#b5decf; color:#075947; }
+.sll-workspace #sls-general-settings .sls-settings-heading { color:#183e39; font-size:20px; font-weight:600; }
+.sll-workspace #sls-general-settings .sls-settings-heading > .fa { color:#0c6758; }
+.sll-workspace #sls-settings-administration .btn-primary { background:#0c6758; border-color:#0c6758; color:white; }
+.sll-workspace #sls-settings-administration .btn-primary:hover { background:#0a5448; }
+@media(max-width:600px) {
+    .sll-workspace #sls-settings-navigation button { padding:7px 6px; gap:5px; }
+    .sll-workspace #sls-general-settings .sls-settings-section { padding-inline:12px; }
+}
 .sls-hero { display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 13px;margin-bottom:16px;border:1px solid var(--sls-border,#dfe5ec);border-radius:8px;background:var(--sls-surface,#fff);color:var(--sls-text,#263246);box-shadow:0 1px 4px rgba(15,23,42,.05); }
 @media(max-width:767px) { .sls-hero { flex-direction:column;align-items:stretch; } .sls-hero > div { justify-content:flex-start !important; } }
 </style>

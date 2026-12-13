@@ -235,6 +235,28 @@ if(isset($_GET['settings'])){
     $has_pending_changes = $fixture->pending !== null;
     $desktop_clients = $settings['desktop_clients'];
  }
+ if(isset($_GET['workspace'])){
+    require_once MODULE.'/AdminWorkspace.php';
+    $settings['public_pbx_host']='delivery.example.test';
+    $package_version='0.2.3-beta';
+    $admin_workspace=\SLS\MassNotify\AdminWorkspace::status();
+    $admin_workspace['mode']='both';
+    $admin_workspace['state']='available';
+    $admin_workspace+=['start'=>'general','access'=>'open','revision'=>'0'];
+    $admin_workspace['can_manage']=true;
+    $admin_workspace['framework']='17.0.35';
+    $admin_workspace['dashboard']='17.0.5';
+    if($_GET['workspace']==='freepbx'){
+        $admin_workspace['mode']='freepbx';
+        $admin_workspace['state']='not_installed';
+    } elseif($_GET['workspace']==='paused'){
+        $admin_workspace['mode']='dedicated';
+        $admin_workspace['state']=$admin_workspace['access']='paused';
+        $admin_workspace['framework']='17.0.36';
+    } elseif($_GET['workspace']==='readonly'){
+        $admin_workspace['can_manage']=false;
+    }
+ }
  include MODULE.'/views/other_settings.php';
 }else{
  $settings=['desktop_minimum_version'=>$minimum];
@@ -716,6 +738,195 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         finally:
             page.close()
 
+    def test_optional_shell_keeps_sign_in_and_uses_native_sign_out_for_sll_only(self):
+        page=self.context.new_page()
+        page.set_default_timeout(4000)
+        errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        decisions=[]
+        page.on('dialog',lambda dialog:dialog.accept() if decisions and decisions.pop(0) else dialog.dismiss())
+        view=(ROOT/'tools/sll-admin.html').read_text()
+        view=view.replace('@@NONCE@@','fixture').replace('@@LABEL@@','Locations and audiences')
+        view=view.replace('@@SECTIONS@@','<a href="/sll-admin" aria-current="page">General settings</a>')
+        def ui(route):
+            route.fulfill(status=200,content_type='text/html',body=view.replace('@@URL@@','/admin/config.php?display='+display))
+        def panel(route):
+            route.fulfill(status=200,content_type='text/html',body=
+                '<nav class="freepbx-navbar"><button id="user_logout" onclick="document.title=\'signed out\'">Logout</button></nav>'
+                '<div id="fpbxsearch">Search</div><div id="footer">Footer</div>'+content)
+        page.route(self.browser_url+'/sll-admin',ui)
+        page.route(self.browser_url+'/admin/config.php?*',panel)
+        try:
+            for display,content,active in [
+                ('slsmassnotifyserver_other','<form id="loginform"></form>',False),
+                ('index','<div class="sls-hero"></div>',False),
+                ('slsmassnotifyserver_operators','<main id="sls-operator-access"></main>',True),
+                ('slsmassnotifyserver_enterprise','<main id="sls-enterprise"></main>',True),
+                ('slsmassnotifyserver_enterprise','<main id="sls-enterprise-locked"></main>',True),
+                ('slsmassnotifyserver_enterprise','<main id="sls-enterprise-lite"></main>',True),
+                ('slsmassnotifyserver_other','<main class="sls-hero"></main>',True),
+            ]:
+                page.goto(self.browser_url+'/sll-admin')
+                frame=page.frame_locator('#sll-admin-panel')
+                self.assertEqual(frame.locator('.freepbx-navbar').is_hidden(),active)
+                self.assertEqual(frame.locator('#fpbxsearch').is_hidden(),active)
+                self.assertEqual(page.locator('#sll-sign-out').is_visible(),active)
+                if not active:
+                    continue
+                for width in (1440,768,390,320):
+                    page.set_viewport_size(dict(width=width,height=880))
+                    self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'),width)
+                    self.assertTrue(page.locator('header').evaluate('n=>n.scrollWidth<=n.clientWidth'),width)
+                    self.assertTrue(page.locator('.brand img').is_visible(),width)
+                    self.assertEqual(page.locator('.brand img').get_attribute('src'),page.locator('link[rel=icon]').get_attribute('href'))
+                sign_out=page.get_by_role('button',name='Sign out of FreePBX')
+                decisions.extend([False,True])
+                sign_out.click()
+                self.assertNotEqual(page.frames[1].title(),'signed out')
+                sign_out.click()
+                self.assertEqual(page.frames[1].title(),'signed out',display)
+                self.assertFalse(decisions)
+            self.assertFalse(errors,errors)
+        finally:
+            page.close()
+
+    def test_optional_announcements_restores_compose_once_after_freepbx_sign_in(self):
+        page = self.context.new_page()
+        page.set_default_timeout(5000)
+        view = (ROOT/'tools/sll-admin.html').read_text()
+        view = view.replace('@@NONCE@@','fixture').replace('@@LABEL@@','Announcements')
+        view = view.replace('@@SECTIONS@@','<a href="/sll-admin" aria-current="page">Announcements</a>')
+        log = '/admin/config.php?display=slsmassnotifyserver'
+        composer = log+'&view=compose'
+        requests = []
+        def panel(route):
+            requests.append(route.request.url.removeprefix(self.browser_url))
+            if len(requests) == 1:
+                body = f'<form id="loginform"><a href="{log}">Sign in</a></form>'
+            elif requests[-1] == composer:
+                body = '<main class="sls-hero">Compose</main>'
+            else:
+                body = '<main class="sls-hero">Notification Logs</main>'
+            route.fulfill(status=200,content_type='text/html',body=body)
+        page.route(self.browser_url+'/sll-admin', lambda route: route.fulfill(status=200,
+            content_type='text/html',body=view.replace('@@URL@@',composer.replace('&','&amp;'))))
+        page.route(self.browser_url+'/admin/config.php?*',panel)
+        try:
+            page.goto(self.browser_url+'/sll-admin')
+            frame = page.frame_locator('#sll-admin-panel')
+            frame.get_by_text('Sign in').click()
+            frame.get_by_text('Compose', exact=True).wait_for()
+            self.assertEqual(requests,[composer,log,composer])
+            page.frames[1].goto(self.browser_url+log)
+            self.assertEqual(frame.locator('main').inner_text(),'Notification Logs')
+            self.assertEqual(requests,[composer,log,composer,log])
+        finally:
+            page.close()
+
+    def test_help_wraps_the_full_signed_build_digest_on_phones(self):
+        page=self.context.new_page()
+        try:
+            page.goto(self.browser_url+'/diagnostics.php')
+            page.locator('.sls-help-page h2').first.evaluate(
+                """node=>{const line=document.createElement('p');line.className='help-block';
+                line.textContent='Signed build: 0.2.3-beta · '+'d'.repeat(64);node.after(line);}""")
+            for width in (390,320):
+                page.set_viewport_size(dict(width=width,height=900))
+                self.assertTrue(page.locator('.sls-help-page h2 + p').first.evaluate('n=>n.scrollWidth<=n.clientWidth+1'),width)
+        finally:
+            page.close()
+
+    def test_check_admin_page_verifies_current_https_site_and_pause_without_saving(self):
+        page=self.context.new_page()
+        page.set_default_timeout(4000)
+        errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        calls=[]
+        replies=[(200,'ready'),(200,''),(403,''),(403,'paused'),(200,'ready'),(502,'')]
+        def probe(route):
+            calls.append((route.request.method,route.request.url))
+            status,marker=replies.pop(0)
+            route.fulfill(status=status,headers={'X-SLL-Admin':marker},body='')
+        page.route(self.browser_url+'/sll-admin',probe)
+        try:
+            for mode,expected in [
+                ('both',['Page reachable','Could not verify','Could not verify']),
+                ('paused',['Pause confirmed','Could not verify','Could not verify']),
+                ('freepbx',[]),
+            ]:
+                page.goto(self.browser_url+'/diagnostics.php?settings=1&workspace='+mode+'#settings-administration')
+                button=page.locator('#sls-admin-check')
+                self.assertEqual(button.count(),int(bool(expected)))
+                for text in expected:
+                    with page.expect_response(self.browser_url+'/sll-admin'):
+                        button.click()
+                    page.wait_for_function("() => !document.getElementById('sls-admin-check').disabled")
+                    status=page.locator('#sls-admin-check-result')
+                    self.assertEqual(status.get_attribute('role'),'status')
+                    self.assertIn(text,status.inner_text())
+                    self.assertNotEqual(page.locator('#sls-general-settings').get_attribute('data-save-state'),'unsaved')
+            self.assertEqual(calls,[('HEAD',self.browser_url+'/sll-admin')]*6)
+            self.assertFalse(errors,errors)
+        finally:
+            page.close()
+
+    def test_administration_modes_addresses_and_independent_save(self):
+        page=self.context.new_page()
+        errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        page.set_default_timeout(4000)
+        url=self.browser_url+'/diagnostics.php?settings=1&workspace='
+        try:
+            page.goto(url+'both')
+            self.assertEqual(page.locator('label[for="sls-advertised-host"]').inner_text().strip(),'Desktop app and API hostname')
+            self.assertIn('SIP registration',page.locator('#sls-settings-phones').inner_text())
+            self.assertEqual(page.locator('#sls-advertised-host').input_value(),'delivery.example.test')
+            self.assertIn(self.browser_url,page.locator('#sls-settings-phones [data-admin-origin]').inner_text())
+            page.locator('#sls-settings-phones a[href="#settings-administration"]').click()
+            panel=page.locator('#sls-settings-administration')
+            panel.wait_for(state='visible')
+            self.assertEqual(page.locator('#sls-settings-tab-administration').get_attribute('aria-selected'),'true')
+            self.assertTrue(page.locator('#sls-other-settings-form').is_hidden())
+            self.assertIn('Both',panel.inner_text())
+            self.assertNotIn('delivery.example.test',panel.inner_text())
+            self.assertIn(self.browser_url+'/sll-admin',panel.inner_text())
+            self.assertEqual(panel.locator('a[href="/sll-admin"]').get_attribute('target'),'_blank')
+            panel.locator('details').evaluate('(node)=>{node.open=true}')
+            for mode in ['both','dedicated','freepbx']:
+                panel.locator('#sls-admin-install-mode').select_option(mode)
+                self.assertIn('--upgrade --admin-ui '+mode,panel.locator('#sls-admin-command').inner_text())
+            for width in [1280,768,390,320]:
+                page.set_viewport_size(dict(width=width,height=900))
+                self.assertTrue(panel.evaluate('(n)=>n.scrollWidth<=n.clientWidth+1'),width)
+                self.assertTrue(page.locator('#sls-settings-navigation').evaluate('(n)=>n.scrollWidth<=n.clientWidth+1'),width)
+                if os.environ.get('SLS_REVIEW_SCREENSHOTS')=='1':
+                    print('SLS_UI_SCREENSHOT '+json.dumps({'name':'administration-'+str(width),'data':base64.b64encode(panel.screenshot()).decode()}),flush=True)
+            page.locator('#sls-settings-tab-administration').press('ArrowRight')
+            self.assertTrue(page.locator('#sls-settings-channels').is_visible())
+            page.locator('#sls-settings-tab-channels').press('ArrowLeft')
+            self.assertTrue(panel.is_visible())
+            panel.locator('[name="workspace_start"]').select_option('logs')
+            panel.locator('[name="workspace_access"]').select_option('paused')
+            self.assertNotEqual(page.locator('#sls-general-settings').get_attribute('data-save-state'),'unsaved')
+            with page.expect_navigation():
+                panel.locator('button[type="submit"]').click()
+            submitted=json.loads((self.root/'general-post.json').read_text())
+            self.assertEqual(submitted,dict(slsmassnotifyserver_action='manage_admin_workspace',
+                slsmassnotifyserver_csrf='fixture-csrf',workspace_access='paused',workspace_start='logs',workspace_revision='0'))
+            for mode in ['freepbx','paused','readonly']:
+                page.goto(url+mode+'#settings-administration')
+                panel.wait_for(state='visible')
+                self.assertEqual(panel.locator('a[href="/sll-admin"]').count(),int(mode=='readonly'))
+                self.assertEqual(panel.locator('button[type="submit"]').count(),int(mode=='paused'))
+                if mode=='paused':
+                    self.assertIn('Paused',panel.inner_text())
+                    self.assertTrue(panel.locator('#sls-admin-install-mode option[value="both"]').is_disabled())
+                if mode=='freepbx':
+                    self.assertIn('Not installed',panel.inner_text())
+            self.assertFalse(errors,errors)
+        finally:
+            page.close()
+
     def test_health_and_update_controls(self):
         page=self.context.new_page();errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
         prompts=[];dialog_decisions=[]
@@ -1025,6 +1236,13 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                           'expires_at':'2099-02-01T08:05:00Z',
                           'message':'Awaiting approval from two distinct authorized people. No delivery has started.'}
         page.route(preview_url,lambda route:preview_requests.append(route))
+        # A disabled button can paint before Playwright delivers the network callback.
+        def next_request():
+            deadline=time.monotonic()+4
+            while not preview_requests and time.monotonic()<deadline:
+                page.wait_for_timeout(15)
+            self.assertEqual(len(preview_requests),1)
+            return preview_requests.pop()
         try:
             page.get_by_label('Title',exact=True).fill('Private fixture')
             message=page.locator('#ops-compose [name="message"]')
@@ -1034,8 +1252,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             review_button=page.get_by_role('button',name='Review recipients')
             review_button.click()
             message.fill('Revised wording')
-            self.assertEqual(len(preview_requests),1)
-            preview_requests.pop().fulfill(json=preview_receipt)
+            next_request().fulfill(json=preview_receipt)
             expect(review_button).to_be_enabled()
             expect(message).to_be_focused()
             with self.subTest(flow='obsolete preview cannot enable submission'):
@@ -1045,8 +1262,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             page.keyboard.press('Enter')
             expect(review_button).to_be_disabled()
             page.keyboard.press('Enter')
-            self.assertEqual(len(preview_requests),1)
-            preview_requests.pop().fulfill(json=preview_receipt)
+            next_request().fulfill(json=preview_receipt)
             page.locator('#ops-preview').filter(has_text='Revised wording').wait_for()
             with self.subTest(flow='keyboard focus stays on Review'):
                 expect(review_button).to_be_focused(timeout=1000)
@@ -1057,7 +1273,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             review_button.click()
             expect(review_button).to_be_disabled()
             message.focus()
-            preview_requests.pop().fulfill(json=preview_receipt)
+            next_request().fulfill(json=preview_receipt)
             expect(review_button).to_be_enabled()
             expect(message).to_be_focused()
             # The fixture intercepts every submit before it can reach PHP.
@@ -1073,11 +1289,11 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                     message.fill(original)
                     review_button.click()
                     expect(review_button).to_be_disabled()
-                    preview_requests.pop().fulfill(json=preview_receipt)
+                    next_request().fulfill(json=preview_receipt)
                     expect(submit_button).to_be_enabled()
                     submit_button.click()
                     expect(submit_button).to_be_disabled()
-                    pending=preview_requests.pop()
+                    pending=next_request()
                     post=parse_qs(pending.request.post_data)
                     self.assertEqual(post['slsmassnotifyserver_action'],[action])
                     self.assertEqual(json.loads(post['payload'][0])['message'],original)
@@ -1094,7 +1310,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                     expect(status).to_contain_text('edited draft')
                     review_button.click()
                     expect(review_button).to_be_disabled()
-                    revised=preview_requests.pop()
+                    revised=next_request()
                     self.assertEqual(json.loads(parse_qs(revised.request.post_data)['payload'][0])['message'],'Next '+mode+' draft')
                     revised.fulfill(json=preview_receipt)
                     expect(submit_button).to_be_enabled()
@@ -1104,13 +1320,13 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                 with self.subTest(send_response=kind):
                     review_button.click()
                     expect(review_button).to_be_disabled()
-                    pending=preview_requests.pop()
+                    pending=next_request()
                     self.assertEqual(parse_qs(pending.request.post_data)['slsmassnotifyserver_action'],['preview'])
                     pending.fulfill(json=preview_receipt)
                     expect(submit_button).to_be_enabled()
                     submit_button.click()
                     expect(submit_button).to_be_disabled()
-                    pending=preview_requests.pop()
+                    pending=next_request()
                     self.assertEqual(parse_qs(pending.request.post_data)['slsmassnotifyserver_action'],['send'])
                     if kind=='known rejection':
                         pending.fulfill(status=422,json={'success':False,'delivery_started':False,

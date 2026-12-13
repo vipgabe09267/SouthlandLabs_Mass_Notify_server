@@ -124,8 +124,21 @@ def completion_record(directory, nonce):
 def complete(directory, nonce, status):
     try: return completion_record(directory, nonce)
     except FileNotFoundError: pass
-    write_record(directory, 'completed.json', {'schema':1,'magic':'sls-native-completion-v1',
-        'nonce':nonce,'status':status,'pid':os.getpid()})
+    # The waiter may have to retire the supervisor during publication.
+    # Never expose a short write as a completed command. Each root writer
+    # stages separately, and RENAME_NOREPLACE preserves the first result.
+    import ctypes, errno
+    scope = scope_record(directory, nonce)
+    pid = os.getpid()
+    if pid == scope['waiter_pid']: temporary = 'pending.waiter'
+    elif pid == scope['supervisor_pid']: temporary = 'pending.supervisor'
+    else: raise ValueError('Unrecognized native completion writer')
+    write_record(directory, temporary, {'schema':1,'magic':'sls-native-completion-v1',
+        'nonce':nonce,'status':status,'pid':pid})
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(directory, temporary.encode(), directory, b'completed.json', 1):
+        error = ctypes.get_errno()
+        if error != errno.EEXIST: raise OSError(error, 'Native completion publication failed')
     return completion_record(directory, nonce)
 
 try:
@@ -258,8 +271,21 @@ def completion_record(directory, nonce):
 def complete(directory, nonce, status):
     try: return completion_record(directory, nonce)
     except FileNotFoundError: pass
-    write_record(directory, 'completed.json', {'schema':1,'magic':'sls-native-completion-v1',
-        'nonce':nonce,'status':status,'pid':os.getpid()})
+    # The waiter may have to retire the supervisor during publication.
+    # Never expose a short write as a completed command. Each root writer
+    # stages separately, and RENAME_NOREPLACE preserves the first result.
+    import ctypes, errno
+    scope = scope_record(directory, nonce)
+    pid = os.getpid()
+    if pid == scope['waiter_pid']: temporary = 'pending.waiter'
+    elif pid == scope['supervisor_pid']: temporary = 'pending.supervisor'
+    else: raise ValueError('Unrecognized native completion writer')
+    write_record(directory, temporary, {'schema':1,'magic':'sls-native-completion-v1',
+        'nonce':nonce,'status':status,'pid':pid})
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(directory, temporary.encode(), directory, b'completed.json', 1):
+        error = ctypes.get_errno()
+        if error != errno.EEXIST: raise OSError(error, 'Native completion publication failed')
     return completion_record(directory, nonce)
 
 
@@ -674,7 +700,8 @@ run_without_uninstall_worker_descriptors() (
         # Semantic completion, not an intermediate waiter's exit, governs
         # progress. A dead root waiter must not start rollback prematurely.
         status="$completed_status"
-        rm -f -- "$native_completion_directory/completed.json" "$native_completion_directory/scope.json" "$native_completion_directory/cancel.json"
+        rm -f -- "$native_completion_directory/completed.json" "$native_completion_directory/scope.json" "$native_completion_directory/cancel.json" \
+          "$native_completion_directory/pending.supervisor" "$native_completion_directory/pending.waiter"
         rmdir -- "$native_completion_directory" 2>/dev/null || true
         break
       fi
@@ -2036,7 +2063,7 @@ import stat
 import sys
 
 path, kind, action, approved_helper = sys.argv[1:]
-if kind not in ('apache-enabled', 'apache-available', 'logrotate') or action not in ('check', 'remove'):
+if kind not in ('apache-enabled', 'apache-available', 'logrotate', 'admin-ui') or action not in ('check', 'remove'):
     raise SystemExit('Unknown managed root-file type')
 
 def protected_read(name, maximum):
@@ -2103,16 +2130,27 @@ try:
                 raise RuntimeError('managed root file changed during inspection')
         finally:
             os.close(descriptor)
-        if kind == 'apache-available':
+        if kind in ('apache-available', 'admin-ui'):
             tree = ast.parse(protected_read(approved_helper, 2 * 1024 * 1024), filename=approved_helper)
-            expected = None
+            literals = {}
             for node in tree.body:
                 if isinstance(node, (ast.Assign, ast.AnnAssign)):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                    if any(isinstance(target, ast.Name) and target.id == 'APACHE' for target in targets):
-                        expected = ast.literal_eval(node.value).encode()
-                        break
-            if expected is None or body != expected:
+                    for target in targets:
+                        if isinstance(target, ast.Name) and target.id in ('APACHE', 'ADMIN_ALIAS', 'BOTH_MARKER', 'ADMIN_UI_SHA256'):
+                            literals[target.id] = ast.literal_eval(node.value).encode()
+        if kind == 'admin-ui':
+            if (stat.S_IMODE(before.st_mode) != 0o644
+                    or __import__('hashlib').sha256(body).hexdigest().encode() != literals.get('ADMIN_UI_SHA256')):
+                raise RuntimeError('Optional administration page differs from its authenticated release')
+        elif kind == 'apache-available':
+            # Older signed helpers predate the alias or the combined mode.
+            templates = [literals['APACHE']]
+            if 'ADMIN_ALIAS' in literals:
+                templates.append(literals['APACHE'] + literals['ADMIN_ALIAS'])
+                if 'BOTH_MARKER' in literals:
+                    templates.append(templates[-1] + literals['BOTH_MARKER'])
+            if body not in templates:
                 raise RuntimeError('Apache configuration differs from the authenticated SLL template')
         else:
             match = __import__('re').fullmatch(
@@ -2146,9 +2184,11 @@ disable_apache_conf() {
   remove_managed_root_file /etc/logrotate.d/sls-mass-notify logrotate check
   remove_managed_root_file /etc/apache2/conf-enabled/sls-mass-notify.conf apache-enabled check
   remove_managed_root_file /etc/apache2/conf-available/sls-mass-notify.conf apache-available check
+  remove_managed_root_file /etc/sls-mass-notify/admin-ui.html admin-ui check
   remove_managed_root_file /etc/logrotate.d/sls-mass-notify logrotate
   remove_managed_root_file /etc/apache2/conf-enabled/sls-mass-notify.conf apache-enabled
   remove_managed_root_file /etc/apache2/conf-available/sls-mass-notify.conf apache-available
+  remove_managed_root_file /etc/sls-mass-notify/admin-ui.html admin-ui
   rm -f /var/lib/apache2/conf/enabled_by_admin/sls-mass-notify
   rm -f /var/lib/apache2/conf/disabled_by_admin/sls-mass-notify
   /usr/bin/systemctl reload apache2 >/dev/null 2>&1 || log "Apache configuration was removed, but Apache reload failed. Reload Apache after reviewing its configuration."
@@ -2167,6 +2207,7 @@ preflight_uninstall_integrations() {
   remove_managed_root_file /etc/logrotate.d/sls-mass-notify logrotate check
   remove_managed_root_file /etc/apache2/conf-enabled/sls-mass-notify.conf apache-enabled check
   remove_managed_root_file /etc/apache2/conf-available/sls-mass-notify.conf apache-available check
+  remove_managed_root_file /etc/sls-mass-notify/admin-ui.html admin-ui check
 }
 
 remove_freepbx_manager_users() {

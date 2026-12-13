@@ -397,6 +397,12 @@ bootstrap_main 0.1.9-beta --lite --inspect
             env={**os.environ, 'MARKER': str(marker)}, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(marker.read_text().splitlines(), ['--lite', '--inspect'])
+        for mode in ('freepbx', 'dedicated', 'both'):
+            selecting = command.replace('--lite --inspect', '--standard --admin-ui ' + mode)
+            result = subprocess.run(['bash', '-c', selecting, 'fixture', str(fixture)],
+                env={**os.environ, 'MARKER': str(marker)}, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(marker.read_text().splitlines(), ['--standard', '--admin-ui', mode])
         transaction='/var/lib/sls-mass-notify-installer/transaction-'+'a'*24
         evidence='/root/pre upgrade/phone-admission.json'
         recovering=command.replace('bootstrap_main 0.1.9-beta --lite --inspect',

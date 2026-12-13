@@ -4,11 +4,38 @@ The published release is **0.2.2-beta**. Choose the fresh installation or upgrad
 
 ## Administration in the 0.2.3-beta candidate
 
-On a fresh install or upgrade, the interactive installer offers **FreePBX** or **dedicated SLL administration**. If you choose the FreePBX menu on a newer, untested module pair, the installer lets you choose the dedicated page in the same session or open Module Admin to review updates. For an unattended candidate install, pass `--admin-ui freepbx` or `--admin-ui dedicated` after any deployment profile. Unattended upgrades preserve the installed choice. An existing installation without a selection uses FreePBX.
+Choose an interface during installation or upgrade. For an unattended install, put the option after any deployment profile. Unattended upgrades keep the previous selection, including dedicated-only installations. Older installations with no selection use FreePBX.
 
-The native UI requires Framework **17.0.35** and Dashboard **17.0.5**. Both modes require Framework **17.0.35 or newer on the 17 series**, Core 17.0.19 or newer, Dashboard 17.0.5 or newer, Backup 17.0.13 or newer and Recordings 17.0.6 or newer. Review a needed native update in **Admin → Module Admin** and preserve site-specific overlays. When a newer module pair meets the common requirements, choose dedicated administration to use the SLL settings independently of Dashboard widgets.
+| Installer choice | What you get | Command option |
+| --- | --- | --- |
+| FreePBX | Native SLL pages and the Announcements widget on the FreePBX home page | `--admin-ui freepbx` |
+| Dedicated | SLL settings and announcements at `/sll-admin` with the FreePBX Dashboard widget hidden | `--admin-ui dedicated` |
+| Both | FreePBX with the Announcements widget in its saved position, plus `/sll-admin` | `--admin-ui both` |
 
-Dedicated mode opens at `https://<PBX-address>[:port]/sll-admin` on the existing admin listener. It requires a qualified HTTPS virtual host and FreePBX database or User Manager sign-in. Each section uses its native FreePBX authorization, SLL role and form security token. On a phone, use **Sections** to switch pages. Keyboard users can skip directly to the selected page. **Open this section in FreePBX** supports sites that require top-level sign-in or disallow embedded admin pages. Operator accounts continue to use `/mass-notify/`.
+To restore the home page widget on a dedicated installation, select **Both** during an upgrade. The two interfaces share the same settings and history.
+
+**FreePBX** and **Both** require Framework **17.0.35** with Dashboard **17.0.5**. All choices require Framework 17.0.35 or newer on the 17 series, Core 17.0.19 or newer, Dashboard 17.0.5 or newer, Backup 17.0.13 or newer and Recordings 17.0.6 or newer. If a newer pair meets the common requirements, use **Dedicated**. The installer also offers directions to review updates in **Admin → Module Admin**. Preserve site-specific overlays.
+
+The separate page in **Dedicated** and **Both** opens at `https://<PBX-address>[:port]/sll-admin` on the existing admin listener. It requires a qualified HTTPS virtual host and FreePBX database or User Manager sign-in. Each section uses its native FreePBX authorization, SLL role and form security token. On a phone, use **Sections** to switch pages. Keyboard users can skip directly to the selected page. The **FreePBX** link in the header supports sites that require top-level sign-in or disallow embedded admin pages. Operator accounts continue to use `/mass-notify/`.
+
+### Manage the dedicated page
+
+Open **Mass Notify → General Settings → Administration** in any mode to see which interface is installed and check Dashboard compatibility. Bookmark `/admin/config.php?display=slsmassnotifyserver_other#settings-administration` on your FreePBX HTTPS site so you can resume access if the dedicated page is paused.
+
+1. Choose **Check page** to verify the page or its paused state through the current HTTPS site. Then choose **Open /sll-admin**. Use **Manage page** to return to Administration. **Sign out** calls the FreePBX logout control for this browser. On a phone, use the exit icon. If you use an additional sign-in service, follow its sign-out procedure as well.
+2. A full FreePBX administrator can select a start page and change **Page access**. Select **Save page settings**. Other General Settings stay unchanged. Direct section links still open the requested section with the usual permissions.
+3. **Pause access** stops new visits, including bookmarked section links. Existing FreePBX sessions stay signed in. Use the direct FreePBX link above to select **Allow FreePBX sign-in** and save. To revoke a person's access, change their FreePBX permissions and SLL role.
+4. Expand **Change installation mode** to preview the upgrade command and its effect. Only running the signed installer as root changes Apache or the Dashboard integration. Use a verified bootstrap for the selected published version. The development build requires a private signed installer until publication.
+
+The default archive excludes the optional HTML page. With Dedicated or Both, the installer reuses the exact matching installed page or downloads `sll-admin.html` from the same release. Offline, keep that file beside the TGZ or point `SLS_MASS_NOTIFY_ADMIN_UI_ASSET` at the matching file. The publisher-signed installer and module pin its hash. A missing or mismatched view stops installation before activation. FreePBX-only installs skip this download. A switch back to FreePBX removes the managed route and verified page. Page preferences are retained for a later reinstall.
+
+### Hostnames and backups
+
+Use the same HTTPS site and port for FreePBX and `/sll-admin`. Under **General Settings → Phones and address**, choose **Edit hostname and ports**. Enter the HTTPS hostname your desktop app uses, without the scheme or a path. Check the preview, then submit and apply the settings. The browser address never overwrites this value.
+
+For example, if the desktop app connects to `https://fpbx.example.org` and phones register at `pbx.example.org`, enter `fpbx.example.org`. SLL uses that host for desktop connections, API links and phone images. SIP registration, DNS and certificates are managed separately.
+
+[FreePBX Backup](docs/RECOVERY.md) saves the dedicated page preferences. Restore keeps the installation mode on the destination PBX and leaves a paused page closed. The configuration-only export leaves these page preferences out.
 
 ## Requirements
 
@@ -275,6 +302,8 @@ The supported legacy Piper compatibility layout contains only `venv/bin/piper ->
 The historical uppercase V0.1.9-beta release was withdrawn. Its H hashes and bounded historical test results remain in the [qualification matrix](docs/QUALIFICATION_MATRIX.md) for evidence identification. The immutable `V0.1.9-beta` tag is retired. The published correction retains software version 0.1.9-beta, immutable reserved tag `release-0.1.9-beta`, with separately qualified signed assets.
 
 Keep all recovery paths printed by a failed installer. Static recovery preserves the original snapshot and does not rewind notification or schedule execution history. Rollback restores the previous maintenance schedule only after its release, recovered web files and root runtime match the approval made before installation. If any recovery check fails, SLL root jobs remain disabled and the installer reports the failed postcondition and recovery paths. A restored file tree alone is not sufficient proof of a complete repair.
+
+**After rollback**, FreePBX may still show **Apply Config** because native module registration sets a PBX-wide flag. Review pending PBX changes with the other administrators before applying them. SLL leaves that flag under FreePBX control and verifies the saved and pending SLL configuration separately. A later manual FreePBX reload can reschedule its own playback cleanup and module update checks.
 
 The release separately preserves proved MFA consumption: only increasing TOTP counters and their associated operator-access revision may be carried into durable recovery targets while every other setting remains exact. Original snapshots and installer write intentions stay unchanged. Existing pending settings retain unrelated staged values; divergent operator policy, unproved changes and unfinished immediate-settings transactions remain conflicts. Future installer writes retain their exact ciphertext before publishing the hash intention, allowing later MFA progress to be proved without guessing encrypted bytes. See [MFA preservation and crash retry](docs/INSTALLER_OPERATIONS.md#mfa-consumption-during-recovery).
 

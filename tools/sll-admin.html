@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@@LABEL@@ · SLL Mass Notify</title>
+<meta name="application-name" content="SLL Mass Notify Admin">
+<link rel="icon" type="image/png" href="/admin/assets/slsmassnotifyserver/southlandservers-favicon.png">
+<style nonce="@@NONCE@@">
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; height: 100dvh; display: flex; flex-direction: column; background: #fff; color: #273c45; font: 1rem/1.4 system-ui, sans-serif; }
+header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .6rem 1.25rem; background: #103631; color: #fff; }
+header .brand, header .actions { display: flex; align-items: center; gap: .75rem; }
+.brand img { flex: none; width: 2.5rem; height: 2.5rem; }
+header strong { font-size: 1.125rem; line-height: 1.2; letter-spacing: -.025em; }
+header a, #sll-sign-out { display: inline-flex; align-items: center; justify-content: center; min-height: 2.75rem; padding: .4rem .65rem; color: inherit; font: inherit; font-size: .875rem; font-weight: 500; border-radius: .45rem; text-decoration: none; }
+#sll-sign-out { background: transparent; cursor: pointer; border: 1px solid #709792; gap: .5rem; min-width: 2.75rem; }
+#sll-sign-out[hidden] { display: none; }
+header a:hover, #sll-sign-out:hover { background: #28564e; }
+#sll-sign-out svg { width: 1.125rem; height: 1.125rem; }
+.skip { position: absolute; left: .75rem; top: .5rem; transform: translateY(-160%); z-index: 2; padding: .5rem .8rem; background: #fff; color: #103631; }
+.skip:focus { transform: none; }
+main { display: grid; grid-template-columns: 15.5rem minmax(0, 1fr); flex: 1; min-height: 0; }
+nav { min-height: 0; display: flex; flex-direction: column; background: #f8fbfa; border-right: 1px solid #dae6e2; }
+#sll-sections { overflow-y: auto; padding: 1.1rem .65rem .8rem; overscroll-behavior: contain; }
+nav a { display: flex; align-items: center; gap: .7rem; min-height: 2.75rem; padding: .5rem .7rem; border-radius: .45rem; color: inherit; text-decoration: none; font-size: .875rem; font-weight: 500; }
+nav svg { flex: none; width: 1.125rem; height: 1.125rem; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.group-label { display: block; font-size: .7rem; letter-spacing: .09em; text-transform: uppercase; font-weight: 700; color: #536572; margin: 1.25rem .75rem .3rem; }
+.group-label:first-child { margin-top: 0; }
+nav a:hover { background: #edf3f1; }
+nav a[aria-current] { background: #dcf6ed; color: #065846; font-weight: 700; box-shadow: inset 3px 0 #0c7964; }
+iframe { display: block; width: 100%; height: 100%; min-height: 0; border: 0; background: #fff; }
+a:focus-visible, button:focus-visible, iframe:focus-visible { outline: 3px solid #0c6758; outline-offset: -3px; }
+header :focus-visible { outline-color: #acffe6; }
+@media (max-width: 760px) {
+    header { padding: .35rem .85rem; }
+    header a { text-align: end; white-space: nowrap; }
+    header .actions { gap: .4rem; }
+    header a { padding: .35rem; }
+    #sll-sign-out span { display: none; }
+    .brand img { width: 2rem; height: 2rem; }
+    header .brand { gap: .5rem; }
+    header strong { font-size: .95rem; }
+    main { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    nav { border: 0; border-bottom: 1px solid #cbd6e1; }
+    #sll-sections { max-height: 35vh; max-height: 35dvh; }
+    #sll-section-toggle { align-items: center; gap: .5rem; min-height: 3rem; padding: .55rem .9rem; border: 0; background: transparent; color: #213449; font: inherit; text-align: start; cursor: pointer; }
+    #sll-section-toggle:not([hidden]) { display: flex; }
+    #sll-section-toggle span { font-size: .8rem; color: #4c5e70; }
+    #sll-section-toggle::after { content: ''; width: .55rem; height: .55rem; margin-inline-start: auto; flex: none; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+    #sll-section-toggle[aria-expanded="true"]::after { transform: rotate(225deg); }
+}
+@media (max-width: 410px) {
+    header { padding: .35rem .5rem; gap: .35rem; }
+    header a { font-size: .8rem; padding: .2rem; }
+    header .actions { gap: .3rem; }
+    header .manage span { display: none; }
+    header strong { font-size: .875rem; }
+}
+</style></head><body>
+<a class="skip" href="#sll-admin-panel">Skip to @@LABEL@@</a>
+<header>
+<div class="brand"><img src="/admin/assets/slsmassnotifyserver/southlandservers-favicon.png" width="40" height="40" alt=""><strong>SLL Mass Notify</strong></div>
+<div class="actions">
+<a class="manage" aria-label="Manage page" href="/admin/config.php?display=slsmassnotifyserver_other#settings-administration">Manage<span>&nbsp;page</span></a>
+<a href="@@URL@@" aria-label="Open this section in FreePBX">FreePBX</a>
+<button hidden id="sll-sign-out" type="button" aria-label="Sign out of FreePBX" title="Sign out of FreePBX">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H4v16h6M9 12h12m-5-5 5 5-5 5"/></svg><span>Sign out</span></button>
+</div>
+</header>
+<main><nav aria-label="SLL administration">
+
+<button hidden type="button" id="sll-section-toggle" aria-controls="sll-sections" aria-expanded="false"><span>Sections</span><strong>@@LABEL@@</strong></button>
+<div id="sll-sections">
+@@SECTIONS@@
+</div></nav><iframe id="sll-admin-panel" title="@@LABEL@@" tabindex="0" src="@@URL@@"></iframe></main>
+<script nonce="@@NONCE@@">
+const panel = document.getElementById('sll-admin-panel');
+const toggle = document.getElementById('sll-section-toggle');
+const sections = document.getElementById('sll-sections');
+const mobile = window.matchMedia('(max-width: 760px)');
+function showSections(open) {
+    toggle.setAttribute('aria-expanded', String(open));
+    sections.hidden = !open;
+    if (open) {
+        const current = sections.querySelector('[aria-current]').getBoundingClientRect();
+        const list = sections.getBoundingClientRect();
+        if (current.bottom > list.bottom) sections.scrollTop += current.bottom - list.bottom;
+        else if (current.top < list.top) sections.scrollTop += current.top - list.top;
+    }
+}
+function sizeNavigation() {
+    toggle.parentElement.toggleAttribute('data-mobile', mobile.matches);
+    toggle.hidden = !mobile.matches;
+    showSections(!mobile.matches);
+}
+toggle.addEventListener('click', () => showSections(sections.hidden));
+toggle.parentElement.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && mobile.matches && !sections.hidden) {
+        showSections(false);
+        toggle.focus();
+    }
+});
+mobile.addEventListener('change', sizeNavigation);
+sizeNavigation();
+const signOut = document.getElementById('sll-sign-out');
+const composer = '/admin/config.php?display=slsmassnotifyserver&view=compose';
+let restoreComposer = false;
+function settingsDocument() {
+    const doc = panel.contentDocument;
+    if (!doc || doc.location.pathname !== '/admin/config.php' || doc.querySelector('#login_admin, #loginform')) return null;
+    const display = new URL(doc.location.href).searchParams.get('display') || '';
+    if (!/^slsmassnotifyserver(?:_[a-z]+)?$/.test(display)) return null;
+    return doc.querySelector('[name="slsmassnotifyserver_csrf"], .sls-hero, #sls-operator-access, #sls-enterprise, #sls-enterprise-locked, #sls-enterprise-lite') ? doc : null;
+}
+function showSettings() {
+    // FreePBX retains display but can drop view=compose during sign-in.
+    if (panel.getAttribute('src') === composer && panel.contentDocument?.querySelector('#login_admin, #loginform')) {
+        restoreComposer = true;
+    }
+    const doc = settingsDocument();
+    signOut.hidden = !doc || !doc.getElementById('user_logout');
+    if (!doc) return;
+    if (restoreComposer) {
+        restoreComposer = false;
+        const query = new URL(doc.location.href).searchParams;
+        if (query.get('display') === 'slsmassnotifyserver' && !query.has('view')) {
+            doc.location.replace(composer);
+            return;
+        }
+    }
+    doc.documentElement.classList.add('sll-workspace');
+    for (const section of doc.querySelectorAll('.freepbx-navbar, #fpbxsearch, #footer')) section.hidden = true;
+}
+signOut.addEventListener('click', () => {
+    const doc = settingsDocument();
+    const logout = doc && doc.getElementById('user_logout');
+    if (logout && window.confirm('Sign out of FreePBX and SLL administration in this browser? Unsaved changes may be lost.')) {
+        logout.click();
+    }
+});
+panel.addEventListener('load', showSettings);
+showSettings();
+</script>
+</body></html>

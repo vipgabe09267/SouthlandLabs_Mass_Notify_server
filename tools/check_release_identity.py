@@ -45,6 +45,22 @@ CONFIG_READERS = (
 # satisfies installation. Review changes to it before signing a new package.
 DESKTOP_TRANSPORT_SHA256 = 'fbb73c5f18a06666ec6929554034f4945a05bf661864c8915d86f5f588c66493'
 RESOURCE_READER = 'bin/sls_mass_notify/sls_resource_capacity.py'
+ADMIN_SOURCES = ('AdminWorkspace.php', 'bin/sls_mass_notify/sls_privileged_install.py',
+                 'bin/sls_mass_notify/sls_installer_recovery.py')
+
+
+def verify_admin_page(read_module, installer, page):
+    """Pin the optional view through the signed installer and the authenticated module."""
+    digest = hashlib.sha256(page).hexdigest().encode()
+    if (not 0 < len(page) <= 14336 or b'<?' in page
+            or any(token not in page for token in (b'@@NONCE@@',b'@@SECTIONS@@',b'@@LABEL@@',b'@@URL@@'))
+            or re.findall(rb'^ADMIN_UI_SHA256="([a-f0-9]{64})"$',installer,re.M) != [digest]):
+        raise ValueError('Optional administration page differs from the installer pin')
+    for name in ADMIN_SOURCES:
+        pattern = (rb"^    private const TEMPLATE_SHA256 = '([a-f0-9]{64})';$" if name.endswith('.php')
+                   else rb"^ADMIN_UI_SHA256 = '([a-f0-9]{64})'$")
+        if re.findall(pattern,read_module(name),re.M) != [digest]:
+            raise ValueError('Optional administration page differs from ' + name)
 
 
 def verify_configuration_readers(read_module, installer):
@@ -129,7 +145,7 @@ def verify(version, read_module, installer):
 def verify_package(root, package, version):
     if package.name != MODULE + '-' + version + '.tgz':
         raise ValueError('Package filename release identity differs')
-    needed = {'module.xml', *COMPONENTS, *METADATA, *PROBE_SOURCES, *CONFIG_READERS, RESOURCE_READER}
+    needed = {'module.xml', *COMPONENTS, *METADATA, *PROBE_SOURCES, *CONFIG_READERS, *ADMIN_SOURCES, RESOURCE_READER}
     body = {}
     with tarfile.open(package, 'r|gz') as archive:
         for index, member in enumerate(archive):
@@ -137,13 +153,20 @@ def verify_package(root, package, version):
                 raise ValueError('Release identity archive exceeds inspection bounds')
             prefix = MODULE + '/'
             path = member.name[len(prefix):] if member.name.startswith(prefix) else ''
+            if Path(path).name in ('sll-admin.html','admin-ui.html'):
+                raise ValueError('The optional administration page must stay outside the module archive')
             if path in needed:
                 if path in body or not member.isfile() or not 0 < member.size <= 8 * 1024 * 1024:
                     raise ValueError('Unsafe or duplicate package release identity member')
                 body[path] = archive.extractfile(member).read(member.size)
     if set(body) != needed:
         raise ValueError('Missing packaged release identity member')
-    verify(version, body.__getitem__, (root / 'tools/install_release.sh').read_bytes())
+    installer = (root / 'tools/install_release.sh').read_bytes()
+    verify(version, body.__getitem__, installer)
+    page = package.parent / 'sll-admin.html'
+    if page.is_symlink() or not page.is_file() or page.stat().st_size > 14336:
+        raise ValueError('Stage the optional administration page next to the archive before signing')
+    verify_admin_page(body.__getitem__, installer, page.read_bytes())
 
 
 if __name__ == '__main__':
@@ -155,4 +178,6 @@ if __name__ == '__main__':
         verify_package(ROOT, args.package, version)
     else:
         verify(version, lambda path:(ROOT / MODULE / path).read_bytes(), (ROOT/'tools/install_release.sh').read_bytes())
+        verify_admin_page(lambda path:(ROOT / MODULE / path).read_bytes(),
+                          (ROOT/'tools/install_release.sh').read_bytes(),(ROOT/'tools/sll-admin.html').read_bytes())
     print('Installer and module release identities agree on ' + version + '.')

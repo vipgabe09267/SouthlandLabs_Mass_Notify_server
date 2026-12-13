@@ -246,7 +246,7 @@ class Doctor(unittest.TestCase):
         with patch.object(DOCTOR.os,'geteuid',return_value=0), \
              patch.dict(os.environ,{'SLS_DOCTOR_TIMEOUT':'999999','SLS_DIAGNOSTIC_BUDGET':'deep'}):
             self.assertEqual(DOCTOR.probe_timeouts('quick'),(5,5))
-            self.assertEqual(DOCTOR.probe_timeouts('deep'),(15,18))
+            self.assertEqual(DOCTOR.probe_timeouts('deep'),(30,18))
             for invalid in ('other','DEEP','deep\n',None,True,99):
                 with self.subTest(invalid=invalid),self.assertRaises(ValueError):DOCTOR.probe_timeouts(invalid)
         with patch.object(DOCTOR.os,'geteuid',return_value=1000):
@@ -286,7 +286,7 @@ class Doctor(unittest.TestCase):
                'package':'slsmassnotifyserver-0.2.0-beta.tgz','package_sha256':'a'*64,
                'installer_sha256':'b'*64,'inventory_sha256':'c'*64}
         with patch.object(DOCTOR.os,'geteuid',return_value=0),patch.object(DOCTOR,'protected',return_value=True):
-            for budget,trust_timeout,resource_timeout in [('quick',5,5),('deep',15,18)]:
+            for budget,trust_timeout,resource_timeout in [('quick',5,5),('deep',30,18)]:
                 with self.subTest(budget=budget),patch.object(DOCTOR,'command',return_value=(0,json.dumps(resource))) as command:
                     self.assertTrue(DOCTOR.resource_probe(25,25,'lite',budget=budget)['ok'])
                     self.assertEqual(command.call_args.args[1],resource_timeout)
@@ -550,7 +550,7 @@ class Doctor(unittest.TestCase):
                 child=int(pid.read_text())
                 with self.assertRaises(ProcessLookupError):os.kill(child,0)
                 self.assertTrue(DOCTOR.collector_probe(budget='deep')['ok'])
-    def collector_report_with_finite_wait(self, age, *, resource_wait=0, state_wait=0, initial=None, refresh=None, native_probe=None, resource_effect=None, budget="deep"):
+    def collector_report_with_finite_wait(self, age, *, resource_wait=0, state_wait=0, initial=None, refresh=None, native_probe=None, resource_effect=None, budget="deep", release=None):
         ready=threading.Event();calls=[];original_command=DOCTOR.command
         health={'ok':True,'connected':True,'heartbeat_age_seconds':age,'active_batches':0,'reserved_contacts':0}
         samples=[dict(health) if initial is None else initial,
@@ -580,15 +580,31 @@ class Doctor(unittest.TestCase):
              patch.object(DOCTOR,'served_php_local',return_value={'ok':True,'module_version':versions['slsmassnotifyserver']}), \
              patch.object(DOCTOR,'freepbx_gui_local',return_value={'ok':True}), \
              patch.object(DOCTOR,'collector_probe',side_effect=collector), \
-             patch.object(DOCTOR,'release_probe',return_value={'ok':True}), \
+             patch.object(DOCTOR,'release_probe',return_value=release or {'ok':True}), \
              patch.object(DOCTOR,'resource_probe',side_effect=resources), \
              patch.object(DOCTOR,'installation_state',side_effect=state):
             value=DOCTOR.report(budget=budget)
         row=next(item for item in value['checks'] if item['code']=='authenticated_collector')
-        self.assertTrue(all(item['ok'] for item in value['checks'] if item is not row))
+        self.assertTrue(all(item['ok'] for item in value['checks'] if item is not row
+                            and (release is None or item['code'] != 'release_trust')))
         self.assertEqual(len(value['checks']),16)
         self.assertEqual([item['code'] for item in value['checks']].index('authenticated_collector'),12)
         return value,row,calls
+
+    def test_trust_timeout_is_inconclusive_and_requires_recheck_not_replacement(self):
+        for code in ('release_trust_probe_timeout','release_trust_or_inventory_invalid'):
+            value,_,_=self.collector_report_with_finite_wait(1,release={'ok':False,'failure_code':code})
+            trust=next(item for item in value['checks'] if item['code']=='release_trust')
+            self.assertFalse(value['ok'])
+            self.assertFalse(trust['ok'])
+            self.assertEqual(trust['severity'],'error')
+            self.assertEqual(trust['observed']['failure_code'],code)
+            if code=='release_trust_probe_timeout':
+                self.assertIn('timed out',trust['remedy'])
+                self.assertIn('sudo slsconsole doctor --json',trust['remedy'])
+                self.assertNotIn('restore matching',trust['remedy'])
+            else:
+                self.assertIn('restore matching',trust['remedy'])
 
     def test_report_cannot_publish_a_collector_sample_that_expired_while_other_probes_ran(self):
         value,row,calls=self.collector_report_with_finite_wait(14.9,resource_wait=.25)
@@ -992,6 +1008,20 @@ class OfflineBundle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'differs'):BUNDLE.release(self.directory)
         self.installer.write_bytes(b'#!/bin/bash\nexit 0\n');self.package.write_bytes(b'altered')
         with self.assertRaisesRegex(ValueError,'differs'):BUNDLE.release(self.directory)
+    def test_offline_optional_page_is_bound_to_its_verified_installer(self):
+        view = self.directory/'sll-admin.html'
+        html = b'fixture view'
+        digest = hashlib.sha256(html).hexdigest()
+        self.installer.write_text(f'#!/bin/bash\nADMIN_UI_SHA256="{digest}"\n')
+        self.sign()
+        self.assertNotIn('SLS_MASS_NOTIFY_ADMIN_UI_ASSET', BUNDLE.installer_environment(self.directory))
+        view.write_bytes(html)
+        view.chmod(0o600)
+        self.assertEqual(BUNDLE.installer_environment(self.directory)['SLS_MASS_NOTIFY_ADMIN_UI_ASSET'], str(view))
+        view.write_bytes(html+b'edited')
+        with self.assertRaisesRegex(ValueError,'administration page'):
+            BUNDLE.release(self.directory)
+
     def test_offline_environment_retains_the_authenticated_digest_and_clears_remote_url(self):
         values=BUNDLE.installer_environment(self.directory)
         self.assertEqual(values['SLS_MASS_NOTIFY_SHA256'],hashlib.sha256(self.package.read_bytes()).hexdigest())

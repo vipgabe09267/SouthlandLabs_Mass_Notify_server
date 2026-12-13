@@ -1,5 +1,18 @@
 # Installer diagnostics, recovery and qualification
 
+## Administration modes in 0.2.3-beta
+
+Choose `--admin-ui freepbx`, `--admin-ui dedicated` or `--admin-ui both` through the verified installer. The default is FreePBX on a supported fresh install. An unqualified Dashboard pair requires an explicit alternative or a module review. An unattended upgrade preserves its installed mode or stops if it no longer qualifies. See [installation requirements](../INSTALL.md#administration-in-the-023-beta-candidate).
+
+**General Settings → Administration** shows the installed mode and page status. Open `/admin/config.php?display=slsmassnotifyserver_other#settings-administration` on the FreePBX HTTPS site to resume a paused page. The operator portal at `/mass-notify/` has its own policy. The page does not create another password database or change the target for notification clients.
+
+- **Check page** makes a read-only HTTPS HEAD request to `/sll-admin` from the current browser. An enabled page returns HTTP 200 and `X-SLL-Admin: ready`. A paused page returns HTTP 403 and `X-SLL-Admin: paused`. A redirect to a proxy login or a stripped response header cannot confirm the route. Sign in through the proxy and check that this path reaches the same HTTPS virtual host as FreePBX. The check sends no notification and saves no settings.
+- FreePBX only has no managed `/sll-admin` alias or optional view. Dedicated and Both require `sll-admin.html` from the matching release. The installer checks its pinned digest before the installation transaction. Offline, include the file with the signed archive for a new dedicated page or when its digest changes.
+- Apache's managed configuration records the mode. The installed template at `/etc/sls-mass-notify/admin-ui.html` is root-owned, mode 0644 and outside the document root. The installer protects the page in the same rollback inventory as the Apache configuration. It preserves unexpected changes for review. When publishing a changed view, retain its predecessor’s verified digest in `PREVIOUS_ADMIN_UI_SHA256` for replacement and rollback. Only the current release’s digest qualifies for installation, activation and serving.
+- The site-local preferences in `/var/lib/asterisk/SLS_Mass_Notifications_Plugin/admin-workspace.json` and its permanent `.lock` are separate from the delivery configuration. Retain both for same-site recovery. FreePBX Backup carries the start page and access choice in the module manifest. Restoration generates a fresh revision, preserves a local pause and leaves installation mode unchanged. Changes apply when the page opens. A paused page returns the SLL paused response over HTTPS. An unverifiable view or policy reports unavailable. Preserve those files and examine the matching signed installer and site backup before recovery.
+- Keep both the installer and the optional page with the private release evidence for offline recovery. A repair checks the installed page against its authenticated digest. Use the matching signed installer to restore a missing view. Never replace a locally edited file without review.
+
+
 In 0.2.1-beta, `desktop_rate_storage_unavailable` means the local Desktop API returned HTTP 503 while accessing its request counters. Check available blocks and inodes on the filesystem containing `/var/lib/asterisk/SLS_Mass_Notifications_Plugin`, and verify that the Asterisk service account can access the directory. Keep the protected installer log and existing ledgers. After an abrupt shutdown, the next authenticated request can rebuild a zero-byte success counter once its UTC accounting minute has expired. Corrupt nonempty counters and damaged failed-login records still require investigation.
 
 The desktop transport check authenticates an enabled client on the qualified local route. On mod_php it verifies the client identity in the opening server-sent event, including when the event also carries a retry interval and cursor. If the endpoint advertises polling because of stream capacity or PHP-FPM policy, the installer verifies the client identity and a fresh polling cursor on the fixed desktop API path. Native restore uses the same checks.
@@ -57,6 +70,10 @@ semantic completion permits recovery or release of the root worker leases.
 Successful native hooks may start intentional services; those services are not
 explicitly killed by successful command cleanup.
 
+The waiter and supervisor publish completed results atomically. If the
+supervisor stops during a write, the waiter first retires the remaining owned
+processes and records the failure. A partial result never counts as success.
+
 If semantic completion cannot be verified, a CRITICAL message identifies the
 root waiter PID and private `/run/sls-native-command-*` evidence. The surviving
 root holder keeps coordination fenced and does not begin rollback or re-enable
@@ -82,6 +99,8 @@ A held package which satisfies the checks can stay held. For an older interprete
 For the 0.2.3-beta candidate the native module floors are Framework `17.0.35`, Core `17.0.19`, Dashboard `17.0.5`, Backup `17.0.13` and Recordings `17.0.6`. Existing older or unqualified registrations stop before an SLL transaction starts; update them through native Module Admin and retry. SLL does not run an automatic `upgradeall`. These reviewed floors cover the vendor advisories cited below and do not certify the entire host as vulnerability-free:
 
 During installation, repair and removal, SLL isolates the native FreePBX reload in a private mount namespace. The reload sees a copy of its service account’s crontab. FreePBX can regenerate playback and update schedules there while the live scheduler continues to use the existing entries.
+
+**After rollback**, FreePBX may still show **Apply Config** because native module registration sets a PBX-wide flag. Review pending PBX changes with the other administrators before applying them. SLL leaves that flag under FreePBX control and verifies the saved and pending SLL configuration separately. A later manual FreePBX reload can reschedule its own playback cleanup and module update checks.
 
 - [Core reviewed security fixes](https://github.com/FreePBX/core/blob/release/17.0/module.xml)
 - [Framework reviewed security fixes](https://github.com/FreePBX/framework/blob/release/17.0/module.xml)
@@ -237,7 +256,7 @@ sudo slsconsole doctor
 sudo slsconsole doctor --json
 ```
 
-The installation profile uses the saved Public PBX Host. On a site with a root-managed Apache origin binding, the default console Doctor checks that named HTTPS origin. An explicit `--public-host` selection still takes precedence. For the same hostname check from the CLI, run `sudo slsconsole doctor --json --public-host pbx.example.org` with your configured hostname. Both the served PHP endpoint and the administrative GUI require an independently qualified Apache route. The connection stays on loopback. If the web account cannot read the native inventory, the profile reports `apache_inventory_unavailable`. The root CLI can collect the inventory without granting additional file access to the web account.
+The installation profile uses the saved Desktop app and API hostname (`public_pbx_host`, formerly Public PBX Host). On a site with a root-managed Apache origin binding, the default console Doctor checks that named HTTPS origin. An explicit `--public-host` selection still takes precedence. For the same hostname check from the CLI, run `sudo slsconsole doctor --json --public-host pbx.example.org` with your configured hostname. Both the served PHP endpoint and the administrative GUI require an independently qualified Apache route. The connection stays on loopback. If the web account cannot read the native inventory, the profile reports `apache_inventory_unavailable`. The root CLI can collect the inventory without granting additional file access to the web account.
 
 The doctor reports the detected Asterisk version and the PHP version, handler,
 required extensions/functions and service-account check observed through the
@@ -286,9 +305,12 @@ space. The authenticated installer separately checks its full download,
 replacement and recovery workspace before mutation.
 
 Probes have fixed arguments, output limits and deadlines and run concurrently.
-Root CLI diagnosis allows up to 15 seconds for signed inventory verification
-and the collector probe, and 18 seconds for the resource helper, including its
-bounded runtime storage scan. Web and unprivileged reports retain five-second
+Root CLI diagnosis allows up to 30 seconds for signed inventory verification,
+15 seconds for the collector probe and 18 seconds for the resource helper,
+including its bounded runtime storage scan. A `release_trust_probe_timeout`
+leaves the installation unverified. Run `sudo slsconsole doctor --json` again
+when disk activity settles. Preserve the evidence and check storage performance
+if it recurs. Web and unprivileged reports retain five-second
 helper limits and a two-second collector probe within the web caller's existing
 ten-second deadline. Collector freshness charges the complete probe time and
 any wait for other probes or report assembly before publication. If an initially
@@ -335,7 +357,7 @@ If a reverse proxy advertises a different hostname from its HTTPS origin, the ro
 {"public_host":"notify.example.org","origin_host":"pbx.example.org"}
 ```
 
-The installer, repair and Doctor apply this mapping only when checking the matching saved public hostname. They still require the named TLS virtual host to serve every relevant path locally. The mapping leaves client URLs, Apache configuration, certificate management and public authentication at the proxy under site control. Verify the public TLS endpoint and the admin gateway separately through their advertised URLs. Remove the file when the proxy stops using that origin.
+The installer, repair and Doctor use the named TLS virtual host to check local routes. In General Settings, **Check local HTTPS** uses that origin’s certificate and desktop API only when the entered hostname matches `public_host`. A successful local check does not verify the public proxy. The mapping leaves client URLs, Apache configuration, certificate management and public authentication at the proxy under site control. Verify the public TLS endpoint and the admin gateway separately through their advertised URLs. Remove the file when the proxy stops using that origin.
 
 If the installer reports `apache_config_reader_unverified`, the staged or installed settings reader could not be verified against the signed installer. Obtain the matching authenticated installer and archive, keep the log and rerun verification. The installer checks this before using a saved hostname to select an Apache route.
 

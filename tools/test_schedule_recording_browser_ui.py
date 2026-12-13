@@ -193,6 +193,28 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
         self.assertEqual(unnamed_editable_controls(self.page),[])
         self.assertEqual(self.errors,[])
 
+    def test_discarding_setup_address_restores_the_saved_host_and_all_ports(self):
+        self.page.goto(self.url+'/?setup=1')
+        toggle = self.page.locator('#sls-setup-address-change')
+        preview = self.page.locator('#sls-setup-address-preview')
+        fields = [self.page.locator('#sls-setup-host')]
+        fields.extend(self.page.locator('#sls-setup-port-'+kind) for kind in ('api','control','media'))
+        initial = [field.input_value() for field in fields]
+        saved = preview.inner_text()
+        self.assertIn('Desktop app and API hostname', self.page.locator('label[for="sls-setup-host"]').inner_text())
+        toggle.check()
+        for field, value in zip(fields, ('draft.example.test','7101','7102','7103')):
+            field.fill(value)
+        for port in ('7101','7102','7103'):
+            self.assertIn('draft.example.test:'+port, preview.inner_text())
+        toggle.uncheck()
+        self.assertEqual(preview.inner_text(), saved)
+        self.assertTrue(all(field.is_disabled() for field in fields))
+        self.assertEqual([field.input_value() for field in fields], initial)
+        self.assertTrue(all(field.evaluate('el=>!new FormData(el.form).has(el.name)') for field in fields))
+        toggle.check()
+        self.assertNotIn('draft.example.test', preview.inner_text())
+        self.assertEqual(self.errors,[])
     def test_setup_polling_choices_match_the_selected_provider(self):
         self.page.goto(self.url+'/?setup=1')
         period=self.page.locator('[name="xweather[query_interval_minutes]"]')

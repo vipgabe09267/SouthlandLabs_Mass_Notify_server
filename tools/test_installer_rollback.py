@@ -170,6 +170,7 @@ class RollbackTests(unittest.TestCase):
             if scenario not in ('move-failure','pre-activation'):
                 self.assertEqual((backup/'failed-module/payload').read_text(),'failed new release')
             self.assertIn('Recovery locations:',(fixture/'messages.log').read_text())
+            self.assertNotIn('Rollback completed.', (fixture/'messages.log').read_text())
             if scenario == 'repeated-recovery':
                 self.assertNotIn('previous module directory could not be restored', (fixture / 'messages.log').read_text())
 

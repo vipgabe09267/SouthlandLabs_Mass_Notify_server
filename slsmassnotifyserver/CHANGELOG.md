@@ -2,13 +2,21 @@
 
 ## 0.2.3-beta (unpublished)
 
-- Record the exact signed installer manifest even when two installers carry the same module archive. The dedicated admin check validates the page in memory and records only the result.
-- Qualify named Apache admin sites with the two reviewed early client-certificate header removals and unrelated literal reverse proxy mappings. Failed route checks list every affected path and bounded rejection reasons.
-- Preserve unrelated PBX cron schedules during install, repair and removal. FreePBX runs its reload against a private copy of the Asterisk account’s crontab. Queued repair checks the loaded dialplan and preserves staged settings. Its API checks use a redacted Apache configuration snapshot captured by the protected worker.
-- Update the bundled enterprise sign-in and passkey dependencies, including Guzzle, phpseclib, XMLSecLibs, CBOR and PKI Framework.
-- Choose the FreePBX administration interface or a dedicated HTTPS page at `/sll-admin` that uses the same settings, FreePBX login, section permissions and SLL form protections. On phones the section menu shows the current page. Keyboard users can skip to the settings panel.
-- Use the site’s explicit HTTPS origin for the default console Doctor check. The installer also identifies Debian package-lock timeouts when APT omits the process ID.
-- Require FreePBX Framework 17.0.35 and Core 17.0.19 for the vendor security fix. The installer directs administrators to native Module Admin for updates.
+### Administration
+
+- Choose FreePBX, the dedicated HTTPS page at `/sll-admin`, or both. Both keeps Announcements in its saved Dashboard position. The page uses FreePBX sign-in and permissions.
+- Manage the start page and pause access in **General Settings → Administration**. FreePBX Backup saves these choices. Restoring a backup keeps a locally paused page closed.
+- Check the desktop API on the configured local HTTPS origin when a reverse proxy serves the public hostname.
+- Added the SLL icon, compact mobile navigation and a clearer distinction between the desktop app’s HTTPS hostname and SIP registration. Canceling setup edits restores the saved hostname and ports.
+- Return to the composer after sign-in. The Dashboard presents a recovery message if FreePBX returns a login or setup page during submission.
+
+### Installation and recovery
+
+- Fixed Apache preflight for the two supported client-certificate header removals with `early` and for unrelated literal `ProxyPassReverse` paths. Failures now identify each affected path and give a reason.
+- Install the optional page only for Dedicated or Both. The installer verifies the page digest and restores the previous page and Apache route together on rollback.
+- Preserve unrelated Asterisk cron schedules during install, repair and removal. Record the exact installer manifest and recover interrupted commands without reusing partial results.
+- Doctor uses the configured local HTTPS origin and gives the signed inventory check up to 30 seconds. The installer reports Debian package lock timeouts even when APT omits the process ID.
+- Require Framework 17.0.35 and Core 17.0.19 or newer in the supported series. The Dashboard widget has [additional version requirements](INSTALL.md#administration-in-the-023-beta-candidate). Updated the bundled enterprise sign-in and passkey libraries.
 
 ## 0.2.2-beta
 

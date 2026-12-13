@@ -26,6 +26,8 @@ REQUESTED_HISTORY_LOSS_REASON=""
 REQUESTED_DEPLOYMENT_PROFILE=""
 REQUESTED_ADMIN_UI=""
 SELECTED_ADMIN_UI=""
+ADMIN_UI_ASSET=""
+ADMIN_UI_SHA256="22feaa7b87a67f758f4858eca6e781a88f3dd869f173ab3ddb87d83f25e505b4"
 REQUESTED_RETAINED_MODE=""
 REQUESTED_RETAINED_APPROVAL=""
 REQUESTED_RETAINED_OPERATOR=""
@@ -35,7 +37,7 @@ case "${1:-}" in
   --standard) REQUESTED_DEPLOYMENT_PROFILE=standard; shift ;;
 esac
 if [ "${1:-}" = --admin-ui ]; then
-  case "${2:-}" in freepbx|dedicated) REQUESTED_ADMIN_UI="$2"; shift 2 ;; *) printf 'Use --admin-ui freepbx or --admin-ui dedicated.\n' >&2; exit 2 ;; esac
+  case "${2:-}" in freepbx|dedicated|both) REQUESTED_ADMIN_UI="$2"; shift 2 ;; *) printf 'Use --admin-ui freepbx, --admin-ui dedicated or --admin-ui both.\n' >&2; exit 2 ;; esac
 fi
 if [ "${1:-}" = '--recover' ]; then
   REQUESTED_RECOVERY="${2:-}"
@@ -155,7 +157,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     }
   else
     [ "$#" -le 1 ] || {
-      printf 'Usage: %s [--lite|--standard] [--admin-ui freepbx|dedicated] [--inspect] [SIGNED_GITHUB_TGZ_URL]; or --review-retained [SIGNED_GITHUB_TGZ_URL]; or --approve-retained SHA256 --operator NAME --reason TEXT [SIGNED_GITHUB_TGZ_URL]\n' "$0" >&2
+      printf 'Usage: %s [--lite|--standard] [--admin-ui freepbx|dedicated|both] [--inspect] [SIGNED_GITHUB_TGZ_URL]; or --review-retained [SIGNED_GITHUB_TGZ_URL]; or --approve-retained SHA256 --operator NAME --reason TEXT [SIGNED_GITHUB_TGZ_URL]\n' "$0" >&2
       exit 2
     }
     case "${1:-}" in
@@ -181,7 +183,7 @@ URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="1535621b2e2134a08a8aceafee50b6caf8b21ed7e2977feeef5c62fc36ac2c6c"
+EXPECTED_TGZ_SHA256="a574a0d631682ba64513cd74753de45e2e5c48eb6aa85bf794837cd6ef83fba9"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -1060,8 +1062,21 @@ def completion_record(directory, nonce):
 def complete(directory, nonce, status):
     try: return completion_record(directory, nonce)
     except FileNotFoundError: pass
-    write_record(directory, 'completed.json', {'schema':1,'magic':'sls-native-completion-v1',
-        'nonce':nonce,'status':status,'pid':os.getpid()})
+    # The waiter may have to retire the supervisor during publication.
+    # Never expose a short write as a completed command. Each root writer
+    # stages separately, and RENAME_NOREPLACE preserves the first result.
+    import ctypes, errno
+    scope = scope_record(directory, nonce)
+    pid = os.getpid()
+    if pid == scope['waiter_pid']: temporary = 'pending.waiter'
+    elif pid == scope['supervisor_pid']: temporary = 'pending.supervisor'
+    else: raise ValueError('Unrecognized native completion writer')
+    write_record(directory, temporary, {'schema':1,'magic':'sls-native-completion-v1',
+        'nonce':nonce,'status':status,'pid':pid})
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(directory, temporary.encode(), directory, b'completed.json', 1):
+        error = ctypes.get_errno()
+        if error != errno.EEXIST: raise OSError(error, 'Native completion publication failed')
     return completion_record(directory, nonce)
 
 try:
@@ -1194,8 +1209,21 @@ def completion_record(directory, nonce):
 def complete(directory, nonce, status):
     try: return completion_record(directory, nonce)
     except FileNotFoundError: pass
-    write_record(directory, 'completed.json', {'schema':1,'magic':'sls-native-completion-v1',
-        'nonce':nonce,'status':status,'pid':os.getpid()})
+    # The waiter may have to retire the supervisor during publication.
+    # Never expose a short write as a completed command. Each root writer
+    # stages separately, and RENAME_NOREPLACE preserves the first result.
+    import ctypes, errno
+    scope = scope_record(directory, nonce)
+    pid = os.getpid()
+    if pid == scope['waiter_pid']: temporary = 'pending.waiter'
+    elif pid == scope['supervisor_pid']: temporary = 'pending.supervisor'
+    else: raise ValueError('Unrecognized native completion writer')
+    write_record(directory, temporary, {'schema':1,'magic':'sls-native-completion-v1',
+        'nonce':nonce,'status':status,'pid':pid})
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(directory, temporary.encode(), directory, b'completed.json', 1):
+        error = ctypes.get_errno()
+        if error != errno.EEXIST: raise OSError(error, 'Native completion publication failed')
     return completion_record(directory, nonce)
 
 
@@ -1727,6 +1755,9 @@ protected_install_phase() {
   case "${1:-}" in
     prepare|activate|verify) if [ -n "$SELECTED_ADMIN_UI" ]; then dependency_options+=(--admin-ui "$SELECTED_ADMIN_UI"); fi ;;
   esac
+  if [ "${1:-}" = prepare ] && [ -n "$ADMIN_UI_ASSET" ]; then
+    dependency_options+=(--admin-ui-asset "$ADMIN_UI_ASSET")
+  fi
   if [ "${1:-}" = prepare ] && [ -n "$RECOVERY_DIR" ]; then
     dependency_options+=(--configuration-snapshot "$RECOVERY_DIR/static")
   fi
@@ -2512,7 +2543,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '2634b516c9765d07adb90a2ca204abd620914b508ea386d5a097dec269461362'):
+                        or hashlib.sha256(source).hexdigest() != 'de3bcc912cc61376e8490648bbd568e2d934a62c3943e41ee4e8af7483e840ea'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -2542,7 +2573,7 @@ values=[ast.literal_eval(row.value) for row in tree.body if isinstance(row,ast.A
         and any(isinstance(name,ast.Name) and name.id=="APACHE" for name in row.targets)]
 if len(values)!=1 or not isinstance(values[0],str) or not 0<len(values[0])<=16384: sys.exit(1)
 print(values[0],end="")
-if sys.argv[2]=="dedicated":
+if sys.argv[2] in ("dedicated", "both"):
     alias=next(ast.literal_eval(row.value) for row in tree.body if isinstance(row,ast.Assign)
                and any(isinstance(name,ast.Name) and name.id=="ADMIN_ALIAS" for name in row.targets))
     print(alias,end="")
@@ -2607,7 +2638,7 @@ try {
     $paths=["/admin/config.php", "/api/sls-mass-notify/", "/api/sipnotify/desktop/stream", "/api/sipnotify/desktop",
             "/api/sls-mass-notify/sms-callback.php", "/sls_mass_notify/installer-probe.png"];
     if ($argv[2]==="1") { $paths[]="/mass-notify/"; }
-    if ($argv[3]==="dedicated") { $paths[]="/sll-admin"; }
+    if (in_array($argv[3], ["dedicated", "both"], true)) { $paths[]="/sll-admin"; }
     foreach ($paths as $path) {
         $host=$argv[1];
         if ($host==="" && $path==="/mass-notify/" && $admin) { $host=$admin[0][3]; }
@@ -3400,6 +3431,7 @@ rollback_module_install() {
     else
       log 'Rollback completed. The authenticated previous runtime and its maintenance schedule were restored; active/pending settings and delivery history were preserved.'
     fi
+    log 'Review any FreePBX Apply Config reminder before continuing. Module registration can set this PBX-wide flag. Rollback leaves it intact to protect unrelated changes.'
     return 0
   fi
   return 1
@@ -4133,7 +4165,8 @@ run_without_install_maintenance_lock() (
         # Semantic completion, not an intermediate waiter's exit, governs
         # progress. A dead root waiter must not start rollback prematurely.
         status="$completed_status"
-        rm -f -- "$native_completion_directory/completed.json" "$native_completion_directory/scope.json" "$native_completion_directory/cancel.json"
+        rm -f -- "$native_completion_directory/completed.json" "$native_completion_directory/scope.json" "$native_completion_directory/cancel.json" \
+          "$native_completion_directory/pending.supervisor" "$native_completion_directory/pending.waiter"
         rmdir -- "$native_completion_directory" 2>/dev/null || true
         break
       fi
@@ -9561,7 +9594,7 @@ import urllib.request
 url = os.environ['SLS_ASSET_URL']
 pattern = (r'https://github\.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/download/'
            r'(?:(?:slsmassnotifyserver-|v)([0-9]+\.[0-9]+\.[0-9]+(?:-beta)?)/'
-           r'(?:slsmassnotifyserver-\1\.tgz|release-manifest\.json|release-manifest\.sig)'
+           r'(?:slsmassnotifyserver-\1\.tgz|release-manifest\.json|release-manifest\.sig|sll-admin\.html)'
            r'|V0\.1\.9-beta/(?:slsmassnotifyserver-0\.1\.9-beta\.tgz|release-manifest\.(?:json|sig))'
            r'|release-0\.1\.9-beta/(?:slsmassnotifyserver-0\.1\.9-beta\.tgz|release-manifest\.(?:json|sig)))')
 if not re.fullmatch(pattern, url):
@@ -10529,6 +10562,42 @@ native_admin_pair() {
   esac
 }
 
+# The signed installer pins a separate, non-executable HTTPS view. The
+# default FreePBX installation never requests or stages this file.
+stage_admin_ui_asset() {
+  ADMIN_UI_ASSET=""
+  case "$SELECTED_ADMIN_UI" in
+    freepbx) return 0 ;;
+    both|dedicated) ;;
+    *) return 1 ;;
+  esac
+  local source="${SLS_MASS_NOTIFY_ADMIN_UI_ASSET:-}" target="$DOWNLOAD_DIR/sll-admin.html"
+  local current=/etc/sls-mass-notify/admin-ui.html
+  if [ -z "$source" ] && [ -f "$current" ] && [ ! -L "$current" ] &&
+      [ "$(stat -c '%u:%g:%a:%h' "$current")" = "0:0:644:1" ] &&
+      [ "$(stat -c %s "$current")" -le 14336 ] && [ "$(sha256sum "$current" | awk '{print $1}')" = "$ADMIN_UI_SHA256" ]; then
+    source="$current"
+  fi
+  local base="${SLS_MASS_NOTIFY_UPDATE_ASSET_BASE:-}"
+  if [ -n "$URL" ]; then base="${URL%/*}"; fi
+  if [ -z "$source" ] && [ -n "$base" ]; then
+    fetch_release_asset "$base/sll-admin.html" "$target" 14336 || {
+      log 'Cannot download the optional administration page for this release. No interface changes were applied.'
+      return 1
+    }
+  else
+    if ! copy_private_release_asset "${source:-$OFFLINE_ASSET_DIR/sll-admin.html}" "$target" 14336; then
+      log 'Place the matching sll-admin.html beside the signed package or supply SLS_MASS_NOTIFY_ADMIN_UI_ASSET.'
+      return 1
+    fi
+  fi
+  if [ "$(sha256sum "$target" | awk '{print $1}')" != "$ADMIN_UI_SHA256" ]; then
+    log 'The optional sll-admin.html does not match this signed installer. Obtain the matching file and retry.'
+    return 1
+  fi
+  ADMIN_UI_ASSET="$target"
+}
+
 choose_admin_ui() {
   local framework dashboard suggested=freepbx choice answer compatible=0
   local managed=/etc/apache2/conf-available/sls-mass-notify.conf
@@ -10540,17 +10609,27 @@ choose_admin_ui() {
   if native_admin_pair "$framework" "$dashboard"; then compatible=1; fi
   if [ -f "$managed" ] && [ ! -L "$managed" ] && grep -Fxq 'AliasMatch "^/sll-admin/?$" "/var/www/html/mass-notify/index.php"' "$managed"; then
     suggested=dedicated
+    if grep -Fxq '# SLL admin UI: both' "$managed"; then suggested=both; fi
   fi
   choice="$REQUESTED_ADMIN_UI"
   if [ -z "$choice" ] && [ -t 0 ]; then
     printf '\nSLL administration on Framework %s and Dashboard %s\n' "$framework" "$dashboard"
-    printf '  1. FreePBX menu and Dashboard widget (Framework 17.0.35, Dashboard 17.0.5)\n  2. Dedicated SLL settings at /sll-admin (HTTPS and FreePBX sign-in)\n'
-    if [ "$compatible" = 0 ]; then
+    if [ "$compatible" = 1 ]; then
+      printf '  1. FreePBX with the Dashboard announcement widget\n'
+      printf '  2. Dedicated /sll-admin only (hides the Dashboard widget)\n'
+      printf '  3. Both FreePBX and /sll-admin (keeps the Dashboard widget)\n'
+    else
+      printf '  The Dashboard widget requires Framework 17.0.35 and Dashboard 17.0.5.\n'
+      printf '  2. Dedicated /sll-admin only (hides the Dashboard widget)\n'
       printf '  3. Review native module updates in FreePBX Module Admin\n'
-      suggested=dedicated
+      # An implicit answer must never enable a new HTTPS endpoint or remove a widget.
+      if [ "$suggested" != dedicated ]; then suggested=""; fi
     fi
+    printf '  Only Dedicated and Both install the optional /sll-admin page. It requires HTTPS and FreePBX sign-in.\n'
+    printf '  Manage it in Mass Notify > General Settings > Administration.\n'
     while [ -z "$choice" ]; do
-      printf 'Choose an interface [%s], or q to quit: ' "$suggested"
+      if [ -n "$suggested" ]; then printf 'Choose an interface [%s], or q to quit: ' "$suggested"
+      else printf 'Choose 2 or 3, or q to quit: '; fi
       IFS= read -r answer || return 1
       case "$answer" in
         '') choice="$suggested" ;;
@@ -10558,23 +10637,27 @@ choose_admin_ui() {
           if [ "$compatible" = 1 ]; then choice=freepbx
           else printf 'This pair is outside the tested FreePBX UI versions. Choose 2 for dedicated administration or 3 to review native updates.\n'; fi ;;
         2|dedicated) choice=dedicated ;;
-        3)
-          if [ "$compatible" = 0 ]; then
+        3|both)
+          if [ "$compatible" = 1 ]; then
+            choice=both
+          elif [ "$answer" = 3 ]; then
             log 'Open /admin/config.php?display=modules over HTTPS on this PBX. In Module Admin, select the module and review the proposed version. Back up local overlays before applying an update. Rerun the installer after the update.'
             return 1
+          else
+            printf 'Using both interfaces requires a compatible Dashboard. Choose 2 for dedicated administration or 3 to review native updates.\n'
           fi
-          printf 'Choose 1 or 2.\n' ;;
+          ;;
         q|Q) return 1 ;;
-        *) printf 'Enter a listed choice, or press Enter for %s.\n' "$suggested" ;;
+        *) printf 'Enter a listed choice or q to quit.\n' ;;
       esac
     done
   fi
   choice="${choice:-$suggested}"
-  if [ "$choice" = freepbx ] && [ "$compatible" = 0 ]; then
+  if [[ "$choice" = freepbx || "$choice" = both ]] && [ "$compatible" = 0 ]; then
     log "FreePBX UI requires Framework 17.0.35 with Dashboard 17.0.5. Found $framework and $dashboard. Review updates at /admin/config.php?display=modules or retry with --admin-ui dedicated. Preserve newer installed modules."
     return 1
   fi
-  if [ "$choice" = dedicated ]; then
+  if [[ "$choice" = dedicated || "$choice" = both ]]; then
     if [ -e /var/www/html/sll-admin ] || [ -L /var/www/html/sll-admin ]; then log 'An existing site owns /var/www/html/sll-admin. Resolve that path before selecting dedicated administration.'; return 1; fi
     local auth_mode
     if ! auth_mode="$(php -r '$bootstrap_settings=["freepbx_auth"=>false,"skip_astman"=>true]; require "/etc/freepbx.conf"; $mode=strtolower((string)\FreePBX::Config()->get("AUTHTYPE")); if (in_array($mode,["database","usermanager"],true)) { echo "sll-auth-".$mode; }')" \
@@ -11450,14 +11533,30 @@ verify_dashboard_integration() {
     exit 1
   }
 
-  if [ "$SELECTED_ADMIN_UI" = dedicated ]; then
-    # The runtime checks the workspace markup. Only its verified status is needed here.
-    local_web_probe /sll-admin '' '^200$' application >/dev/null || {
+  if [[ "$SELECTED_ADMIN_UI" = dedicated || "$SELECTED_ADMIN_UI" = both ]]; then
+    # A paused workspace has a specific application reply, never a generic server rejection.
+    verification_operation pbx_web_verification_failed "Check /sll-admin on the qualified HTTPS site. Preserve the page settings and verify the matching optional installer asset."
+    local expected='^200$' state
+    if [ -e "$DATA_DIR/admin-workspace.json" ] || [ -L "$DATA_DIR/admin-workspace.json" ]; then
+      state="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 10 /usr/bin/php -r '
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/AdminWorkspace.php";
+echo \SLS\MassNotify\AdminWorkspace::status()["state"];')" || {
+        log 'The service account could not check the saved dedicated page settings. Preserve admin-workspace.json and check the installation log.'
+        return 1
+      }
+      case "$state" in
+        paused) expected='^403$' ;;
+        available) ;;
+        *) log 'Cannot verify dedicated page settings. Preserve the settings file and review the installation.'; return 1 ;;
+      esac
+    fi
+    local_web_probe /sll-admin '' "$expected" application >/dev/null || {
       log 'Dedicated SLL administration did not return the expected workspace over HTTPS.'
       return 1
     }
     log 'Dedicated SLL administration verified over the qualified HTTPS route.'
-    return 0
+    if [ "$SELECTED_ADMIN_UI" = dedicated ]; then return 0; fi
+    verification_operation dashboard_integration_failed "Check the Dashboard module, announcement widget files and native hook registration."
   fi
 
   php -r '
@@ -12863,6 +12962,8 @@ main() {
   verify_php_security_versions_before_mutation
   verification_operation freepbx_web_preflight_failed "Check the selected administration interface, its FreePBX login requirements and native module versions."
   choose_admin_ui || exit 1
+  verification_operation freepbx_web_preflight_failed "Obtain the matching optional sll-admin.html from this signed release or choose FreePBX only on a supported system."
+  stage_admin_ui_asset || exit 1
   verification_operation freepbx_web_preflight_failed "Check the FreePBX administrative page on the qualified local listeners and the PHP handler named in the installer log."
   preflight_local_web_authority || exit 1
   verify_freepbx_web_response
@@ -12920,7 +13021,7 @@ main() {
   apply_factory_branding_defaults
   validate_staged_central_config
   ensure_freepbx_prerequisites
-  if [ "$SELECTED_ADMIN_UI" = freepbx ]; then
+  if [[ "$SELECTED_ADMIN_UI" = freepbx || "$SELECTED_ADMIN_UI" = both ]]; then
     local ui_framework ui_dashboard
     ui_framework="$(module_registry_state framework)" || exit 1
     ui_dashboard="$(module_registry_state dashboard)" || exit 1

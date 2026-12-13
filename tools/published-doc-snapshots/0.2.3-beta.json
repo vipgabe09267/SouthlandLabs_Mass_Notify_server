@@ -1,0 +1,15 @@
+{
+  "files": {
+    "CHANGELOG.md": "f71e6415f130f6e3defc76402c1b4853f8cb140df2993f863ebff594ef2d5047",
+    "INSTALL.md": "706d2879b8f30b957b0e661799942dd0c2102caa2a573869105b7e5fd905cabc",
+    "README.md": "9e7e801aa040e7f469494fe4fdfeaea24f185afdb2ccaeddf754fdd61e9bff68",
+    "SECURITY.md": "9d66c745d8e0a629d778d0525b15b6d1c852a70608488d6c5ebc5b8e35a6ed12",
+    "docs/CONTROL_API.md": "531a0698b28ec3e40a16905492b127ef08b6ff48f3aa2261d9d56b347b4583e0",
+    "docs/FIRST_INSTALL_VERIFICATION.md": "266f5dd67fd9927cbf60969a7bbbd57ff52cc95c303878ddeb03d85d58b565ae",
+    "docs/INSTALLER_OPERATIONS.md": "bc317bc3946dbcdb9c9c7925a3b08e27c0cc854e92513f5c0b56f41b02a9815f",
+    "docs/QUALIFICATION_MATRIX.md": "a19b85b9d57007791291e152a5889a6ddd0a7c92bd710529af421037ef742ada",
+    "docs/openapi.json": "b7e3ee6ba13367ae6224c3030bf6bfb2af2e48bbeffe906cdc6668bea6d4edb6",
+    "docs/release-status.json": "430f00e94c6cbfb924f105a332a16e92ae5cc933967d4288bc51bb1ea0d58d00"
+  },
+  "installer_sha256": "f7a8d8485e8a41452ef7e4f37897ce312b3602b10550c4e7fcdcbbb156c7af07"
+}

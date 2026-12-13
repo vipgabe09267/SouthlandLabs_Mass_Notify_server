@@ -14,6 +14,8 @@ from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('recovery',ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_installer_recovery.py')
 r=importlib.util.module_from_spec(spec); spec.loader.exec_module(r)
+spec=importlib.util.spec_from_file_location('admin_mode_templates', ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_privileged_install.py')
+templates=importlib.util.module_from_spec(spec); spec.loader.exec_module(templates)
 
 class Fixture(unittest.TestCase):
     def setUp(self):
@@ -166,10 +168,6 @@ echo (new ServiceTemplateFixture())->contents();'''
         self.assertFalse((self.private/'static/managed-configuration-intent.json').exists())
 
     def test_admin_ui_intent_survives_retry_and_restores_original_mode(self):
-        from importlib.util import spec_from_file_location, module_from_spec
-        spec = spec_from_file_location('admin_mode_templates', ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_privileged_install.py')
-        templates = module_from_spec(spec)
-        spec.loader.exec_module(templates)
         native, dedicated = templates.APACHE.encode(), templates.DEDICATED_APACHE
         self.assertEqual(hashlib.sha256(native).hexdigest(), r.PUBLISHED_APACHE_CONFIGURATION_SHA256)
         self.assertEqual(hashlib.sha256(dedicated).hexdigest(), r.DEDICATED_APACHE_SHA256)
@@ -177,12 +175,60 @@ echo (new ServiceTemplateFixture())->contents();'''
         self.snapshot()
         self.helper.bind_managed_configuration(7, r.DEDICATED_APACHE_SHA256)
         original.write_bytes(dedicated)
+        asset = self.file('/etc/sls-mass-notify/admin-ui.html', (ROOT/'tools/sll-admin.html').read_bytes())
         self.helper.bind_managed_configuration(7, r.DEDICATED_APACHE_SHA256)
         with self.assertRaises(r.RecoveryError):
             self.helper.bind_managed_configuration(7, r.PUBLISHED_APACHE_CONFIGURATION_SHA256)
         self.assertEqual(original.read_bytes(), dedicated)
         self.helper.restore()
         self.assertEqual(original.read_bytes(), native)
+        self.assertFalse(asset.exists())
+
+    def test_rollback_reinstates_previously_installed_page_when_freepbx_only_fails(self):
+        original = self.file(r.APACHE_CONFIGURATION, templates.BOTH_APACHE)
+        html = (ROOT/'tools/sll-admin.html').read_bytes()
+        asset = self.file('/etc/sls-mass-notify/admin-ui.html', html)
+        self.snapshot()
+        self.helper.bind_managed_configuration(7, r.PUBLISHED_APACHE_CONFIGURATION_SHA256)
+        original.write_bytes(templates.APACHE.encode())
+        asset.unlink()
+        self.helper.restore()
+        self.assertEqual(original.read_bytes(),templates.BOTH_APACHE)
+        self.assertEqual(asset.read_bytes(),html)
+
+    def test_rollback_of_removal_recognizes_the_reviewed_prior_page(self):
+        original = self.file(r.APACHE_CONFIGURATION, templates.BOTH_APACHE)
+        old = b'previous approved view'
+        prior = (hashlib.sha256(old).hexdigest(),)
+        asset = self.file(r.ADMIN_UI_PATH, old)
+        with patch.object(r, 'PREVIOUS_ADMIN_UI_SHA256', prior, create=True):
+            self.snapshot()
+            self.helper.bind_managed_configuration(7, r.PUBLISHED_APACHE_CONFIGURATION_SHA256)
+            original.write_bytes(templates.APACHE.encode())
+            asset.unlink()
+            self.helper.restore()
+        self.assertEqual(original.read_bytes(), templates.BOTH_APACHE)
+        self.assertEqual(asset.read_bytes(), old)
+
+    def test_site_edits_to_an_optional_view_are_preserved_on_rollback(self):
+        self.snapshot()
+        self.helper.bind_managed_configuration(7, r.BOTH_APACHE_SHA256)
+        asset = self.file('/etc/sls-mass-notify/admin-ui.html', b'site edit')
+        with self.assertRaisesRegex(r.RecoveryError,'independent'):
+            self.helper.restore()
+        self.assertEqual(asset.read_bytes(), b'site edit')
+
+    def test_combined_ui_rollback_restores_the_previous_dedicated_page(self):
+        self.assertEqual(hashlib.sha256(templates.BOTH_APACHE).hexdigest(), r.BOTH_APACHE_SHA256)
+        original = self.file(r.APACHE_CONFIGURATION, templates.DEDICATED_APACHE)
+        self.snapshot()
+        self.helper.bind_managed_configuration(7, r.BOTH_APACHE_SHA256)
+        original.write_bytes(templates.BOTH_APACHE)
+        self.helper.bind_managed_configuration(7, r.BOTH_APACHE_SHA256)
+        with self.assertRaises(r.RecoveryError):
+            self.helper.bind_managed_configuration(7, r.DEDICATED_APACHE_SHA256)
+        self.helper.restore()
+        self.assertEqual(original.read_bytes(), templates.DEDICATED_APACHE)
 
     def test_previous_admin_configuration_receipt_identifies_only_the_native_template(self):
         self.snapshot()

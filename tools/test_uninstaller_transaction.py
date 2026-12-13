@@ -424,6 +424,37 @@ bash -n "$RECOVERY_SIGNER"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('keep', unsafe.read_text())
 
+    def test_apache_removal_accepts_each_signed_ui_template_and_preserves_site_edits(self):
+        source = RUNTIME / 'sls_privileged_install.py'
+        self.replace_signed_fixture('bin/sls_mass_notify/' + source.name, source.read_bytes())
+        templates = load('sls_privileged_install')
+        path = self.base / 'sls-apache.conf'
+        command = 'admit_root_runtime\nremove_managed_root_file "$SLS_TEST_ROOT_FILE" apache-available\n'
+        for body in (templates.APACHE.encode(), templates.DEDICATED_APACHE, templates.BOTH_APACHE):
+            path.write_bytes(body)
+            result = self.shell(command, env={'SLS_TEST_ROOT_FILE': str(path)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(path.exists())
+        custom = templates.BOTH_APACHE + b'# local edit\n'
+        path.write_bytes(custom)
+        result = self.shell(command, env={'SLS_TEST_ROOT_FILE': str(path)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(path.read_bytes(), custom)
+
+    def test_uninstaller_only_removes_authenticated_optional_page(self):
+        source = RUNTIME / 'sls_privileged_install.py'
+        self.replace_signed_fixture('bin/sls_mass_notify/' + source.name, source.read_bytes())
+        path = self.base / 'admin-ui.html'
+        command = 'admit_root_runtime\nremove_managed_root_file "$SLS_TEST_ROOT_FILE" admin-ui\n'
+        original = (ROOT / 'tools/sll-admin.html').read_bytes()
+        for data, remove in ((original+b'site edit', False), (original, True)):
+            path.write_bytes(data)
+            path.chmod(0o644)
+            result = self.shell(command, env={'SLS_TEST_ROOT_FILE':str(path)})
+            self.assertEqual(result.returncode == 0, remove, result.stderr)
+            self.assertEqual(path.exists(), not remove)
+            if not remove: self.assertEqual(path.read_bytes(),data)
+
     def test_logrotate_removal_accepts_only_the_exact_bounded_template(self):
         path = self.base / 'sls-logrotate'
         canonical = (
@@ -780,7 +811,7 @@ release_uninstall_workers
         bodies = {key: (previous / 'module' / key).read_bytes() for key in self.names}
         bodies[name] = source
         inventory = json.loads((previous / 'inventory.json').read_bytes())
-        inventory['files'][name]['sha256'] = TRUST.digest(source)
+        inventory['files'][name] = {'sha256': TRUST.digest(source), 'target': 'admin/modules/slsmassnotifyserver/' + name}
         self.generation = self.store / TRUST.store_manifest(self.store, inventory, json.dumps(inventory).encode())
         for key, body in bodies.items():
             target = self.generation / 'module' / key

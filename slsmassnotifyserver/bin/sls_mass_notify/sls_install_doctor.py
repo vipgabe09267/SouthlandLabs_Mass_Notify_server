@@ -68,7 +68,7 @@ JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
 PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
-PROBE_DIGEST = '2634b516c9765d07adb90a2ca204abd620914b508ea386d5a097dec269461362'
+PROBE_DIGEST = 'de3bcc912cc61376e8490648bbd568e2d934a62c3943e41ee4e8af7483e840ea'
 ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
                   'apache_no_qualified_route','apache_rewrite_unqualified'}
 
@@ -327,9 +327,9 @@ def probe_timeouts(budget):
     if budget == 'quick':
         return 5, 5
     if budget == 'deep' and os.geteuid() == 0:
-        # Keep a fixed allowance for storage traversal, interpreter startup and
-        # configuration checks without enlarging the web report's budget.
-        return 15, 18
+        # The first inventory scan after a reboot can spend over 15 seconds
+        # reading the signed module, Framework and Dashboard files from disk.
+        return 30, 18
     raise ValueError('Unknown or unauthorized diagnostic budget')
 
 
@@ -545,8 +545,14 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick', public_host=
     add('authenticated_collector',collector.get('ok') is True,collector,collector_remedy)
     collector_check=checks[-1]
     release_identity=observations['release']
-    add('release_trust',release_identity.get('ok') is True,release_identity,
-        'Use sudo slsconsole doctor --json for root-only publisher/stock inventory verification. Preserve rejected evidence and restore matching signed module/runtime files; never approve arbitrary installed hashes.',
+    trust_remedy = ('Signed file verification timed out. The installation remains unverified. '
+                    'Run sudo slsconsole doctor --json again when disk activity settles. '
+                    'If it times out again, check storage performance and preserve the diagnosis.'
+                    if release_identity.get('failure_code') == 'release_trust_probe_timeout' else
+                    'Use sudo slsconsole doctor --json for root-only publisher and stock inventory verification. '
+                    'Preserve rejected evidence and restore matching signed module and runtime files. '
+                    'Never approve arbitrary installed hashes.')
+    add('release_trust',release_identity.get('ok') is True,release_identity,trust_remedy,
         'warning' if release_identity.get('root_required') else 'error')
     state=installation_state()
     add('unfinished_installation',state['ok'],{key:state[key] for key in ('unfinished','unsafe_evidence','latest_transaction','last_failure')},

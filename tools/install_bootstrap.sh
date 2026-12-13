@@ -172,13 +172,13 @@ PY
 
 bootstrap_main() (
   [ "$EUID" -eq 0 ] || { printf 'Run the verified bootstrap as root on the PBX.\n' >&2; exit 2; }
-  [ "$#" -ge 1 ] && [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta)?$ ]] || { printf 'Usage: bash install_bootstrap.sh VERSION [--upgrade] [--lite|--standard] [--admin-ui freepbx|dedicated] [--inspect | --recover TRANSACTION [recovery options]]; or VERSION --upgrade --review-retained; or VERSION --upgrade --approve-retained SHA256 --operator NAME --reason TEXT\n' >&2; exit 2; }
+  [ "$#" -ge 1 ] && [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta)?$ ]] || { printf 'Usage: bash install_bootstrap.sh VERSION [--upgrade] [--lite|--standard] [--admin-ui freepbx|dedicated|both] [--inspect | --recover TRANSACTION [recovery options]]; or VERSION --upgrade --review-retained; or VERSION --upgrade --approve-retained SHA256 --operator NAME --reason TEXT\n' >&2; exit 2; }
   local version="$1" directory release_tag existing_mode=0; shift
   if [ "${1:-}" = --upgrade ]; then existing_mode=1; shift; fi
   local -a installer_arguments=()
   if [ "${1:-}" = --lite ] || [ "${1:-}" = --standard ]; then installer_arguments+=("$1"); shift; fi
   if [ "${1:-}" = --admin-ui ]; then
-    case "${2:-}" in freepbx|dedicated) installer_arguments+=("$1" "$2"); shift 2 ;; *) printf 'Use --admin-ui freepbx or --admin-ui dedicated.\n' >&2; exit 2 ;; esac
+    case "${2:-}" in freepbx|dedicated|both) installer_arguments+=("$1" "$2"); shift 2 ;; *) printf 'Use --admin-ui freepbx, --admin-ui dedicated or --admin-ui both.\n' >&2; exit 2 ;; esac
     if [ "$#" -ne 0 ]; then printf 'Choose an interface on a fresh installation or upgrade.\n' >&2; exit 2; fi
   fi
   if [ "${1:-}" = --review-retained ]; then

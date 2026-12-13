@@ -269,7 +269,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 	<div class="row">
 		<div class="col-sm-12">
 			<h1 class="sls-general-title"><i class="fa fa-cogs text-primary" aria-hidden="true"></i> <?php echo _('General Settings'); ?></h1>
-			<p class="text-muted sls-settings-intro"><?php echo _('Manage phone delivery, audio, desktop clients, remote access, updates, and recovery settings.'); ?></p>
+			<p class="text-muted sls-settings-intro"><?php echo _('Manage delivery, administration, desktop clients, access, updates and recovery.'); ?></p>
 			<div class="clearfix"></div>
 
 			<?php foreach ([$saveResult, $applyResult, $tokenResult, $importResult] as $result) { ?>
@@ -283,12 +283,13 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 				<?php } ?>
 			<?php } ?>
 
+<?php include __DIR__ . '/settings_navigation.php'; ?>
+<?php include __DIR__ . '/admin_workspace.php'; ?>
 			<form method="post" id="sls-other-settings-form" enctype="multipart/form-data">
 				<input type="hidden" name="sls_general_form_present" value="1">
 				<input type="hidden" name="slsmassnotifyserver_action" value="save_other_settings">
 				<input type="hidden" name="slsmassnotifyserver_csrf" value="<?php echo htmlspecialchars($csrfToken); ?>">
 
-<?php include __DIR__ . '/settings_navigation.php'; ?>
 <section class="sls-settings-section" id="sls-settings-phones" data-settings-section="phones" aria-labelledby="sls-settings-tab-phones">
 				<h3 class="sls-settings-heading"><i class="fa fa-phone text-primary" aria-hidden="true"></i> <?php echo _('Phone Delivery'); ?></h3>
 				<?php if ($liteMode) { ?><div class="alert alert-info sls-profile-status"><i class="fa fa-leaf" aria-hidden="true"></i> <strong><?php echo _('Lite mode'); ?></strong> <?php echo _('This PBX uses the 2 GiB deployment profile. Capacity is limited to 25 desktops and 25 phone contacts; speech uses one renderer and two waiting jobs. Enterprise Labs and enterprise SSO are unavailable; saved Enterprise configuration is retained. Run the signed installer with --standard after the PBX meets Standard requirements to change profiles.'); ?></div><?php } else { ?><div class="alert alert-success sls-profile-status"><i class="fa fa-server" aria-hidden="true"></i> <strong><?php echo _('Standard mode'); ?></strong> <?php echo _('This PBX uses the standard deployment profile.'); ?></div><?php } ?>
@@ -312,10 +313,11 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 				<div class="row">
 					<div class="col-md-6">
 						<div class="form-group">
-							<label><?php echo _('Public PBX Hostname'); ?></label>
-							<div class="input-group"><span class="input-group-addon"><i class="fa fa-globe" aria-hidden="true"></i></span><input id="sls-advertised-host" name="advertised_pbx_host" class="form-control" maxlength="253" value="<?php echo htmlspecialchars($addressFields['host'], ENT_QUOTES, 'UTF-8'); ?>" disabled></div>
-							<p class="help-block"><?php echo _('Saved by SLL for API links and hosted images. Changing DNS or the operating-system hostname does not update this address.'); ?></p>
-							<label><input type="checkbox" id="sls-address-change" name="sls_address_change" value="1"> <?php echo _('Change advertised address'); ?></label>
+							<label for="sls-advertised-host"><?php echo _('Desktop app and API hostname'); ?></label>
+							<div class="input-group"><span class="input-group-addon"><i class="fa fa-globe" aria-hidden="true"></i></span><input id="sls-advertised-host" aria-describedby="sls-host-purpose" name="advertised_pbx_host" class="form-control" maxlength="253" value="<?php echo htmlspecialchars($addressFields['host'], ENT_QUOTES, 'UTF-8'); ?>" disabled></div>
+							<p class="help-block" id="sls-host-purpose"><?php echo _('Use the HTTPS hostname your desktop app connects to. SLL also uses it for API links and phone images. Changing it leaves SIP registration unchanged.'); ?></p>
+							<p><?php echo _('FreePBX administration'); ?> <strong data-admin-origin style="overflow-wrap:anywhere"><?php echo _('Current browser address'); ?></strong> · <a href="#settings-administration"><?php echo _('Manage /sll-admin'); ?></a></p>
+							<label><input type="checkbox" id="sls-address-change" name="sls_address_change" value="1"> <?php echo _('Edit hostname and ports'); ?></label>
 							<div id="sls-address-editor" hidden>
 								<div class="sls-address-ports">
 									<div><label for="sls-advertised-api-port"><?php echo _('Desktop HTTPS port'); ?></label><input id="sls-advertised-api-port" class="form-control" type="number" name="advertised_api_port" min="1" max="65535" value="<?php echo (int)$addressFields['api_port']; ?>" disabled></div>
@@ -1588,5 +1590,5 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 </script>
 
 <script><?php readfile(__DIR__.'/save_state.js'); ?>
-window.SlsSaveState.attach(document.getElementById('sls-general-settings'),{mode:'apply',initial:'<?php echo $hasPendingChanges?'pending':'active'; ?>',submit:'#sls-other-settings-form'});
+window.SlsSaveState.attach(document.getElementById('sls-general-settings'),{mode:'apply',initial:'<?php echo $hasPendingChanges?'pending':'active'; ?>',submit:'#sls-other-settings-form',ignore:'#sls-settings-administration'});
 (function(){var form=document.getElementById('sls-update-action-form'),root=document.getElementById('sls-general-settings');if(!form)return;form.addEventListener('submit',function(event){var action=event.submitter?event.submitter.value:'',discard=root&&['unsaved','editor'].includes(root.dataset.saveState);if(discard&&!window.confirm('Discard unsaved General Settings and continue?')){event.preventDefault();return;}if(action==='manual_update'&&!window.confirm('Install the selected signed release now? FreePBX services and dialplan may reload during installation.')){event.preventDefault();return;}if(discard)window.SlsSaveState.set(root,'active');});}());</script>

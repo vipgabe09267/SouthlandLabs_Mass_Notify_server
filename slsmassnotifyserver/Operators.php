@@ -76,6 +76,47 @@ trait SlsOperators
         } catch (\Throwable $error) { return false; }
     }
 
+    private function canManageAdminWorkspace(): bool
+    {
+        $user = $_SESSION['AMP_user'] ?? null;
+        try {
+            return !isset($GLOBALS['sls_operator_portal_principal'])
+                && in_array(strtolower((string)($_SERVER['HTTPS'] ?? '')), ['on', '1'], true)
+                && in_array(strtolower((string)($GLOBALS['amp_conf']['AUTHTYPE'] ?? '')), ['database','usermanager'], true)
+                && is_object($user) && $user->checkSection('slsmassnotifyserver_other')
+                && ($this->currentOperator()['id'] ?? '') === 'recovery_admin';
+        } catch (\Throwable $e) { return false; }
+    }
+
+    private function adminWorkspaceSettings(): array
+    {
+        $status = \SLS\MassNotify\AdminWorkspace::status();
+        $status['can_manage'] = $this->canManageAdminWorkspace();
+        try {
+            $rows = $this->FreePBX->Database()->query(
+                "SELECT modulename, version FROM modules WHERE enabled=1 AND modulename IN ('framework','dashboard')"
+            )->fetchAll(\PDO::FETCH_KEY_PAIR);
+            foreach (['framework', 'dashboard'] as $module) {
+                if (is_string($rows[$module] ?? null) && preg_match('/^[a-zA-Z0-9_.+-]{1,64}$/D', $rows[$module])) {
+                    $status[$module] = $rows[$module];
+                }
+            }
+        } catch (\Throwable $e) { /* The signed installer checks live compatibility independently. */ }
+        return $status;
+    }
+
+    public function saveAdminWorkspace(array $input): array
+    {
+        if (!$this->canManageAdminWorkspace()) {
+            return ['success'=>false, 'message'=>_('Use HTTPS and a full FreePBX administrator account to manage this page.')];
+        }
+        return \SLS\MassNotify\AdminWorkspace::save([
+            'access'=>$input['workspace_access'] ?? null,
+            'start'=>$input['workspace_start'] ?? null,
+            'revision'=>$input['workspace_revision'] ?? null,
+        ]);
+    }
+
     public function enforceOperatorPageAccess(string $page): void
     {
         if ($this->operatorPageAllowed($page)) { return; }

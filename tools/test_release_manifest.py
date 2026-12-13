@@ -125,14 +125,33 @@ class CandidateIdentity(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'dispatcher authority'):
                     gate.verify_probe_authority(changed,(ROOT/'tools/install_release.sh').read_bytes())
 
+    def test_optional_admin_template_must_match_both_signed_components(self):
+        spec=importlib.util.spec_from_file_location('optional_ui_fixture',ROOT/'tools/check_release_identity.py')
+        gate=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        installer=(ROOT/'tools/install_release.sh').read_bytes()
+        html=(ROOT/'tools/sll-admin.html').read_bytes()
+        digest=hashlib.sha256(html).hexdigest().encode()
+        read=lambda name:(ROOT/gate.MODULE/name).read_bytes()
+        gate.verify_admin_page(read,installer,html)
+        for source in gate.ADMIN_SOURCES:
+            def changed(name):
+                return read(name).replace(digest,b'1'*64) if source==name else read(name)
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError,'administration page'):
+                gate.verify_admin_page(changed,installer,html)
+        for script,view in [(installer.replace(digest,b'2'*64),html),(installer,html+b'\n')]:
+            with self.assertRaisesRegex(ValueError,'administration page'):
+                gate.verify_admin_page(read,script,view)
+
     def test_package_contents_are_checked_before_publisher_signing(self):
         spec=importlib.util.spec_from_file_location('archive_identity_fixture',ROOT/'tools/check_release_identity.py')
         identity=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(identity)
         version=identity.source_version(ROOT)
-        members=sorted({'module.xml',*identity.COMPONENTS,*identity.METADATA,*identity.PROBE_SOURCES,*identity.CONFIG_READERS,identity.RESOURCE_READER})
+        members=sorted({'module.xml',*identity.COMPONENTS,*identity.METADATA,*identity.PROBE_SOURCES,*identity.CONFIG_READERS,*identity.ADMIN_SOURCES,identity.RESOURCE_READER})
         with tempfile.TemporaryDirectory() as work:
             package=Path(work)/(identity.MODULE+'-'+version+'.tgz')
+            (Path(work)/'sll-admin.html').write_bytes((ROOT/'tools/sll-admin.html').read_bytes())
             for mismatch,duplicate in [(False,False),(True,False),(False,True)]:
                 with self.subTest(mismatch=mismatch,duplicate=duplicate):
                     with tarfile.open(package,'w:gz') as bundle:
@@ -355,6 +374,12 @@ class ReleaseManifestTests(unittest.TestCase):
             result=subprocess.run(['bash','-c',script],env=env,capture_output=True,text=True,timeout=5)
             self.assertNotEqual(result.returncode,0,result.stderr)
         self.assertIn('--tag "$SLS_RELEASE_TAG"',source)
+
+    def test_optional_ui_asset_provenance_requires_the_installer_pin(self):
+        source=(ROOT/'.github/workflows/release-provenance.yml').read_text()
+        self.assertIn('--pattern sll-admin.html',source)
+        self.assertIn('ADMIN_UI_SHA256',source)
+        self.assertIn('sha256sum --check',source)
 
     def test_release_workflow_downloads_canonical_package_for_exact_alias(self):
         source=(ROOT/'.github/workflows/release-provenance.yml').read_text()

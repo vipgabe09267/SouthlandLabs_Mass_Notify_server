@@ -70,16 +70,22 @@ class DispatchTests(unittest.TestCase):
         source=(ROOT/'tools/build_tgz.sh').read_text()
         start=source.index('if find "${ROOT_DIR}/${MODULE}" -type f')
         version=ET.parse(ROOT/'slsmassnotifyserver/module.xml').findtext('version')
-        script='''ROOT_DIR="$1"; MODULE=slsmassnotifyserver; VERSION="$2"; PACKAGE="$3"; UNSIGNED=1
+        script='''ROOT_DIR="$1"; MODULE=slsmassnotifyserver; VERSION="$2"; PACKAGE="$3"; DIST_DIR="$4"; UNSIGNED=1
 command python3 -I "$ROOT_DIR/tools/verify_passkey_vendor.py"
 '''+source[start:]
         with tempfile.TemporaryDirectory(prefix='sls-actual-package-') as folder:
             package=Path(folder)/f'slsmassnotifyserver-{version}.tgz'
-            result=subprocess.run(['bash','-euc',script,'fixture',str(ROOT),version,str(package)],
+            result=subprocess.run(['bash','-euc',script,'fixture',str(ROOT),version,str(package),folder],
                 capture_output=True,text=True,timeout=60)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertTrue(package.is_file())
             self.assertIn(str(package),result.stdout)
+            page = package.parent / 'sll-admin.html'
+            self.assertEqual(page.read_bytes(), (ROOT / 'tools/sll-admin.html').read_bytes())
+            self.assertIn(str(page), result.stdout)
+            with tarfile.open(package) as archive:
+                self.assertFalse(any(Path(item.name).name in ('sll-admin.html', 'admin-ui.html')
+                                     for item in archive))
 
     def archive_script(self):
         source = (ROOT / 'tools/build_tgz.sh').read_text()

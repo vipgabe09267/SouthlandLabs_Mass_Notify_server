@@ -39,6 +39,8 @@ CONFIG = DATA + '/mass-notifications.config'
 SERVICE = 'sls-mass-notify-phone-events.service'
 SERVICE_PATH = '/etc/systemd/system/' + SERVICE
 APACHE_PATH = '/etc/apache2/conf-available/sls-mass-notify.conf'
+ADMIN_UI_PATH = '/etc/sls-mass-notify/admin-ui.html'
+ADMIN_UI_SHA256 = '22feaa7b87a67f758f4858eca6e781a88f3dd869f173ab3ddb87d83f25e505b4'
 LOGROTATE_PATH = '/etc/logrotate.d/sls-mass-notify'
 SIGNER_PATH = '/usr/local/sbin/sign_sls_mass_notify_local_sig.sh'
 CONSOLE_PATH = '/usr/local/bin/slsconsole'
@@ -123,7 +125,11 @@ APACHE = '''# SLL Mass Notify Server
 
 
 ADMIN_ALIAS = 'AliasMatch "^/sll-admin/?$" "/var/www/html/mass-notify/index.php"\n'
+# Keep the UI choice in the same atomic, recoverable template as the alias.
+BOTH_MARKER = '# SLL admin UI: both\n'
 DEDICATED_APACHE = (APACHE + ADMIN_ALIAS).encode()
+BOTH_APACHE = (APACHE + ADMIN_ALIAS + BOTH_MARKER).encode()
+ADMIN_TEMPLATES = {'freepbx': APACHE.encode(), 'dedicated': DEDICATED_APACHE, 'both': BOTH_APACHE}
 
 
 # Exact shipped Apache configuration from the supported tagged releases.
@@ -137,7 +143,7 @@ PREVIOUS_APACHE_SHA256 = {
 
 
 def reviewed_apache_configuration(body):
-    return body in (APACHE.encode(), DEDICATED_APACHE) or hashlib.sha256(body).hexdigest() in PREVIOUS_APACHE_SHA256
+    return body in ADMIN_TEMPLATES.values() or hashlib.sha256(body).hexdigest() in PREVIOUS_APACHE_SHA256
 
 
 class InstallError(RuntimeError):
@@ -1074,9 +1080,10 @@ class PrivilegedInstall:
         except recovery.RecoveryError as error:
             raise InstallError('unable to coordinate or classify root crontab: '+str(error)) from error
 
-    def prepare(self, configuration_snapshot=None):
+    def prepare(self, configuration_snapshot=None, admin_ui_asset=None):
         # Source authentication completes in __init__ before any mutation.
         self.preflight()
+        page = self.admin_page(admin_ui_asset)
         days=self.retention()
         observed={}
         if configuration_snapshot is not None:
@@ -1109,20 +1116,81 @@ class PrivilegedInstall:
         self.files.cleanup_legacy_links()
         self.files.secure_tree(DATA)
         self.files.secure_tree(WEB + '/sls_mass_notify', public=True)
+        self.install_admin_page(page, observed.get(ADMIN_UI_PATH))
         for path,body,review in self.managed_configuration(days):
             self.files.write(path,body,0o644,reviewed=review,expected=observed.get(path))
         self.admit()
 
     def apache_body(self):
-        if self.admin_ui is None:
-            try:
-                if self.files.read(APACHE_PATH, 16384) == DEDICATED_APACHE:
-                    return DEDICATED_APACHE
-            except FileNotFoundError:
-                pass
-        elif self.admin_ui not in ('freepbx', 'dedicated'):
-            raise InstallError('unknown administration interface')
-        return DEDICATED_APACHE if self.admin_ui == 'dedicated' else APACHE.encode()
+        if self.admin_ui is not None:
+            if self.admin_ui not in ADMIN_TEMPLATES:
+                raise InstallError('unknown administration interface')
+            return ADMIN_TEMPLATES[self.admin_ui]
+        try:
+            installed = self.files.read(APACHE_PATH, 16384)
+        except FileNotFoundError:
+            return APACHE.encode()
+        return installed if installed in ADMIN_TEMPLATES.values() else APACHE.encode()
+
+    @staticmethod
+    def reviewed_page(body):
+        return hashlib.sha256(body).hexdigest() == ADMIN_UI_SHA256
+
+    def replaceable_page(self, body):
+        return self.reviewed_page(body) or hashlib.sha256(body).hexdigest() in self.recovery.PREVIOUS_ADMIN_UI_SHA256
+
+    def existing_admin_page(self, *, outgoing=False):
+        try:
+            info = self.files.metadata(ADMIN_UI_PATH)
+        except FileNotFoundError:
+            return None
+        if info is None:
+            return None
+        review = self.replaceable_page if outgoing else self.reviewed_page
+        if (not self.files.regular(info) or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (0, 0, 0o644)
+                or not review(self.files.read(ADMIN_UI_PATH, 14336))):
+            raise InstallError('refusing independently edited or unrecognized administration page')
+        return info
+
+    def admin_page(self, asset=None):
+        if self.apache_body() == APACHE.encode():
+            if asset is not None:
+                raise InstallError('native-only installations cannot install the optional page')
+            return None
+        if asset is None:
+            if self.existing_admin_page() is None:
+                raise InstallError('missing optional administration page, use the matching signed installer')
+            body = self.files.read(ADMIN_UI_PATH, 14336)
+        else:
+            body = self.trust.read(asset, 14336)
+        if not self.reviewed_page(body):
+            raise InstallError('optional administration page does not match the authenticated release')
+        return body
+
+    def install_admin_page(self, page, expected):
+        if page is not None:
+            self.files.write(ADMIN_UI_PATH, page, 0o644, reviewed=self.replaceable_page, expected=expected)
+            return
+        info = self.existing_admin_page(outgoing=True)
+        if info is None:
+            return
+        if self.admin_ui != 'freepbx':
+            raise InstallError('unexpected optional page, select a mode explicitly using the signed installer')
+        parent = self.files.directory(str(Path(ADMIN_UI_PATH).parent))
+        try:
+            name = Path(ADMIN_UI_PATH).name
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            identity = self.recovery.Recovery.observed_identity
+            if identity(current) != identity(info) or (expected is not None and identity(current) != expected.get('identity')):
+                raise InstallError('optional administration page changed before removal')
+            os.unlink(name, dir_fd=parent)
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+
+    def verify_admin_page(self):
+        if (self.existing_admin_page() is not None) != (self.apache_body() != APACHE.encode()):
+            raise InstallError('optional administration page does not match the installed interface')
 
     def managed_configuration(self, days):
         return ((SERVICE_PATH,UNIT.encode(),self.recovery.SUPPORTED_UNITS.__contains__),
@@ -1130,6 +1198,7 @@ class PrivilegedInstall:
                 (LOGROTATE_PATH,self.recovery.rotation_body(days),self.recovery.reviewed_rotation))
 
     def preflight(self):
+        self.existing_admin_page(outgoing=True)
         for path,_,review in self.managed_configuration(self.retention()):
             try: body=self.files.read(path,128*1024)
             except FileNotFoundError: continue
@@ -1193,6 +1262,7 @@ class PrivilegedInstall:
         self.run(['/bin/bash', script, '--workers-paused',*assets], timeout=1830, network=online)
 
     def activate(self):
+        self.verify_admin_page()
         self.admit()
         if self.files.read(SERVICE_PATH) != UNIT.encode() or self.files.read(APACHE_PATH) != self.apache_body():
             raise InstallError('protected service configuration differs; run the prepare phase first')
@@ -1205,6 +1275,7 @@ class PrivilegedInstall:
         self.root_cron(apply=True)
 
     def verify(self):
+        self.verify_admin_page()
         self.admit()
         for path, user in self.copy_directories():
             descriptor = self.files.directory(path)
@@ -1249,7 +1320,8 @@ def main():
     parser.add_argument('phase', choices=('plan', 'preflight', 'prepare', 'admit', 'dependencies', 'activate', 'verify', 'timezone'))
     parser.add_argument('--apply', action='store_true', help='required for prepare/dependencies/activate')
     parser.add_argument('--offline-assets',type=Path,help='Root-protected directory containing hash-locked wheels and pinned voices; dependencies phase only.')
-    parser.add_argument('--admin-ui', choices=('freepbx', 'dedicated'), help='Administration interface selected by the release installer.')
+    parser.add_argument('--admin-ui', choices=tuple(ADMIN_TEMPLATES), help='Administration interface selected by the release installer.')
+    parser.add_argument('--admin-ui-asset', type=Path, help='Optional publisher-pinned HTTPS view for the prepare phase.')
     parser.add_argument('--resource-profile', choices=('standard', 'lite'), help='Selected installation profile for speech dependency storage checks.')
     args = parser.parse_args()
     if os.geteuid() != 0: raise InstallError('protected installation operations require root')
@@ -1257,6 +1329,7 @@ def main():
     trust = load_trust()
     action = PrivilegedInstall(trust, args.trust_root, admin_ui=args.admin_ui)
     if args.configuration_snapshot is not None and args.phase != 'prepare': raise InstallError('--configuration-snapshot is only valid during prepare')
+    if args.admin_ui_asset is not None and args.phase != 'prepare': raise InstallError('--admin-ui-asset is only valid during prepare')
     if args.offline_assets is not None and args.phase != 'dependencies': raise InstallError('--offline-assets is only supported by the dependencies phase')
     if args.resource_profile is not None and args.phase != 'dependencies':
         raise InstallError('--resource-profile is only supported by the dependencies phase')
@@ -1265,7 +1338,7 @@ def main():
     if args.phase == 'plan':
         print(json.dumps(action.plan(), indent=2))
     elif args.phase == 'prepare':
-        action.prepare(configuration_snapshot=args.configuration_snapshot)
+        action.prepare(configuration_snapshot=args.configuration_snapshot, admin_ui_asset=args.admin_ui_asset)
         print(json.dumps({'ok':True,'phase':args.phase,'generation':action.source.parent.name}))
     elif args.phase == 'dependencies':
         action.dependencies(args.offline_assets, resource_profile=args.resource_profile)

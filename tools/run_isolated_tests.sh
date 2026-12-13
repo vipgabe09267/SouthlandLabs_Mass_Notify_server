@@ -72,7 +72,9 @@ for target in sorted(targets, key=lambda value: (value.count('/'), len(value)), 
         os.close(descriptor)
     if actual not in targets[target]:
         continue  # Covered mounts are protected by their visible ancestor.
-    command = ['mount', '-t', 'tmpfs', '-o', 'ro,mode=000,size=4k', 'tmpfs', target] if targets[target][actual] == 'autofs' else ['mount', '-o', 'remount,bind,ro', target]
+    # Once /run is read-only, util-linux cannot update its userspace mount
+    # table there. These private mounts are tracked by the kernel only.
+    command = ['mount', '-n', '-t', 'tmpfs', '-o', 'ro,mode=000,size=4k', 'tmpfs', target] if targets[target][actual] == 'autofs' else ['mount', '-n', '-o', 'remount,bind,ro', target]
     subprocess.run(command, check=True, timeout=15)
 SLS_READONLY_MOUNTS
 # Keep one descriptor to public vendor metadata across nested /tmp and PBX
@@ -141,6 +143,13 @@ if [[ -e "$admin_conf" || -L "$admin_conf" ]]; then
   touch /tmp/sls-fixture-apache.conf
   mount --bind /tmp/sls-fixture-apache.conf "$admin_conf"
 fi
+# Dashboard loads this helper from a fixed module path. Always test the
+# checkout when a different version is installed on the host.
+admin_workspace=/var/www/html/admin/modules/slsmassnotifyserver/AdminWorkspace.php
+if [[ -e "$admin_workspace" || -L "$admin_workspace" ]]; then
+  [[ -f "$admin_workspace" && ! -L "$admin_workspace" ]] || { printf 'Unexpected SLL workspace file type.\n' >&2; exit 2; }
+  mount --bind "$ROOT_DIR/slsmassnotifyserver/AdminWorkspace.php" "$admin_workspace"
+fi
 mount -t tmpfs -o mode=755,size=32M tmpfs /usr/local/bin/sls_mass_notify
 cp -a "$ROOT_DIR/slsmassnotifyserver/bin/sls_mass_notify/." /usr/local/bin/sls_mass_notify/
 (
@@ -184,7 +193,7 @@ if [[ "${1:-}" == --build ]]; then
     | tar -C "$workspace" -xf -
   chown -R root:root "$workspace"
   bash "$workspace/tools/build_tgz.sh" --unsigned
-  cp "$workspace"/dist/slsmassnotifyserver-*.tgz "$BUILD_OUTPUT/"
+  cp "$workspace"/dist/slsmassnotifyserver-*.tgz "$workspace"/dist/sll-admin.html "$BUILD_OUTPUT/"
   printf 'Isolated build passed; unsigned candidate copied to %s. Sign and verify the release manifest before publication.\n' "$BUILD_OUTPUT"
   exit 0
 fi

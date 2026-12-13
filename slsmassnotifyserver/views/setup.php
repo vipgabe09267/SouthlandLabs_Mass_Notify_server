@@ -282,9 +282,9 @@ $setupAddress = \FreePBX\modules\SlsAdvertisedAddress::fields($settings);
 
 				<h3><i class="fa fa-key text-muted" aria-hidden="true"></i> <?php echo _('Remote API'); ?></h3>
 				<div class="form-group">
-					<label for="sls-setup-host"><i class="fa fa-globe text-primary" aria-hidden="true"></i> <?php echo _('Advertised PBX hostname'); ?></label>
+					<label for="sls-setup-host"><i class="fa fa-globe text-primary" aria-hidden="true"></i> <?php echo _('Desktop app and API hostname'); ?></label>
 					<input id="sls-setup-host" name="advertised_pbx_host" class="form-control" maxlength="253" value="<?php echo htmlspecialchars($setupAddress['host'], ENT_QUOTES, 'UTF-8'); ?>" disabled>
-					<p class="help-block"><?php echo _('SLL saves this address in the .config file. A later DNS or operating-system hostname change does not update it automatically.'); ?></p>
+					<p class="help-block"><?php echo _('Enter the HTTPS hostname used by the desktop app. SLL also uses it for API links and phone images. This leaves SIP registration unchanged.'); ?></p>
 					<label class="checkbox-inline"><input id="sls-setup-address-change" name="sls_address_change" type="checkbox" value="1" aria-controls="sls-setup-ports"> <?php echo _('Set hostname or forwarded ports'); ?></label>
 					<fieldset id="sls-setup-ports" disabled hidden>
 						<div class="row">
@@ -423,7 +423,12 @@ $setupAddress = \FreePBX\modules\SlsAdvertisedAddress::fields($settings);
 		addressPorts.disabled = !enabled;
 		addressPorts.hidden = !enabled;
 		addressToggle.setAttribute('aria-expanded', enabled ? 'true' : 'false');
-		if (!enabled) { addressPreview.textContent = savedPreview; return; }
+		if (!enabled) {
+			addressHost.value = addressHost.defaultValue;
+			addressPorts.querySelectorAll('input').forEach(function (port) { port.value = port.defaultValue; });
+			addressPreview.textContent = savedPreview;
+			return;
+		}
 		function address(kind, scheme, path) {
 			var port = document.getElementById('sls-setup-port-' + kind).value;
 			return scheme + '://' + addressHost.value.trim().toLowerCase() + (port === (scheme === 'https' ? '443' : '80') ? '' : ':' + port) + path;

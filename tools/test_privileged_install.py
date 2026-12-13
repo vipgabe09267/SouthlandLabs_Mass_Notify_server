@@ -534,6 +534,66 @@ class PrivilegedInstall(unittest.TestCase):
             with self.assertRaisesRegex(INSTALL.InstallError,'unrelated'): self.action.prepare()
             self.assertEqual(self.fs.read(path),b'administrator unrelated content')
             self.fs.path(path).unlink()
+    def test_selected_admin_ui_persists_through_repair_and_mode_switches(self):
+        asset = ROOT / 'tools/sll-admin.html'
+        optional = self.fs.path('/etc/sls-mass-notify/admin-ui.html')
+        for mode, expected in (('dedicated', INSTALL.DEDICATED_APACHE), ('both', INSTALL.BOTH_APACHE),
+                               ('freepbx', INSTALL.APACHE.encode())):
+            self.action.admin_ui = mode
+            self.action.prepare(admin_ui_asset=asset if mode != 'freepbx' else None)
+            self.assertEqual(self.fs.read(INSTALL.APACHE_PATH), expected)
+            self.assertEqual(self.new_action().apache_body(), expected)
+            self.assertTrue(INSTALL.reviewed_apache_configuration(expected))
+            self.assertFalse(INSTALL.reviewed_apache_configuration(expected + b'# local edit\n'))
+            self.new_action().prepare()
+            self.assertEqual(optional.exists(), mode != 'freepbx')
+            if optional.exists():
+                self.assertEqual(optional.read_bytes(), asset.read_bytes())
+                self.assertEqual((optional.stat().st_uid, optional.stat().st_gid, stat.S_IMODE(optional.stat().st_mode)), (0,0,0o644))
+
+    def test_signed_update_can_replace_or_remove_a_reviewed_prior_page_but_never_activate_it(self):
+        fresh = ROOT / 'tools/sll-admin.html'
+        old = b'previous approved view'
+        prior = (hashlib.sha256(old).hexdigest(),)
+        self.action.admin_ui = 'both'
+        self.action.prepare(admin_ui_asset=fresh)
+        page = self.fs.path(INSTALL.ADMIN_UI_PATH)
+        with mock.patch.object(self.action.recovery, 'PREVIOUS_ADMIN_UI_SHA256', prior, create=True):
+            page.write_bytes(old)
+            with self.assertRaises(INSTALL.InstallError):
+                self.action.verify_admin_page()
+            with self.assertRaises(INSTALL.InstallError):
+                self.action.prepare()
+            with self.assertRaises(INSTALL.InstallError):
+                self.action.prepare(admin_ui_asset=page)
+            self.assertEqual(page.read_bytes(), old)
+            self.action.prepare(admin_ui_asset=fresh)
+            self.action.verify_admin_page()
+            self.assertEqual(page.read_bytes(), fresh.read_bytes())
+            page.write_bytes(old)
+            self.action.admin_ui = 'freepbx'
+            self.action.prepare()
+            self.assertFalse(page.exists())
+
+    def test_wrong_or_missing_optional_page_stops_before_interface_or_service_changes(self):
+        self.action.admin_ui = 'both'
+        modified = self.base / 'changed.html'
+        modified.write_bytes(b'unrelated')
+        for asset in (None, modified):
+            with self.assertRaises(INSTALL.InstallError):
+                self.action.prepare(admin_ui_asset=asset)
+            self.assertFalse(self.fs.path(INSTALL.APACHE_PATH).exists())
+        self.action.prepare(admin_ui_asset=ROOT / 'tools/sll-admin.html')
+        optional = self.fs.path('/etc/sls-mass-notify/admin-ui.html')
+        optional.write_bytes(b'admin change')
+        with self.assertRaises(INSTALL.InstallError):
+            self.action.activate()
+        self.action.admin_ui = 'freepbx'
+        with self.assertRaises(INSTALL.InstallError):
+            self.action.prepare()
+        self.assertEqual(optional.read_bytes(), b'admin change')
+        self.assertEqual(self.fs.read(INSTALL.APACHE_PATH), INSTALL.BOTH_APACHE)
+
     def test_preparation_preserves_independent_edit_to_generated_apache_file(self):
         edited=INSTALL.APACHE.encode()+b'\n# local administrator note\n'
         self.fs.write(INSTALL.APACHE_PATH,edited,0o644)

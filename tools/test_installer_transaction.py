@@ -316,6 +316,7 @@ retire_legacy_framework_menu
     else:
      self.assertIn('static-restore',trace);self.assertIn('static-restore-services',trace);self.assertIn('db-restored',trace)
      if scenario=='final-failed-rollback-ok':
+      self.assertIn('Review any FreePBX Apply Config reminder',result.stdout)
       self.assertEqual(list(journals[0].parent.glob('sls-mass-notify-recovery.*')),[])
       self.assertIn('failure-34-module_integration_failed',trace)
      else:

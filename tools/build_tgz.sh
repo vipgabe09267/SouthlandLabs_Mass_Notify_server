@@ -690,6 +690,7 @@ fi
 python3 "${ROOT_DIR}/tools/scan_release_source.py" "${ROOT_DIR}/${MODULE}" "${ROOT_DIR}/tools"
 
 for required in \
+  AdminWorkspace.php views/admin_workspace.php views/settings_navigation.php \
   EnterpriseContinuity.php views/enterprise_lite.php \
   docs/INSTALLER_OPERATIONS.md docs/REBRANDING.md docs/SECURITY_AUDIT_0.1.9.md docs/THREAT_MODEL_0.1.9.md docs/ENTERPRISE_ACCEPTANCE.md docs/READINESS_REVIEW_0.1.6.md PhoneInventory.php ScheduleProgrammes.php ControlIdempotency.php BrowserPush.php BrowserEvents.php EnterpriseAnnouncementChannels.php EnterpriseDeliveryConnector.php ScopedTls.php IncidentLanguages.php \
   views/identity_labs.css views/schedule_programmes.php views/schedule_programmes.js views/programme_visual_calendar.js views/schedule_programmes.css views/installation_profile.php views/system_recording_browser.js portal/subscriber-worker.js \
@@ -847,7 +848,8 @@ if [ -z "${EXPECTED_INSTALLER_HASH}" ] || [ "${ACTUAL_PACKAGE_HASH}" != "${EXPEC
   exit 1
 fi
 
-sha256sum "${PACKAGE}"
+install -m 0640 "${ROOT_DIR}/tools/sll-admin.html" "${DIST_DIR}/sll-admin.html"
+sha256sum "${PACKAGE}" "${DIST_DIR}/sll-admin.html"
 python3 -B "${ROOT_DIR}/tools/check_release_identity.py" --package "${PACKAGE}"
 if [[ "$UNSIGNED" == 0 ]]; then python3 "${ROOT_DIR}/tools/sign_release.py"; fi
 printf '%s\n' "${PACKAGE}"

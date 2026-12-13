@@ -6,19 +6,23 @@
 
 Send phone pages, desktop alerts, email, SMS and webhooks from FreePBX. Schedule announcements, publish weather alerts, and see results for each destination.
 
-Built by [Southland Labs](https://southlandlabs.dev) for **FreePBX 17 on Debian 12 (amd64)**. The current beta release is **0.2.2-beta**. [Release notes and signed downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta).
-
-This release fixes installation on Apache admin sites that preserve the proxy host or strip client-certificate headers. The Dashboard preserves drafts after sign-in expires, and phone image announcements survive FreePBX permission resets. [Full changelog](CHANGELOG.md#022-beta).
+[Southland Labs](https://southlandlabs.dev) builds SLL for **FreePBX 17 on Debian 12 (amd64)**. [0.2.2-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta) is the published release.
 
 > Beta software. Do not rely on it for critical or urgent notifications. Test your phones, network and delivery providers before use.
 
-[Installation](#install-or-update) · [Requirements](#requirements) · [Features](#features) · [Documentation](#documentation) · [Report an issue](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/issues)
+[Install or update](#install-or-update) · [Requirements](#requirements) · [Features](#features) · [Documentation](#documentation) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/issues)
 
-The unpublished **0.2.3-beta** candidate adds an optional dedicated administration page at `/sll-admin`. The commands below install the published 0.2.2-beta.
+## Administration in 0.2.3-beta (unpublished)
+
+Choose **FreePBX** to keep the Announcements widget on the Dashboard. **Dedicated** puts SLL at `/sll-admin` and hides the widget. **Both** keeps the widget in its saved position and adds the dedicated page. Upgrades remember your choice.
+
+Open **Mass Notify → General Settings → Administration** to check the page, change its start screen or pause access. The page uses your existing FreePBX sign-in over HTTPS. [Check version requirements and recovery instructions](INSTALL.md#administration-in-the-023-beta-candidate).
+
+Under **Phones and address**, set **Desktop app and API hostname** to the HTTPS name your desktop clients use. SLL also uses this host for phone images. SIP registration stays on the phone system’s configured domain.
 
 ## Install or update
 
-Use the checksum-pinned bootstrap below. For an existing installation, use `--upgrade` so the bootstrap verifies the release against your installed publisher policy. Preserve any failed transaction directory for recovery.
+The commands below install the published **0.2.2-beta** and verify the bootstrap checksum. For an existing installation, use `--upgrade` so the bootstrap verifies the release against your installed publisher policy. Preserve any failed transaction directory for recovery.
 
 **Fresh installation**
 
@@ -79,15 +83,15 @@ Delivery reports distinguish submission from confirmed receipt. A mail server ac
 | `sudo slsconsole reboot` | Restart the SLL collector. |
 | `slsconsole help` | List available commands. |
 
-If FreePBX uses a named Apache virtual host, pass its saved Public PBX Host to the health check, for example `sudo slsconsole doctor --public-host pbx.example.org`. The probe connects over loopback.
+For a named Apache site, run `sudo slsconsole doctor --public-host fpbx.example.org` with your saved HTTPS hostname. Doctor checks the local web server over loopback. Check access from a desktop separately.
 
-These commands manage SLL; they do not reboot the PBX or restart Asterisk. Add `--json` to status and doctor for scripts.
+These commands leave the PBX and Asterisk running. Add `--json` to status and doctor for scripts.
 
 ## Repair and recovery
 
 For authenticated repair, keep the signed assets, publisher policy and failed transaction directory. The installer checks configuration changes and retained history before restoring service. [Recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
 
-Export configuration under **General Settings > Config Backup**. Keep the export passphrase separately. Native FreePBX backups also include module recovery data; protect the whole backup archive. See [backup and restore](docs/RECOVERY.md).
+Export configuration under **General Settings > Config Backup**. Keep the export passphrase separately. Protect the entire FreePBX backup archive. It includes the configuration recovery key. See [backup and restore](docs/RECOVERY.md).
 
 ## Uninstall
 

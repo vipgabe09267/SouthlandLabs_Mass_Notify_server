@@ -278,6 +278,18 @@ namespace {
 	$validatedManifest = slsInvoke($module, 'validateNativeBackupManifest', [$manifest]);
 	slsAssert(($validatedManifest['files']['config']['bytes'] ?? 0) === 100, 'Valid native manifest was rejected.');
 	slsAssert($validatedManifest['files']['operational'] === null, 'Older backups were made incompatible by the recovery-evidence addition.');
+	slsAssert(!isset($validatedManifest['admin_workspace']), 'A legacy backup must leave local page settings alone.');
+	$page = ['access' => 'paused', 'start' => 'announce'];
+	$withPage = slsInvoke($module, 'validateNativeBackupManifest', [$manifest + ['admin_workspace' => $page]]);
+	slsAssert(($withPage['admin_workspace'] ?? null) === $page, 'Dedicated page settings were lost on restore.');
+	foreach ([null, false, [], ['access' => 'open'], ['start' => 'unknown', 'access' => 'open'],
+		['start' => ['logs'], 'access' => 'open'], ['access' => 'enabled', 'start' => 'logs'],
+		$page + ['mode' => 'both'], $page + ['revision' => '0']] as $invalidPage) {
+		$rejected = false;
+		try { slsInvoke($module, 'validateNativeBackupManifest', [$manifest + ['admin_workspace' => $invalidPage]]); }
+		catch (\RuntimeException $error) { $rejected = true; }
+		slsAssert($rejected, 'Invalid page data was accepted for restore.');
+	}
 	$withEvidence = $manifest;
 	$withEvidence['files']['operational'] = ['type' => 'slsmassnotify-operational', 'archive_name' => 'operational-evidence.jsonl',
 		'restore_name' => 'operational-evidence.jsonl', 'bytes' => 100, 'sha256' => str_repeat('b', 64)];

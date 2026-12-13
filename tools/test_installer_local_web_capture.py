@@ -204,6 +204,54 @@ class RootRouteCapture(unittest.TestCase):
             target=root/'other';policy.rename(target);policy.symlink_to(target);self.assertEqual(run(),'apache_origin_policy_invalid')
             policy.unlink();policy.write_text('{"bad":true}');self.assertEqual(run(),'apache_origin_policy_invalid')
 
+    def test_legacy_admin_redirect_matches_in_raw_and_projected_inventory(self):
+        native = '*:443 origin.example.test (/fixture/admin.conf:1)'
+        site = ('Listen 443\n<VirtualHost *:443>\nServerName origin.example.test\n'
+                'ServerAlias legacy.example.test\nSSLEngine on\nDocumentRoot /var/www/html\n'
+                r'RewriteCond %{HTTP_HOST} ^legacy\.example\.test(?::[0-9]+)?$ [NC]' + '\n'
+                r'RewriteCond %{REQUEST_URI} ^/($|admin(/?|/(config|index|ajax)\.php(/.*)?)$) [NC]' + '\n'
+                'RewriteRule ^ https://dashboard.example.test/admin/config.php [R=302,L,NE]\n</VirtualHost>')
+        sanitizer=ROOT/'slsmassnotifyserver/bin/sls_mass_notify/sls_apache_probe_inventory.py'
+        for raw in (site, site.replace('[NC]\nRewriteCond', '[NC,OR]\nRewriteCond'),
+                    site.replace('R=302,L,NE','P,L')):
+            projected=json.loads(subprocess.check_output(['/usr/bin/python3','-I',str(sanitizer)],text=True,
+                input=native+'\n# In file: /fixture/admin.conf\n'+raw))['config']
+            for config in (raw,projected):
+                for host in ('origin.example.test','legacy.example.test'):
+                    routes=self.unnamed_routes(native,config,host,'/admin/config.php')
+                    self.assertEqual(len(routes['media']),2 if raw==site and host=='origin.example.test' else 0)
+
+    def test_desktop_check_uses_only_the_qualified_desktop_origin(self):
+        native='*:443 origin.example.test (/fixture/admin.conf:1)'
+        site=('Listen 443\n<VirtualHost *:443>\nServerName origin.example.test\n'
+              'SSLEngine on\nDocumentRoot /var/www/html\n</VirtualHost>')
+        # Record cURL initialization without opening a connection.
+        program=r'''namespace FreePBX\modules;
+            function curl_init($url) { $GLOBALS['requests'][]=$url; return false; }
+            require $argv[1]; require $argv[2];
+            putenv('SLS_LOCAL_WEB_VHOST_DUMP='.$argv[3]);
+            putenv('SLS_LOCAL_WEB_CONFIG_DUMP='.$argv[4]);
+            $requests=[];
+            SlsAdvertisedAddress::checkLocalHttps(['public_pbx_host'=>'desktop.example.test',
+                'sipnotify'=>['base_url'=>'https://desktop.example.test:8443/api/sipnotify']]);
+            echo json_encode($requests);'''
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); policy=root/'origin.conf'; helper=root/'probe.php'
+            helper.write_text((ROOT/'slsmassnotifyserver/LocalWebProbe.php').read_text().replace(
+                '/etc/sls-mass-notify-apache-origin.conf',str(policy)))
+            def run(extra=''):
+                config=site.replace('</VirtualHost>',extra+'\n</VirtualHost>')
+                return json.loads(subprocess.check_output(['php','-r',program,str(helper),
+                    str(ROOT/'slsmassnotifyserver/AdvertisedAddress.php'),native,config],text=True))
+            self.assertEqual(run(),[])
+            policy.write_text(json.dumps({'public_host':'desktop.example.test','origin_host':'origin.example.test'}))
+            policy.chmod(0o644)
+            expected=['https://origin.example.test/api/sipnotify/desktop']*2
+            self.assertEqual(run(),expected)
+            self.assertEqual(run('ProxyPass /api/sls-mass-notify/ http://example.invalid/'),expected)
+            for path in ('/api/sipnotify/desktop','/api/sipnotify/index.php'):
+                self.assertEqual(run('ProxyPass '+path+' http://example.invalid/'),[])
+
     def test_freepbx_gui_uses_its_own_qualified_paths_before_or_after_activation(self):
         shell=(ROOT/'tools/install_release.sh').read_text()
         wrapper=shell.split('preflight_local_web_authority() {',1)[1].split('local_web_probe() {',1)[0]

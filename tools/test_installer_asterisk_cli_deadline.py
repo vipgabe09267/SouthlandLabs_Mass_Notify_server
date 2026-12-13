@@ -751,6 +751,49 @@ class NativeCompletionRecordValidation(unittest.TestCase):
         if user:command=['/usr/sbin/runuser','-u',user,'--',*command]
         return subprocess.run(command,capture_output=True,text=True,timeout=2)
 
+    def test_interruption_while_publishing_cannot_leave_a_partial_command_result(self):
+        for source in ('tools/install_release.sh','tools/uninstall_release.sh'):
+            with self.subTest(source=source):
+                script=(ROOT/source).read_text().split("<<'PYSLSBOUNDEDNATIVE'\n",1)[1].split('\ncancel_signals =',1)[0]
+                api={}
+                exec(compile(script,source,'exec'),api)
+                directory,nonce=self.invoke(source,'prepare').stdout.splitlines()
+                directory=Path(directory)
+                fd=api['completion_directory'](str(directory))
+                try:
+                    reader,writer=os.pipe()
+                    pid=os.fork()
+                    if pid==0:
+                        try:
+                            os.close(writer)
+                            if os.read(reader,1)!=b'1':os._exit(2)
+                            # Stop in the middle of a genuine supervisor write.
+                            original=os.write
+                            def interrupted(descriptor,body):
+                                original(descriptor,body[:8])
+                                os._exit(73)
+                            os.write=interrupted
+                            api['complete'](fd,nonce,0)
+                        finally:os._exit(3)
+                    os.close(reader)
+                    try:
+                        api['write_record'](fd,'scope.json',{'schema':1,'magic':'sls-native-scope-v1',
+                            'nonce':nonce,'forked':True,'waiter_pid':os.getpid(),'waiter_start':1,
+                            'supervisor_pid':pid,'supervisor_start':1})
+                        os.write(writer,b'1')
+                    finally:
+                        os.close(writer)
+                        code=os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])
+                    self.assertEqual(code,73)
+                    self.assertFalse((directory/'completed.json').exists())
+                    self.assertNotEqual(self.invoke(source,'verify',str(directory),nonce).returncode,0)
+                    self.assertEqual(api['complete'](fd,nonce,137),137)
+                    self.assertEqual(api['complete'](fd,nonce,0),137)
+                    self.assertEqual(self.invoke(source,'verify',str(directory),nonce,'137').returncode,0)
+                finally:
+                    os.close(fd)
+                    shutil.rmtree(directory)
+
     def test_protected_completion_validation_refuses_forged_or_unsafe_records(self):
         for source in ('tools/install_release.sh','tools/uninstall_release.sh'):
             prepared=self.invoke(source,'prepare')

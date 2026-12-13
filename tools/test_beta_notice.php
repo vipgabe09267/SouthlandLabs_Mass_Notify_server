@@ -93,6 +93,7 @@ class BetaNoticeFixture {
     const SETTINGS_JSON = SLS_BETA_FIXTURE . '/active.config';
     const PENDING_SETTINGS_JSON = SLS_BETA_FIXTURE . '/pending.config';
     public bool $admin = true, $setup = true;
+    public ?object $FreePBX = null;
     public string $username = 'owner';
     public function currentOperator(): array { return ['id' => $this->admin ? 'recovery_admin' : 'operator', 'username' => $this->username, 'operator_role' => $this->admin ? 'administrator' : 'sender']; }
     public function isSetupWizardComplete(): bool { return $this->setup; }
@@ -118,6 +119,19 @@ try {
     betaFixtureWrite(BetaNoticeFixture::PENDING_SETTINGS_JSON,SlsConfigCrypto::encode($pending));
     $module = new BetaNoticeFixture();
     $required=(new ReflectionClass($module))->getMethod('betaNoticeRequired');$required->setAccessible(true);
+    $module->FreePBX=(object)['OOBE'=>new class {
+        public ?bool $complete=false;
+        public function isComplete(): bool {
+            if ($this->complete===null) { throw new RuntimeException('Unavailable setup state'); }
+            return $this->complete;
+        }
+    }];
+    checkNotice($required->invoke($module)===false,'The SLL notice blocks unfinished FreePBX first-run pages');
+    $module->FreePBX->OOBE->complete=true;
+    checkNotice($required->invoke($module)===true,'The warning must resume immediately after FreePBX setup');
+    $module->FreePBX->OOBE->complete=null;
+    checkNotice($required->invoke($module)===true,'An unknown setup state suppressed the mandatory warning');
+    $module->FreePBX=null;
     betaFixtureWrite(BetaNoticeFixture::SETTINGS_JSON,'damaged encrypted configuration');
     checkNotice($required->invoke($module)===true,'Unreadable protected settings suppressed the mandatory warning');
     betaFixtureWrite(BetaNoticeFixture::SETTINGS_JSON,SlsConfigCrypto::encode($active));

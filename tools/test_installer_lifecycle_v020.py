@@ -27,18 +27,21 @@ class SafeLifecycle(unittest.TestCase):
             try:
                 installer = scratch / 'installer.sh'
                 marker = root / 'verified-executed'
-                installer.write_text('#!/bin/bash\nprintf "%s" "$SLS_MASS_NOTIFY_TGZ" > "$V020_MARKER"\n')
+                installer.write_text('#!/bin/bash\nprintf "%s\\n" "$SLS_MASS_NOTIFY_TGZ" '
+                                     '"$SLS_MASS_NOTIFY_UPDATE_ASSET_BASE" > "$V020_MARKER"\n')
                 installer.chmod(0o700)
                 package = root / 'package';package.write_bytes(b'exact authenticated fixture package')
                 program = '''set -euo pipefail
 tmp_script="$1"; release_package="$2"; LOG_FD=2; latest=0.2.0-beta
+release_base="https://example.test/releases/download/v$latest"
 log() { :; }; fail_update() { exit "${3:-1}"; }
 ''' + source[start:end]
                 result = subprocess.run(['/bin/bash', '-c', program, 'fixture', str(installer), str(package)],
                                         capture_output=True, text=True, timeout=10,
                                         env={**os.environ, 'V020_MARKER': str(marker)})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(marker.read_text(), str(package))
+                self.assertEqual(marker.read_text().splitlines(), [
+                    str(package), 'https://example.test/releases/download/v0.2.0-beta'])
                 # The mount remains noexec; direct-exec denial is checked without
                 # ever permitting that process to run on a changed mount.
                 with self.assertRaises(PermissionError):

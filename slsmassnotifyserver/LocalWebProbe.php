@@ -369,7 +369,7 @@ final class SlsLocalWebProbe
 		}
 		// Only an external redirect with a conventional stop flag qualifies
 		// this way. Proxying, handler changes, chains and skip flags stay opaque.
-		if (!$conditions || !preg_match('~^\^\s+(?:UNQUALIFIED_REMOTE_HANDLER|https?://[a-z0-9.-]+(?::[0-9]{1,5})?%\{REQUEST_URI\})\s+\[R=30[12378],L(?:,NE)?\]$~iD', $value)) { return false; }
+		if (!$conditions || !preg_match('~^\^\s+(?:UNQUALIFIED_REMOTE_HANDLER|https?://[a-z0-9.-]+(?::[0-9]{1,5})?(?:%\{REQUEST_URI\}|/admin/config\.php))\s+\[R=30[12378],L(?:,NE)?\]$~iD', $value)) { return false; }
 		foreach ($paths as $path) { if (!self::conditionExcludes($conditions, $path, $host)) { return false; } }
 		return true;
 	}
@@ -843,9 +843,13 @@ final class SlsLocalWebProbe
 	public static function installerResponseMatches(string $path, int $code, string $body, string $mediaDigest): bool
 	{
 		if ($path==='/sll-admin') {
+			if ($code===403) {
+				return strlen($body)<=1024 && str_contains($body,'<title>SLL administration paused</title>')
+					&& str_contains($body,'<h1>Dedicated page paused</h1>') && !str_contains($body,'<iframe');
+			}
 			return $code===200 && strlen($body)<=16384
 				&& str_contains($body,'<meta name="application-name" content="SLL Mass Notify Admin">')
-				&& str_contains($body,'src="/admin/config.php?display=slsmassnotifyserver_other"');
+				&& preg_match('~<iframe [^>]*src="/admin/config\.php\?display=slsmassnotifyserver(?:_(?:other|scheduling|paging|locations|incidents|automations|nws|lightning|operators|enterprise|help)|&amp;view=compose)?"~D',$body)===1;
 		}
 		if ($mediaDigest !== '' && $code === 200) {
 			return preg_match('/^[a-f0-9]{64}$/D', $mediaDigest) === 1 && hash_equals($mediaDigest, hash('sha256', $body));

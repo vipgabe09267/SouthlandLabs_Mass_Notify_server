@@ -13,6 +13,15 @@ trait SlsBetaNotice
             $principal = $this->assertEnterpriseAdministrator();
         }
         catch (\Throwable $error) { return false; }
+        // FreePBX runs config hooks before it substitutes first-run setup for
+        // both the requested page and the notice acknowledgment endpoint.
+        if (isset($this->FreePBX) && empty($GLOBALS['fw_popover'])) {
+            try {
+                if ($this->FreePBX->OOBE->isComplete() === false) { return false; }
+            } catch (\Throwable $error) {
+                // An unknown setup state does not excuse a required notice.
+            }
+        }
         try {
             // Read the protected bytes without normalizing unrelated settings.
             // A damaged beta receipt must display the warning rather than make

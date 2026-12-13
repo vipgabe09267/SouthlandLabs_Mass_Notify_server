@@ -527,7 +527,8 @@ log "Automatic update installing $latest"
 # Install the exact authenticated bytes. Do not fetch the mutable release asset
 # a second time or substitute the GitHub API's unauthenticated digest.
 verified_sha256="$(sha256sum "$release_package" | awk '{print $1}')"
-if SLS_MASS_NOTIFY_TGZ="$release_package" SLS_MASS_NOTIFY_TGZ_URL='' SLS_MASS_NOTIFY_SHA256="$verified_sha256" /bin/bash "$tmp_script" >&"$LOG_FD" 2>&1; then
+if SLS_MASS_NOTIFY_TGZ="$release_package" SLS_MASS_NOTIFY_TGZ_URL='' SLS_MASS_NOTIFY_SHA256="$verified_sha256" \
+   SLS_MASS_NOTIFY_UPDATE_ASSET_BASE="$release_base" /bin/bash "$tmp_script" >&"$LOG_FD" 2>&1; then
   :
 else
   installer_status=$?

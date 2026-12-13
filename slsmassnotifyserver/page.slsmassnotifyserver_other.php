@@ -38,6 +38,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['slsmassnotifyserver_action
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$slsmassnotifyserver->validateCsrfToken($_POST['slsmassnotifyserver_csrf'] ?? '')) {
+	if (($_POST['slsmassnotifyserver_action'] ?? '') === 'manage_admin_workspace') {
+		$_SESSION['slsmassnotifyserver_workspace_result'] = ['success'=>false, 'message'=>_('The security token expired. Review the settings and save again.')];
+		header('Location: config.php?display=slsmassnotifyserver_other#settings-administration', true, 303);
+		exit;
+	}
 	if (($_POST['slsmassnotifyserver_action'] ?? '') === 'check_bulkvs_sender') {
 		http_response_code(403); header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: no-store');
 		echo json_encode(['success'=>false, 'message'=>_('The security token expired. Reload General Settings before checking the sender.')]);
@@ -54,7 +59,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$slsmassnotifyserver->validateCsrf
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 	$action = $_POST['slsmassnotifyserver_action'] ?? '';
-	if ($action === 'manage_api_credential') {
+	if ($action === 'manage_admin_workspace') {
+		$_SESSION['slsmassnotifyserver_workspace_result'] = $slsmassnotifyserver->saveAdminWorkspace($_POST);
+		header('Location: config.php?display=slsmassnotifyserver_other#settings-administration', true, 303);
+		exit;
+	} elseif ($action === 'manage_api_credential') {
 		header('Content-Type: application/json; charset=utf-8');
 		header('Cache-Control: no-store');
 		header('X-Content-Type-Options: nosniff');
@@ -142,11 +151,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 // A maintenance or update poll can arrive before the post-save redirect.
 // Only the full settings page consumes the one-time results.
 $saveResult = $_SESSION['slsmassnotifyserver_other_save_result'] ?? null;
+$workspaceResult = $_SESSION['slsmassnotifyserver_workspace_result'] ?? null;
+unset($_SESSION['slsmassnotifyserver_workspace_result']);
 $applyResult = $_SESSION['slsmassnotifyserver_other_apply_result'] ?? null;
 $tokenResult = $_SESSION['slsmassnotifyserver_other_token_result'] ?? null;
 $importResult = $_SESSION['slsmassnotifyserver_other_import_result'] ?? null;
 unset($_SESSION['slsmassnotifyserver_other_save_result'], $_SESSION['slsmassnotifyserver_other_apply_result'], $_SESSION['slsmassnotifyserver_other_token_result'], $_SESSION['slsmassnotifyserver_other_import_result']);
 echo $slsmassnotifyserver->showPage('other_settings', [
+	'admin_workspace_result' => $workspaceResult,
 	'save_result' => $saveResult,
 	'apply_result' => $applyResult,
 	'token_result' => $tokenResult,

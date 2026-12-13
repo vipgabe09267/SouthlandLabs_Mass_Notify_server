@@ -321,6 +321,21 @@ foreach ($desktopClients as $desktopClient) {
 	#dashboard-sls-mass-notify-announcement .sls-step-card { padding: 10px; }
 	#dashboard-sls-mass-notify-announcement .sls-tone-grid { grid-template-columns: minmax(0, 1fr); }
 }
+#dashboard-sls-mass-notify-announcement .sll-workspace-title { display:none; }
+.sll-workspace #dashboard-sls-mass-notify-announcement .sll-workspace-title {
+	display:block; margin:0 0 6px; color:#183e39; font-size:25px; font-weight:700;
+}
+.sll-workspace #dashboard-sls-mass-notify-announcement .sls-step-card {
+	border-color:#dce7e3; border-radius:8px; padding:clamp(10px, 1.6vw, 20px); margin-bottom:16px;
+}
+.sll-workspace #dashboard-sls-mass-notify-announcement .sls-step-heading { font-size:17px; color:#183e39; }
+.sll-workspace #dashboard-sls-mass-notify-announcement .sls-step-number { background:#0c6758; border-radius:50%; }
+.sll-workspace #dashboard-sls-mass-notify-announcement :is(.sls-widget-intro, .sls-step-subtitle, .help-block) { color:#536572; }
+.sll-workspace #dashboard-sls-mass-notify-announcement .sls-destination-panel { border-color:#dce7e3; background:#f6f9f8; border-radius:6px; }
+.sll-workspace #dashboard-sls-mass-notify-announcement .sls-destination-panel summary { min-height:44px; color:#183e39; }
+@media(min-width:720px) and (max-width:1220px) {
+	.sll-workspace #dashboard-sls-mass-notify-announcement .sls-destination-grid { grid-template-columns:repeat(3,minmax(0,1fr)); }
+}
 </style>
 <div class="container-fluid" id="dashboard-sls-mass-notify-announcement" data-quiet-hours-active="<?php echo $quietHoursActive ? '1' : '0'; ?>">
 	<?php if (!$setupComplete) { ?>
@@ -359,6 +374,7 @@ foreach ($desktopClients as $desktopClient) {
 	<?php return; ?>
 	<?php } ?>
 	<div id="dashboard-sls-mass-notify-group-result" role="status" aria-live="polite" style="display: none;"></div>
+	<h1 class="sll-workspace-title"><?php echo _('Announcements'); ?></h1>
 	<p class="sls-widget-intro"><?php echo _('Choose destinations, write the message, and select how it should be delivered.'); ?></p>
 	<form id="dashboard-sls-mass-notify-announcement-form" method="post" action="config.php?display=slsmassnotifyserver">
 		<?php $recipient_selection_form_id = 'dashboard-sls-mass-notify-announcement-form'; $recipient_selection_keys = ['announcement_extensions', 'announcement_groups', 'announcement_desktop_clients', 'announcement_webhooks', 'voice_recipient_ids', 'announcement_email_recipient_ids', 'announcement_sms_recipient_ids']; include $recipientSelectionView; ?>
