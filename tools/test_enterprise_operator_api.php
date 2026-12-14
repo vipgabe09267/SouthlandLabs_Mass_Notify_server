@@ -20,6 +20,7 @@ class EnterpriseOperatorApiFixture
     const PLUGIN_DATA_DIR=ENTERPRISE_OPERATOR_API_FIXTURE;
     public array $settings=[],$submissions=[];
     public bool $reviewSubmissions=false;
+    public ?array $drillResult=null;
     public int $inventoryReads=0;
     public ?array $human=null;
     public function getActiveSettings(){return $this->settings;}
@@ -40,7 +41,7 @@ class EnterpriseOperatorApiFixture
     private function acquireAnnouncementActivityLock(...$args){return null;}
     private function releaseNativeBackupFileLock($lock){}
     protected function submitIncidentAnnouncement(array $delivery,string $message,string $title,array $context,array $actor):array
-    {$this->submissions[]=['delivery'=>$delivery,'actor'=>$actor,'principal'=>$GLOBALS['sls_control_principal']??null];if($this->reviewSubmissions){return $this->enterpriseReviewAnnouncement(['message'=>$message,'title'=>$title,'phones'=>$delivery['extensions'],
+    {$this->submissions[]=['delivery'=>$delivery,'actor'=>$actor,'principal'=>$GLOBALS['sls_control_principal']??null];if($this->drillResult!==null){return $this->drillResult;}if($this->reviewSubmissions){return $this->enterpriseReviewAnnouncement(['message'=>$message,'title'=>$title,'phones'=>$delivery['extensions'],
         'is_test'=>$context['is_test'],'incident_context'=>$context])??['success'=>false,'delivery_started'=>false];}return ['success'=>true,'job_id'=>'job_'.str_repeat('a',32)];}
     public function reviewForTest(array $request):?array{return $this->enterpriseReviewAnnouncement($request);}
 }
@@ -143,6 +144,23 @@ try{
         'site_ids'=>[],'owner_id'=>'pbx:alice','reviewer_ids'=>['pbx:bob'],'due_at'=>gmdate('c',time()+3600),'objectives'=>['Observe test alert','Record a human observation']];
     $fixture->settings['enterprise_operations']['drills']=['enabled'=>true,'assignments'=>[$assignment]];
     $fixture->human['username']='alice';
+    $reads=$fixture->inventoryReads;
+    foreach (['not_submitted'=>['success'=>false,'delivery_started'=>false,'message'=>'Fixture refused'],
+              'uncertain'=>['success'=>false,'message'=>'Unconfirmed fixture'],
+              'awaiting_approval'=>['success'=>true,'awaiting_approval'=>true,'review_id'=>'review_'.str_repeat('e',32)]] as $outcome=>$response) {
+        $fixture->drillResult=$response;
+        $input=['assignment_id'=>$assignment['id'],'request_id'=>md5($outcome),'fields'=>['place'=>'Private drill body']];
+        $before=count($fixture->submissions);
+        for($attempt=0;$attempt<2;$attempt++){
+            $attempted=$fixture->operatorAction('drill_start',$input);
+            checkEnterpriseOperator($attempted['success']===($outcome==='awaiting_approval') && ($attempted['run']['state']??'')===$outcome
+                && !empty($attempted['message']),'False launch state on initial/repeated drill '.$outcome);
+            checkEnterpriseOperator(!str_contains(json_encode($attempted['run']),'Private drill body'),'Private wording copied to the drill journal.');
+        }
+        checkEnterpriseOperator(count($fixture->submissions)===$before+1,'Replayed a claimed drill');
+    }
+    $fixture->drillResult=null;
+    checkEnterpriseOperator($fixture->inventoryReads===$reads,'Assigned drill submission discovered unrelated phones.');
     $run=$fixture->operatorAction('drill_start',['assignment_id'=>$assignment['id'],'request_id'=>str_repeat('4',32),'fields'=>['place'=>'Isolated drill']]);
     checkEnterpriseOperator($run['success']&&$run['incident']['is_test']&&!isset($run['incident']['template'],$run['run']['fingerprint']),'Portal drill launch returned frozen configuration or lost test status.');
     $fixture->human['username']='bob';

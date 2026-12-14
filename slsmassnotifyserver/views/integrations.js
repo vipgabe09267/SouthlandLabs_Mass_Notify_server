@@ -15,7 +15,7 @@
   const meetingProviders = {zoom:"Zoom",google_meet:"Google Meet",webex:"Webex"};
   const tokenField = provider => provider === "google_meet" ? "google_access_token" : provider + "_access_token";
   const requestId = () => { const bytes = new Uint8Array(16); crypto.getRandomValues(bytes); return [...bytes].map(value => value.toString(16).padStart(2, '0')).join(''); };
-  const operationIds = { meeting: requestId(), ipaws: requestId() };
+  const meetingIds = new Map(), warningIds = new Map();
   const doorIds = new Map();
   let expandedRows = new Set();
   let fieldSequence = 0;
@@ -131,7 +131,7 @@
     const controller = new AbortController(), timer = window.setTimeout(() => controller.abort(), 25000);
     try {
       const body = new URLSearchParams({ action, payload: JSON.stringify(payload), slsmassnotifyserver_csrf: data.csrf });
-      const response = await fetch('config.php?display=slsmassnotifyserver_enterprise', { method: 'POST', body, credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal: controller.signal });
+      const response = await fetch('config.php?display=slsmassnotifyserver_enterprise', { method: 'POST', body, credentials: 'same-origin', cache: 'no-store', redirect:'manual', headers: { Accept: 'application/json' }, signal: controller.signal });
       let result;
       try { result = await response.json(); }
       catch (error) { throw new Error('The PBX returned an invalid integration response. Review the web-server log before retrying.'); }
@@ -313,7 +313,7 @@
       }
       const clear = [...root.querySelectorAll('[data-clear]:checked')].map(input => input.dataset.clear);
       const result = await post('integrations_save', { revision: state.revision, config, clear_secrets: clear });
-      state = result.state; config = structuredClone(state.config); render(); feedback(result.message ?? 'Integration settings saved.');
+      state = result.state; config = structuredClone(state.config); clearWarning(); render(); feedback(result.message ?? 'Integration settings saved.');
       window.SlsLabsActivation?.('enterprise_integrations',config); window.SlsSaveState?.set(document.getElementById('sls-enterprise'),'saved');
     } catch (error) { feedback(error.message, true); } finally { if (submit) submit.disabled = false; }
   });
@@ -372,15 +372,20 @@
       }); doors.append(card);
     });
     if (!doors.childNodes.length) doors.append(node('p', 'No saved door permissions.', 'sls-integration-empty'));
-    document.getElementById('sls-integration-cap-validate').disabled = !reviewedWarning || !['Test', 'Exercise'].includes(reviewedWarning.status);
-    document.getElementById('sls-integration-ipaws-send').disabled = !reviewedWarning || state.config.enabled !== '1' || state.config.public_warning.ipaws_enabled !== '1';
+    warningControls();
   }
-  const localTime = seconds => { const date = new Date(seconds * 1000); return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
+  const localTime = (seconds,precise = false) => { const date = new Date(seconds * 1000); return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, precise ? 19 : 16); };
   const start = document.getElementById('sls-integration-meeting-start'); start.value = localTime(Math.floor(Date.now() / 1000) + 120);
   document.getElementById('sls-integration-meeting').addEventListener('submit', async event => {
     event.preventDefault();
     try {
-      const result = await post('integrations_meeting', { incident_id: document.getElementById('sls-integration-meeting-incident').value, input: { provider: document.getElementById('sls-integration-meeting-provider').value, request_id: operationIds.meeting, start_at: Math.floor(new Date(start.value).getTime() / 1000), duration_minutes: Number(document.getElementById('sls-integration-meeting-duration').value) } });
+      const incident = document.getElementById('sls-integration-meeting-incident').value;
+      const input = { provider: document.getElementById('sls-integration-meeting-provider').value, start_at: Math.floor(new Date(start.value).getTime() / 1000), duration_minutes: Number(document.getElementById('sls-integration-meeting-duration').value) };
+      if (!Number.isFinite(input.start_at) || localTime(input.start_at) !== start.value) throw new Error('Choose a valid local meeting time.');
+      const key = JSON.stringify([incident,input]);
+      if (!meetingIds.has(key)) meetingIds.set(key,requestId());
+      input.request_id = meetingIds.get(key);
+      const result = await post('integrations_meeting', { incident_id:incident, input });
       feedback(result.detail ?? `Meeting operation: ${result.state}`);
       if (result.join_url) { const link = node('a', ' Open meeting'); link.href = result.join_url; link.target = '_blank'; link.rel = 'noopener noreferrer'; status.append(link); }
     } catch (error) { feedback(error.message, true); }
@@ -451,31 +456,87 @@
     try { const result = await post('integrations_archive', { retention_days: Number(event.target.elements.retention_days.value), evidence_retention_days: Number(event.target.elements.evidence_retention_days.value) }); feedback(`Archived ${result.archived.operations} provider operations and ${result.archived.responses} responses. Reduced ${result.archived.tombstoned_operations} old operations and ${result.archived.tombstoned_responses} old responses to replay tombstones. Pending and uncertain work was preserved.`); }
     catch (error) { feedback(error.message, true); } finally { if (submit) submit.disabled = false; }
   });
-  document.getElementById('sls-integration-cap-validate').addEventListener('click', async event => {
-    event.currentTarget.disabled = true;
-    try { const result = await post('integrations_cap_validate', { warning: reviewedWarning, post_envelope: document.getElementById('sls-integration-ipaws-envelope').value }); feedback(result.message); }
-    catch (error) { feedback(error.message, true); } finally { renderOperations(); }
-  });
   const capForm = document.getElementById('sls-integration-cap');
-  capForm.elements.sent.value = localTime(Math.floor(Date.now() / 1000)); capForm.elements.expires.value = localTime(Math.floor(Date.now() / 1000) + 3600);
-  capForm.addEventListener('input', () => { document.getElementById('sls-integration-cap-validate').disabled = true; reviewedWarning = null; document.getElementById('sls-integration-ipaws-send').disabled = true; document.getElementById('sls-integration-cap-preview').hidden = true; });
+  const preview = document.getElementById('sls-integration-cap-preview');
+  const envelope = document.getElementById('sls-integration-ipaws-envelope');
+  const validate = document.getElementById('sls-integration-cap-validate');
+  const transmit = document.getElementById('sls-integration-ipaws-send');
+  const download = node('a', 'Download reviewed CAP XML');
+  download.hidden = true; preview.before(download);
+  let warningRevision = 0;
+  function warningControls() {
+    const available = !!reviewedWarning && !!envelope.value.trim() && state.config.enabled === '1'
+      && state.config.public_warning.enabled === '1';
+    validate.disabled = !available || !['Test','Exercise'].includes(reviewedWarning.status);
+    transmit.disabled = !available || state.config.public_warning.ipaws_enabled !== '1';
+  }
+  function clearWarning() {
+    warningRevision++;
+    reviewedWarning = null; preview.hidden = true; preview.textContent = ''; envelope.value = '';
+    if (download.hasAttribute('href')) URL.revokeObjectURL(download.href);
+    download.removeAttribute('href'); download.hidden = true;
+    const referenced = capForm.elements.msg_type.value !== 'Alert';
+    for (const control of [capForm.elements.reference_identifier,capForm.elements.reference_sent]) {
+      control.required = referenced; control.closest('label').hidden = !referenced;
+    }
+    warningControls();
+  }
+  const capTime = value => {
+    const date = new Date(value);
+    if (!value || !Number.isFinite(+date) || !localTime(date.getTime() / 1000, true).startsWith(value)) {
+      throw new Error('Choose valid local times for the warning and any references.');
+    }
+    return date.toISOString().replace('.000Z','Z');
+  };
+  capForm.elements.sent.value = localTime(Math.floor(Date.now() / 1000),true);
+  capForm.elements.expires.value = localTime(Math.floor(Date.now() / 1000) + 3600,true);
+  capForm.addEventListener('input',clearWarning);
+  capForm.addEventListener('change',clearWarning);
+  envelope.addEventListener('input',warningControls);
+  window.addEventListener('pagehide',clearWarning);
+  clearWarning();
   capForm.addEventListener('submit', async event => {
-    event.preventDefault(); const submit = event.submitter; if (submit) submit.disabled = true;
+    event.preventDefault();
+    if (inflight || !capForm.reportValidity()) return;
+    clearWarning();
+    const revision = warningRevision;
     try {
       const values = new FormData(capForm); const warning = {};
       ['identifier', 'sender', 'status', 'msg_type', 'event', 'headline', 'description', 'instruction', 'area_description', 'polygon'].forEach(key => { warning[key] = values.get(key); });
-      warning.sent = new Date(values.get('sent')).toISOString().replace('.000Z', 'Z'); warning.expires = new Date(values.get('expires')).toISOString().replace('.000Z', 'Z');
-      warning.geocodes = String(values.get('geocodes')).trim().split(/\s+/).filter(Boolean); warning.ipaws_profile = values.has('ipaws_profile'); warning.references = [];
-      if (warning.msg_type !== 'Alert') warning.references.push({ sender: warning.sender, identifier: values.get('reference_identifier'), sent: values.get('reference_sent') ? new Date(values.get('reference_sent')).toISOString().replace('.000Z', 'Z') : '' });
-      const result = await post('integrations_cap_export', warning); reviewedWarning = structuredClone(warning); const preview = document.getElementById('sls-integration-cap-preview'); preview.textContent = result.xml; preview.hidden = false;
-      const blob = new Blob([result.xml], { type: 'application/xml' }); const url = URL.createObjectURL(blob); const download = node('a', ' Download reviewed CAP XML'); download.href = url; download.download = warning.identifier + '.xml';
-      feedback(result.detail); status.append(download); setTimeout(() => URL.revokeObjectURL(url), 60000); renderOperations();
-    } catch (error) { feedback(error.message, true); } finally { if (submit) submit.disabled = state.config.enabled !== '1' || state.config.public_warning.enabled !== '1'; }
+      warning.sent = capTime(values.get('sent')); warning.expires = capTime(values.get('expires'));
+      warning.geocodes = String(values.get('geocodes')).trim().split(/\s+/).filter(Boolean);
+      warning.ipaws_profile = values.has('ipaws_profile'); warning.references = [];
+      if (warning.msg_type !== 'Alert') warning.references.push({ sender: warning.sender, identifier: values.get('reference_identifier'), sent: capTime(values.get('reference_sent')) });
+      const result = await post('integrations_cap_export', warning);
+      if (revision !== warningRevision) { feedback('The warning changed. Review and export the current wording.',true); return; }
+      if (typeof result.xml !== 'string' || !result.xml || result.identifier !== warning.identifier || result.status !== warning.status) {
+        throw new Error('The PBX did not return the requested warning. Review the draft and export again.');
+      }
+      reviewedWarning = structuredClone(warning); preview.textContent = result.xml; preview.hidden = false;
+      download.href = URL.createObjectURL(new Blob([result.xml], {type:'application/xml'}));
+      download.download = warning.identifier + '.xml'; download.hidden = false;
+      feedback(result.detail); download.focus();
+    } catch (error) { feedback(error.message,true); }
+    finally { warningControls(); }
   });
-  document.getElementById('sls-integration-ipaws-send').addEventListener('click', async event => {
-    if (!reviewedWarning) return; event.currentTarget.disabled = true;
-    try { const result = await post('integrations_ipaws', { request_id: operationIds.ipaws, warning: reviewedWarning, post_envelope: document.getElementById('sls-integration-ipaws-envelope').value }); feedback(result.detail ?? `IPAWS operation: ${result.state}`); }
-    catch (error) { feedback(error.message, true); }
+  validate.addEventListener('click', async () => {
+    if (!reviewedWarning || validate.disabled) return;
+    const revision = warningRevision, signed = envelope.value;
+    try {
+      const result = await post('integrations_cap_validate',{warning:reviewedWarning,post_envelope:signed});
+      if (revision === warningRevision && envelope.value === signed) feedback(result.message);
+    } catch (error) { feedback(error.message,true); }
+    finally { warningControls(); }
+  });
+  transmit.addEventListener('click', async () => {
+    if (!reviewedWarning || transmit.disabled) return;
+    const identity = JSON.stringify([reviewedWarning.sender,reviewedWarning.identifier]);
+    if (!warningIds.has(identity)) warningIds.set(identity,requestId());
+    transmit.disabled = true;
+    try {
+      const result = await post('integrations_ipaws',{request_id:warningIds.get(identity),warning:reviewedWarning,post_envelope:envelope.value});
+      feedback(result.detail ?? 'IPAWS operation · ' + result.state);
+    } catch (error) { feedback(error.message,true); }
   });
   render();
 })();

@@ -135,9 +135,9 @@ def run_script(action, event, *, seconds=10):
     try:
         if not isinstance(action.get('sha256'), str) or not __import__('hmac').compare_digest(action['sha256'], digest):
             raise ActionError('The script differs from its approved SHA-256. Review and approve the changed file before running it.')
-        payload = (json.dumps(event, ensure_ascii=True, separators=(',', ':')) + '\n').encode()
-        if len(payload) > 8192:
-            raise ActionError('Script event exceeds the 8 KiB input limit.')
+        payload = (json.dumps(event, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+        if len(payload) > 16384:
+            raise ActionError('Script event exceeds the 16 KiB input limit.')
         command = [interpreter]
         if interpreter == '/usr/bin/node':
             command.append('--preserve-symlinks-main')
@@ -150,8 +150,8 @@ def run_script(action, event, *, seconds=10):
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=(descriptor,), cwd='/',
             env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'SLS_EVENT_SCHEMA': '1'},
             start_new_session=True, preexec_fn=limits)
-        # Input is smaller than the pipe capacity; make it nonblocking to avoid
-        # a script that refuses stdin holding the worker past its deadline.
+        # An event can span multiple pipe writes. Keep both ends nonblocking
+        # so a script refusing stdin cannot hold the worker past its deadline.
         os.set_blocking(process.stdin.fileno(), False)
         os.set_blocking(process.stdout.fileno(), False)
         deadline = time.monotonic() + min(10, seconds)

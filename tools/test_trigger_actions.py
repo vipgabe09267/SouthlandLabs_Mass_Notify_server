@@ -5,6 +5,7 @@ import http.server
 import importlib.util
 import json
 import os
+import pwd
 from pathlib import Path
 import socket
 import subprocess
@@ -129,6 +130,84 @@ class TriggerActions(unittest.TestCase):
     def test_javascript(self):
         action = self.script("let raw='';process.stdin.on('data',d=>raw+=d);process.stdin.on('end',()=>{if(JSON.parse(raw).event_id!=='test')process.exit(7);});\n", 'js')
         self.assertEqual(self.worker(action)['state'],'completed')
+
+    def test_cap_batch_through_php_worker_and_real_adapters(self):
+        """A full-length Unicode event should reach every action exactly once."""
+        paths = []
+
+        class Tower(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                paths.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'OK')
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('192.168.240.10', 0), Tower)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        account = pwd.getpwnam('nobody')
+        runtime = self.directory / 'private-runtime'
+        runtime.mkdir(mode=0o700)
+        worker = runtime / self.worker_path.name
+        worker.write_bytes(self.worker_path.read_bytes())
+        worker.chmod(0o600)
+        for path in (runtime, worker):
+            os.chown(path, account.pw_uid, account.pw_gid)
+        js = self.script("""
+            const input = JSON.parse(require('fs').readFileSync(0,'utf8'));
+            if (!input.is_test || input.message !== 'ñ'.repeat(100) + '\\n\\n' + 'ñ'.repeat(1896) + '\\n\\n' + '📣'.repeat(1000)) process.exit(5);
+        """, 'js')
+        php = r'''
+        require $argv[1].'/slsmassnotifyserver/Automations.php';
+        define('PRIVATE_RUNTIME',$argv[2]);
+        if(!posix_initgroups('nobody',(int)$argv[3]) || !posix_setgid((int)$argv[3]) || !posix_setuid((int)$argv[4]) || posix_geteuid()===0){exit(2);}
+        class TriggerFixture {
+            use \FreePBX\modules\SlsAutomations;
+            const RUNTIME_DIR=PRIVATE_RUNTIME;
+            function __construct(private array $settings){}
+            function getActiveSettings(){return $this->settings;}
+            protected function automationStoreDirectory():string{return PRIVATE_RUNTIME.'/automations';}
+            function service(){return $this->automationService();}
+        }
+        $actions=json_decode(stream_get_contents(STDIN),true,16,JSON_THROW_ON_ERROR);
+        $rule=\SLS\MassNotify\AutomationConfig::rule(['id'=>'trg_'.str_repeat('a',24),'kind'=>'cap','enabled'=>true,
+            'name'=>'Office CAP','allow_tests'=>true,'event'=>'Fixture','sender'=>'site@example.org',
+            'feed_url'=>'https://alerts.example.org/feed','action_ids'=>array_column($actions,'id')]);
+        $worker=(new TriggerFixture(['runtime_enabled'=>true,'automations'=>['rules'=>[$rule],'actions'=>$actions]]))->service();
+        $xml='<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><identifier>test-one</identifier><sender>site@example.org</sender><sent>'.gmdate('c').'</sent>'
+            .'<status>Test</status><msgType>Alert</msgType><scope>Public</scope><info><event>Fixture</event><expires>'.gmdate('c',time()+300).'</expires>'
+            .'<headline>'.str_repeat('ñ',100).'</headline><description>'.str_repeat('ñ',1896).'</description><instruction>'.str_repeat('📣',1000).'</instruction></info></alert>';
+        $row=$worker->ingestCap($rule,$xml)['queued'][0];
+        $first=$worker->process($row['id']);
+        $second=$worker->process($row['id']);
+        if($first!==$second){exit(3);}
+        echo json_encode([$first['state'],$first['results']]);
+        '''
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+                receiver.bind(('192.168.240.10', 0))
+                receiver.settimeout(.4)
+                devices = [js, {'kind':'brightsign_udp', 'host':'192.168.240.10', 'port':receiver.getsockname()[1], 'message':'test.route'},
+                           {'kind':'patlite_nhv','host':'192.168.240.10','port':server.server_port,'scheme':'http','led':'12000','clear':False}]
+                for number, item in enumerate(devices):
+                    item.update(id='act_'+format(number, '024x'), enabled=True, name='Fixture '+str(number))
+                result = subprocess.run(['/usr/bin/php','-r',php,str(ROOT),str(runtime),str(account.pw_gid),str(account.pw_uid)],
+                    input=json.dumps(devices), capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                state, receipts = json.loads(result.stdout)
+                self.assertEqual(state, 'complete', receipts)
+                self.assertEqual([receipts[item['id']]['state'] for item in devices], ['completed','submitted','submitted'])
+                self.assertEqual(paths, ['/api/control?led=12000'])
+                self.assertEqual(receiver.recvfrom(256)[0], b'test.route')
+                with self.assertRaises(socket.timeout):
+                    receiver.recvfrom(256)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
     def test_changed_hash_link_and_permissions(self):
         action = self.script('exit 0\n'); Path(action['path']).write_text('exit 2\n')

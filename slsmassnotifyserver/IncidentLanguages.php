@@ -35,7 +35,10 @@ final class IncidentLanguages
             if (!$targets['extensions'] && !$targets['voice_recipient_ids']) { $targets['audio_mode'] = 'none'; }
             $cohort = $template; $cohort['delivery'] = $targets; $cohort['escalation']['enabled'] = false;
             $message = IncidentConfig::render($cohort, $fields, $locale);
-            if ($drill) { $message['title'] = IncidentConfig::text('DRILL: '.$message['title'], 80, 'Drill title'); }
+            if ($drill) {
+                $message['title'] = IncidentConfig::drillTitle($message['title']);
+                IncidentConfig::drillMessage($message['message']);
+            }
             $targets = $speech($targets, $locale);
             $out[] = ['locale'=>$locale, 'title'=>$message['title'], 'message'=>$message['message'], 'delivery'=>$targets];
         }

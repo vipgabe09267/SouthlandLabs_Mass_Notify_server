@@ -12,9 +12,21 @@ a lost journal.
 **Mass Notify → Triggers and Actions** connects an explicitly enrolled source to
 a saved incident template and/or a reviewed device/script action. Configuration,
 enrollment secrets, routing and script approvals live in the central `.config`.
-New entries start disabled. Saving sends nothing; Apply Config activates them.
-Use Incidents to prepare the message, field bindings and six-channel audience:
-phones, desktops, external calls, email, SMS and webhooks.
+New entries start disabled. Apply Config activates enabled entries.
+Use Incidents and Drills to prepare the message and audience. Alongside phones,
+desktops, external calls, email, SMS and webhooks, a template can include
+configured browser and connector destinations.
+
+Check the routing summary before enabling a trigger. Bind each template field to
+fixed text or one source value. Each value must fit 120 characters. Use
+`@location` with an assigned location and `@caller` with phone activation
+or emergency-call observation. A signed API request has no phone caller.
+Changing the source type retires the previous enrollment when you apply the
+change. Save the new secret when it appears. It cannot be displayed again.
+
+Trigger history shows the initial incident result and separate action outcomes.
+An incident awaiting approval can have device actions that already ran.
+Check the incident's delivery report before retrying.
 
 Up to 100 triggers and 50 actions are supported, with at most ten actions per
 trigger. The durable journal admits at most 500 events and preserves cancellation,
@@ -101,7 +113,11 @@ entities, document types, redirects, private destinations, mismatched sender,
 unsupported scope, stale and expired alerts are rejected. Minute polling uses
 a 300–600 second configured freshness window. Test/Exercise events require the
 explicit Allow test events setting. Update/Cancel must reference earlier records
-from the same sender; cancellation blocks pending work and preserves evidence.
+from the same sender. A poll applies cancellations and processes revisions in
+source time order before workers can claim new events. A cancellation blocks
+pending work and preserves evidence. It cannot recall a delivered alert.
+If one parsed message fails template validation, source health reports the
+failure and valid cancellations in the same poll still take effect.
 
 ## BrightSign and PATLITE
 
@@ -122,8 +138,12 @@ Select an absolute `.sh` or `.js` file and explicitly approve its current SHA-25
 The file and every parent must be root-owned, unwritable by group/others, without
 symbolic links; the file must be a single-link regular file of at most 256 KiB.
 Scripts run as the PBX runtime account, never root, using fixed `/bin/bash` or
-`/usr/bin/node`. They receive bounded event JSON on stdin and no configured
-secrets. Execution uses sealed reviewed bytes, a restricted environment,
-`no_new_privs`, resource/output limits and a ten-second deadline. Changed bytes
-require a new approval. Scripts are trusted administrator code, not a sandbox
-for untrusted code: they can perform actions allowed to the PBX runtime account.
+`/usr/bin/node`. Standard input carries UTF-8 event JSON up to 16 KiB.
+The event excludes configured secrets. Execution uses sealed reviewed bytes,
+`no_new_privs`, resource and output limits and a ten-second deadline.
+Changing the path, file contents or execution mode requires fresh approval.
+
+**Restricted** uses bubblewrap with user namespaces to isolate the filesystem
+and network. If isolation is unavailable the action fails. **Trusted** allows
+the script to use the PBX runtime account's permissions. Approve only reviewed
+administrator code in either mode.

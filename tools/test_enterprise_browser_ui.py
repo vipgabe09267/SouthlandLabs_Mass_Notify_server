@@ -107,7 +107,11 @@ if(!function_exists('_')){function _($v){return $v;}}
  public function configureEnterpriseCluster(array $input):array{$settings=$this->getActiveSettings();$settings['enterprise_cluster']=$input;$this->assertEnterpriseActivationSafe($settings);return ['success'=>true,'revision'=>str_repeat('b',64),'message'=>'Inert browser fixture: no cluster activation.'];}
  public function getEnterpriseIntegrationState():array{$cfg=EnterpriseIntegrationsConfig::normalize($this->getActiveSettings()['enterprise_integrations']??[]);return ['config'=>EnterpriseIntegrationsConfig::redacted($cfg),'revision'=>hash('sha256',json_encode($cfg,JSON_THROW_ON_ERROR)),'catalog'=>EnterpriseIntegrationsConfig::catalog(),'radio_catalog'=>\SLS\MassNotify\RadioGateway::catalog(),'history'=>[['request_id'=>str_repeat('a',32),'kind'=>'meeting','state'=>'uncertain','created_at'=>time()-600,'finished_at'=>time()-590,'detail'=>'Fixture uncertainty']],'sensor_health'=>[],'storage_error'=>'','journal_usage'=>[],'browser_people'=>[],'runtime_dependencies'=>['curl'=>true,'openssl'=>true,'dom'=>true],'extensions'=>['1000'],'sms_recipients'=>[],'voice_recipients'=>[],'people'=>[],'incidents'=>[]];}
  public function enterpriseOperationsPeople():array{return $this->enterpriseOperationsState()['people'];}
- public function enterpriseOperationsState():array{$cfg=EnterpriseOperationsConfig::normalize($this->getActiveSettings()['enterprise_operations']??[]);return ['config'=>$cfg,'revision'=>hash('sha256',json_encode($cfg,JSON_THROW_ON_ERROR)),'sites'=>[['id'=>'site_a','name'=>'Fixture Site']],'people'=>[['id'=>'pbx:fixture-admin','name'=>'Fixture administrator'],['id'=>'pbx:reviewer','name'=>'Fixture reviewer']],'templates'=>[['id'=>'tpl_'.str_repeat('a',24),'name'=>'Browser template','fields'=>[]]],'audiences'=>[['id'=>'grp_'.str_repeat('a',24),'name'=>'Saved fixture audience']],'marker_choices'=>[['kind'=>'location','id'=>'room_a','name'=>'Fixture room']],'tones'=>[],'timezone'=>'UTC','timezones'=>['UTC','America/Chicago'],'reviews'=>[],'drill_report'=>[],'incident_choices'=>[['id'=>'inc_'.str_repeat('a',32),'name'=>'Assigned browser incident']]];}
+ public function enterpriseOperationsState():array{$cfg=EnterpriseOperationsConfig::normalize($this->getActiveSettings()['enterprise_operations']??[]);return ['config'=>$cfg,'revision'=>hash('sha256',json_encode($cfg,JSON_THROW_ON_ERROR)),'sites'=>[['id'=>'site_a','name'=>'Fixture Site']],'people'=>[['id'=>'pbx:fixture-admin','name'=>'Fixture administrator'],['id'=>'pbx:reviewer','name'=>'Fixture reviewer']],'templates'=>[['id'=>'tpl_'.str_repeat('a',24),'name'=>'Browser template','title'=>'Office update','message'=>'Meet at the south exit.','fields'=>[]]],'audiences'=>[['id'=>'grp_'.str_repeat('a',24),'name'=>'Saved fixture audience']],'marker_choices'=>[['kind'=>'location','id'=>'room_a','name'=>'Fixture room']],'tones'=>[],'timezone'=>'UTC','timezones'=>['UTC','America/Chicago'],'reviews'=>[],'drill_report'=>[
+ ['id'=>'drill_'.str_repeat('b',24),'name'=>'Assigned practice','enabled'=>true,'owner_id'=>'pbx:fixture-admin','status'=>'assigned','template_id'=>'tpl_'.str_repeat('a',24),'due_at'=>'2027-02-18T12:01:10Z','runs'=>[
+ ['id'=>'run_'.str_repeat('a',64),'state'=>'queued','archived'=>true,'assignment'=>['objectives'=>['Past exercise']],'created_at'=>'2026-10-01T12:00:00Z','reviews'=>[]]]],
+ ['id'=>'drill_'.str_repeat('c',24),'name'=>'Paused practice','enabled'=>false,'owner_id'=>'pbx:reviewer','status'=>'disabled','template_id'=>'tpl_'.str_repeat('a',24),'due_at'=>'2027-02-18T12:01:10Z','runs'=>[]]],
+ 'incident_choices'=>[['id'=>'inc_'.str_repeat('a',32),'name'=>'Assigned browser incident']]];}
  public function getEnterpriseFloorplanImage(string $id):array{if($id!=='img_'.str_repeat('a',64)){throw new DomainException('Unknown private fixture image.');}return ['type'=>'image/png','bytes'=>base64_decode(substr(file_get_contents(FIXTURE.'/browser-image.txt'),22),true)];}
  public function enterpriseOperationsAction(string $action,array $input):array{if($action==='floorplan_overlay'){if($input!==['plan_id'=>'plan_'.str_repeat('a',24),'incident_id'=>'inc_'.str_repeat('a',32)]){throw new DomainException('Unexpected private overlay selection.');}return ['success'=>true,'plan'=>['image_id'=>'img_'.str_repeat('a',64),'markers'=>[['label'=>'Fixture room','x'=>50,'y'=>50,'status'=>'unconfirmed']]],'observed_at'=>gmdate('c'),'meaning'=>'Human responses remain separate from transport receipts.'];}if($action==='drill_report'){return ['success'=>true,'assignments'=>[]];}if($action!=='operations_save'){throw new DomainException('Only editor saves are inert in this fixture.');}$cfg=EnterpriseOperationsConfig::normalize($input['config']);$this->saveEnterpriseNamespace('enterprise_operations',$cfg,$input['revision']);return ['success'=>true,'message'=>'Fixture coordination settings saved.'];}
 }
@@ -169,6 +173,46 @@ $announcement_targets=[['extension'=>'1000','name'=>'Private fixture handset','r
 <script src="/widget-jquery.js"></script></head><body><?php include MODULE.'/dashboard/views/sections/sls-mass-notify-announcement.php';?></body></html>
 '''.replace('MODULE',json.dumps(str(MODULE)))
             (cls.root/'widget.php').write_text(widget)
+        # The real page, input decoder, save handler and normalizers. Only PBX
+        # lookups, settings persistence and the script inspector are stand-ins.
+        automation_view=r'''<?php
+require_once MODULE.'/Automations.php';
+if(!function_exists('_')){function _($v){return $v;}}
+function load_view($path,$variables=[]){extract($variables);ob_start();include $path;return ob_get_clean();}
+class FreePBX {
+    static function create(){return (object)['Slsmassnotifyserver'=>new BrowserAutomations];}
+}
+class BrowserAutomations {
+    use \FreePBX\modules\SlsAutomations;
+    const PLUGIN_DATA_DIR=__DIR__, HERO_IMAGE='', FILE=__DIR__.'/pending-automations.json';
+    public $FreePBX;
+    function __construct(){$this->FreePBX=(object)['Extensions'=>$this];}
+    function currentOperator(){return ['operator_role'=>'administrator'];}
+    function enforceOperatorPageAccess($page){if($page!=='slsmassnotifyserver_automations'){throw new Exception;}}
+    function getCsrfToken(){return str_repeat('b',64);}
+    function validateCsrfToken($token){return hash_equals($this->getCsrfToken(),$token);}
+    protected function automationStoreDirectory():string{return __DIR__.'/fixture-automations';}
+    function getActiveSettings(){
+        $template=\SLS\MassNotify\IncidentConfig::template(['id'=>'tpl_'.str_repeat('a',24),'name'=>'Building notice',
+            'title'=>'Update','message'=>'Follow instructions in {{area}}','fields'=>[['key'=>'area','label'=>'Area']],
+            'delivery'=>['desktop_clients'=>['fixture']]]);
+        return ['enabled'=>'1','incident_workflows'=>['templates'=>[$template]],
+            'location_directory'=>['nodes'=>[['id'=>'loc_'.str_repeat('b',24),'name'=>'North building','type'=>'site']]]];
+    }
+    function getPendingSettings(){return is_file(self::FILE)?json_decode(file_get_contents(self::FILE),true):null;}
+    function persistPendingSettings($s){file_put_contents(self::FILE,json_encode($s,JSON_THROW_ON_ERROR));}
+    function isSetupComplete($s){return true;}
+    function freezeIncidentDelivery($delivery){return $delivery;}
+    function getAllPjsipExtensions(){return [['extension'=>'1000']];}
+    function getConfiguredPjsipExtensionNumbers(){return ['1000'];}
+    function checkUsage($numbers,$ignore){return [];}
+    function queryLivePagingDialplan($number){return [];}
+    static function livePagingDialplanHasConflict($usage,$type){return false;}
+    function inspectAutomationScript(string $path):array{return ['ok'=>true,'sha256'=>hash('sha256',$path)];}
+}
+require MODULE.'/page.slsmassnotifyserver_automations.php';
+'''.replace('MODULE',json.dumps(str(MODULE)))
+        (cls.root/'automation-view.php').write_text(shell+automation_view)
         incident_view=r'''<?php
 require_once MODULE.'/IncidentService.php';require_once MODULE.'/IncidentLanguages.php';
 if(!function_exists('_')){function _($v){return $v;}}
@@ -197,6 +241,11 @@ if (isset($_GET['templates'])) {
  $incident=null;
  $template['delivery']['audio_mode']='tts';
  $template['delivery']['opening_tone']='Fixture_Tone';
+ if(isset($_GET['launch'])){
+    $template['title']='Notice for {{area}}';
+    $template['message']='Meet in {{area}}. Check {{area}}.';
+    $template['fields']=[['key'=>'area','label'=>'Area']];
+ }
 }
 echo load_view(MODULE.'/views/incidents.php',['templates'=>[$template],'active_templates'=>[$template],'choices'=>$choices,'tones'=>['Fixture_Tone'],
  'recipient_languages'=>$preferences,'active_recipient_languages'=>$preferences,'incident'=>$incident,'listing'=>['success'=>true,'incidents'=>[]],'csrf_token'=>str_repeat('b',64)]);
@@ -281,6 +330,7 @@ if(preg_match('~^/pbx-ui/(bootstrap\.css|font-awesome\.css|pbx-theme\.css|fontaw
 if($path==='/diagnostics.php'){require __DIR__.'/diagnostic-view.php';return;}
 if($path==='/widget.php'){require __DIR__.'/widget.php';return;}
 if($path==='/widget-jquery.js'){header('Content-Type: application/javascript');readfile(__DIR__.'/widget-jquery.js');return;}
+if($path==='/config.php'&&($_GET['display']??'')==='slsmassnotifyserver_automations'){require __DIR__.'/automation-view.php';return;}
 if($path==='/config.php'){require __DIR__. (($_GET['display']??'')==='slsmassnotifyserver_incidents' ? '/incident-view.php' : '/central.php');return;}
 if($path==='/operator-config.php'&&$_SERVER['REQUEST_METHOD']==='GET'){require __DIR__.'/operator-config.php';return;}
 if(preg_match('~^/modules/slsmassnotifyserver/views/([a-z_]+\\.(?:js|css))$~D',$path,$m)){header('Content-Type: '.(str_ends_with($m[1],'.js')?'text/javascript':'text/css'));readfile(MODULE.'/views/'.$m[1]);return;}
@@ -493,6 +543,21 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         page.goto(url)
         page.locator('[data-labs-tab="operations"]').click()
         if os.environ.get('SLS_REVIEW_SCREENSHOTS')=='1':print('SLS_UI_SCREENSHOT '+json.dumps({'name':'incident-coordination','data':base64.b64encode(page.screenshot(full_page=True)).decode()}),flush=True)
+        drills=page.locator('#sls-enterprise-drills')
+        self.assertEqual(drills.get_by_role('button',name='Launch drill').count(),1)
+        self.assertEqual(drills.get_by_role('button',name='Record review').count(),0)
+        self.assertIn('Archived',drills.inner_text())
+        drills.get_by_role('button',name='Launch drill').click()
+        editor=page.locator('#sls-enterprise-editor')
+        self.assertIn('DRILL / TEST. Meet at the south exit.',editor.inner_text())
+        editor.get_by_role('button',name='Close',exact=True).click()
+        history=page.locator('details').filter(has=page.locator('#sls-operations-archive')).last
+        history.locator('summary').first.click()
+        archive=page.locator('#sls-operations-archive')
+        with page.expect_response(lambda r:r.url==url and r.request.method=='POST'):
+            archive.click()
+        page.wait_for_function('!document.querySelector("#sls-operations-archive").disabled',timeout=3000)
+        history.locator('summary').first.click()
         for section, fields in [('dual_approval', {'Name':'Fixture approval','Review lifetime (seconds)':'300'}),
                                 ('drills', {'Name':'Fixture drill','Completion deadline':'2027-01-01T12:00'}),
                                 ('shift_routing', {'Name':'Fixture shift','Start time':'08:00','End time':'17:00'})]:
@@ -504,6 +569,8 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                 dialog.get_by_label('Channels requiring review', exact=False).select_option(['phones'])
                 dialog.get_by_label('Authorized people', exact=False).select_option(['pbx:fixture-admin','pbx:reviewer'])
             if section == 'drills':
+                dialog.get_by_label('Completion deadline').fill('2027-01-01T12:00:10')
+                dialog.get_by_label('Drill owner').select_option('pbx:reviewer')
                 dialog.get_by_label('Review objectives', exact=False).fill('Observe the test\nRecord an observation')
             if section == 'shift_routing':
                 dialog.get_by_label('Incident templates', exact=False).select_option(['tpl_' + 'a'*24])
@@ -511,6 +578,25 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                 dialog.get_by_label('On-duty saved audiences', exact=False).select_option(['grp_' + 'a'*24])
             dialog.locator('[type="submit"]').click()
             self.assertEqual(page.locator('[data-operation-list="'+section+'"] .sls-ent-row').count(),1)
+            if section == 'drills':
+                edit=page.locator('[data-operation-list="drills"]').get_by_role('button',name='Edit')
+                edit.click()
+                deadline=dialog.get_by_label('Completion deadline')
+                self.assertEqual(deadline.input_value(),'2027-01-01T12:00:10')
+                deadline.fill('2027-01-01T12:00')
+                dialog.locator('[type="submit"]').click()
+                page.route(url,lambda r:r.fulfill(json={'success':True,'people':[{'id':'pbx:fixture-admin','name':'Remaining user'}]}))
+                try:
+                    edit.click()
+                    dialog.wait_for(state='visible')
+                    self.assertEqual(deadline.input_value(),'2027-01-01T12:00')
+                    owner=dialog.get_by_label('Drill owner')
+                    self.assertIn('Unavailable',owner.locator('option:checked').inner_text())
+                    self.assertFalse(owner.evaluate('el=>el.checkValidity()'))
+                    owner.select_option('pbx:fixture-admin')
+                    self.assertTrue(owner.evaluate('el=>el.checkValidity()'))
+                    dialog.get_by_role('button',name='Close',exact=True).click()
+                finally:page.unroute(url)
         page.get_by_role('button',name='View incident overlay',exact=True).click()
         page.locator('#sls-enterprise-editor [type=submit]').click()
         page.locator('#sls-enterprise-editor .sls-ent-map img').wait_for()
@@ -1157,6 +1243,174 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         self.assertEqual(self.errors,[])
         print('Structured Labs Chromium: saved CSV source selection, real dry-run/apply, mandatory deactivation review and redacted disabled VAPID generation passed.',flush=True)
 
+    def test_trigger_action_editors_and_one_time_enrollment(self):
+        page=self.context.new_page()
+        page.set_default_timeout(4500)
+        errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        url=self.browser_url+'/config.php?display=slsmassnotifyserver_automations'
+        pending=self.root/'pending-automations.json'
+        pending.unlink(missing_ok=True)
+        by_id=lambda name:page.locator('#sls-auto-'+name)
+        field=lambda name:by_id('input-'+name)
+        def add(key,kind,name):
+            page.locator('[data-auto-add="'+key+'"]').click()
+            field('name').fill(name)
+            field('kind').select_option(kind)
+            self.assertEqual(field('name').input_value(),name)
+            self.assertFalse(field('enabled').is_checked())
+        def save():
+            with page.expect_response(lambda r:r.url==url and r.request.method=='POST') as response:
+                by_id('editor').locator('[type=submit]').click()
+            result=response.value.json()
+            self.assertTrue(result.get('success'),result.get('message'))
+            by_id('editor').wait_for(state='hidden')
+            self.assertTrue(by_id('pending').is_visible())
+            return result['id']
+        try:
+            page.goto(url)
+            add('actions','brightsign_udp','Lobby display')
+            field('host').fill('192.168.10.12')
+            field('message').fill('site.notice')
+            field('enabled').check()
+            screen=save()
+            add('actions','patlite_nhv','Tower')
+            field('host').fill('10.24.12.4')
+            field('led').fill('20100')
+            field('enabled').check()
+            save()
+            add('actions','script','Audit script')
+            self.assertEqual(field('execution_mode').input_value(),'restricted')
+            field('path').fill('/opt/sll/site.sh')
+            field('approve_script').check()
+            save()
+            for source,name in [('panic','East desk'),('sensor','Door input'),('cap','Public notices'),('emergency_call','Office phone')]:
+                add('rules',source,name)
+                field('location_id').select_option(label='North building')
+                field('template_id').select_option(label='Building notice')
+                field('binding_area').fill('@location')
+                by_id('fields').get_by_label('Lobby display',exact=True).check()
+                if source=='panic':
+                    self.assertTrue(field('confirmation_prompt').evaluate('el=>el.tagName==="TEXTAREA" && el.rows>=3'))
+                    field('binding_area').fill('@caller')
+                    self.assertFalse(field('binding_area').evaluate('el=>el.checkValidity()'))
+                    field('dial_extension').fill('8897')
+                    self.assertTrue(field('binding_area').evaluate('el=>el.checkValidity()'))
+                    field('binding_area').fill('@location')
+                    field('callers_text').fill('1000')
+                if source=='emergency_call':
+                    field('callers_text').fill('1000')
+                    field('numbers_text').fill('77777')
+                if source in ('cap','sensor'):field('event').fill('Advisory')
+                if source=='cap':
+                    field('sender').fill('office@example.org')
+                    field('feed_url').fill('https://alerts.example.org/feed')
+                    self.assertEqual(field('max_age_seconds').get_attribute('min'),'300')
+                field('enabled').check()
+                trigger_id=save()
+                if source in ('panic','sensor'):
+                    by_id('enrollment').wait_for()
+                    self.assertEqual(by_id('secret').get_attribute('type'),'password')
+                    self.assertEqual(len(by_id('secret').input_value()),64)
+                    self.assertEqual(by_id('endpoint').input_value(),'/api/sls-mass-notify/trigger.php?rule_id='+trigger_id)
+                    by_id('reveal').click()
+                    self.assertEqual(by_id('secret').get_attribute('type'),'text')
+                    by_id('dismiss').click()
+                    self.assertFalse(by_id('secret').input_value())
+                else:self.assertTrue(by_id('enrollment').is_hidden())
+            page.reload()
+            self.assertNotIn('"secret"',by_id('data').text_content())
+            cfg=json.loads(pending.read_text())['automations']
+            self.assertEqual(len(cfg['rules']),4)
+            self.assertEqual(len(cfg['actions']),3)
+            for rule in cfg['rules']:
+                self.assertTrue(rule['enabled'])
+                self.assertEqual(rule['fields'],{'area':'@location'})
+                self.assertEqual(rule['action_ids'],[screen])
+            self.assertIn('8897',by_id('rules').inner_text())
+            self.assertIn('Building notice',by_id('rules').inner_text())
+            for width in [1440,MOBILE_WIDTH]:
+                page.set_viewport_size({'width':width,'height':940})
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth+1'))
+                if os.environ.get('SLS_REVIEW_SCREENSHOTS')=='1':
+                    print('SLS_UI_SCREENSHOT '+json.dumps({'name':'triggers-'+str(width),'data':base64.b64encode(page.screenshot()).decode()}),flush=True)
+            by_id('rules').locator('.sls-auto-item').first.get_by_role('button').first.click()
+            self.assertEqual(field('binding_area').input_value(),'@location')
+            self.assertEqual(field('callers_text').input_value(),'1000')
+            self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth+1'))
+            if os.environ.get('SLS_REVIEW_SCREENSHOTS')=='1':
+                print('SLS_UI_SCREENSHOT '+json.dumps({'name':'trigger-editor','data':base64.b64encode(by_id('editor').screenshot()).decode()}),flush=True)
+            before=pending.read_bytes()
+            page.route(url,lambda r:r.fulfill(status=200,content_type='text/html',body='<title>Private login page</title>'))
+            by_id('editor').locator('[type=submit]').click()
+            by_id('status').wait_for()
+            self.assertRegex(by_id('status').inner_text(),r'[Ss]ign in|[Rr]eload')
+            self.assertNotIn('Private login',by_id('status').inner_text())
+            self.assertTrue(by_id('editor').is_visible())
+            self.assertEqual(pending.read_bytes(),before)
+            self.assertEqual(errors,[])
+        finally:
+            page.close()
+            pending.unlink(missing_ok=True)
+
+    def test_drill_launch_preview_and_timezone(self):
+        page=self.context.new_page()
+        page.set_default_timeout(4500)
+        errors=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        try:
+            url=self.browser_url+'/config.php?display=slsmassnotifyserver_incidents'
+            page.goto(url+'&templates=1&launch=1')
+            page.locator('[data-start-template]').first.click()
+            dialog=page.locator('#sls-inc-modal')
+            preview=dialog.locator('.sls-inc-preview')
+            submit=dialog.locator('#sls-inc-submit')
+            self.assertEqual(submit.inner_text(),'Send drill now')
+            area=dialog.get_by_label('Area',exact=True)
+            area.fill('  $& <North>  ')
+            self.assertEqual(preview.text_content(),'DRILL: Notice for $& <North>\n\nDRILL / TEST. Meet in $& <North>. Check $& <North>.')
+            self.assertIn('2 desktops',dialog.inner_text())
+            self.assertIn('Fixture_Tone',dialog.inner_text())
+            area.fill('{{other}}')
+            self.assertFalse(area.evaluate('el=>el.checkValidity()'))
+            area.fill('A'*70)
+            self.assertIn('80',dialog.locator('[data-launch-note]').inner_text())
+            self.assertFalse(dialog.locator('form').evaluate('el=>el.checkValidity()'))
+            area.fill('North')
+            drill=dialog.get_by_label('Mark this incident',exact=False)
+            schedule=dialog.get_by_label('Schedule this drill',exact=False)
+            schedule.check()
+            when=dialog.locator('input[type=datetime-local]')
+            when.fill('2001-01-01T05:00')
+            self.assertFalse(when.evaluate('el=>el.checkValidity()'))
+            drill.uncheck()
+            self.assertTrue(schedule.is_disabled() and not schedule.is_checked() and when.is_hidden())
+            self.assertEqual(submit.inner_text(),'Send live alert')
+            self.assertTrue(dialog.locator('form').evaluate('el=>el.checkValidity()'))
+            self.assertNotIn('DRILL',preview.inner_text())
+            drill.check()
+            schedule.check()
+            self.assertEqual(submit.inner_text(),'Schedule drill')
+            instant=page.evaluate('''() => {
+              const date=new Date(Date.now()+86400000);
+              date.setSeconds(0,0);
+              return [new Date(+date-date.getTimezoneOffset()*60000).toISOString().slice(0,16),date.toISOString().replace('.000Z','Z')];
+            }''')
+            when.fill(instant[0])
+            self.assertIn(instant[1],dialog.inner_text())
+            page.set_viewport_size({'width':MOBILE_WIDTH,'height':830})
+            self.assertTrue(dialog.evaluate('el=>el.scrollWidth<=el.clientWidth+1 && el.getBoundingClientRect().right<=innerWidth+1'))
+            if os.environ.get('SLS_REVIEW_SCREENSHOTS')=='1':
+                print('SLS_UI_SCREENSHOT '+json.dumps({'name':'drill-preview','data':base64.b64encode(dialog.screenshot()).decode()}),flush=True)
+            with page.expect_response(lambda r:r.url==url and r.request.method=='POST'):
+                submit.click()
+            result=json.loads((self.root/'browser-incident-action.json').read_text())
+            self.assertEqual(result['action'],'start_incident')
+            self.assertTrue(result['input']['is_test'])
+            self.assertEqual(result['input']['planned_at'],instant[1])
+            self.assertEqual(errors,[])
+        finally:page.close()
+
     def test_incident_tone_selection_and_speech(self):
         page = self.context.new_page()
         try:
@@ -1410,7 +1664,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         page.locator('[data-drill-start]').click()
         page.get_by_label('Room',exact=True).fill('  Lab $&  ')
         with self.subTest(flow='drill preview preserves literal field text'):
-            self.assertEqual(page.locator('#ops-modal .ops-preview').inner_text(),'DRILL / TEST\nNotice · Lab $&\n\nCheck Lab $&')
+            self.assertEqual(page.locator('#ops-modal .ops-preview').inner_text(),'DRILL: Notice · Lab $&\n\nDRILL / TEST. Check Lab $&')
         with page.expect_navigation():page.locator('#ops-modal-submit').click()
         action,input_=json.loads((self.root/'browser-action.json').read_text());self.assertEqual(action,'drill_start')
         self.assertEqual(input_['assignment_id'],self.drill_id);self.assertRegex(input_['request_id'],r'^[a-f0-9]{32}$')
@@ -1482,6 +1736,63 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                     page.evaluate('document.documentElement.style.zoom="1"');page.set_viewport_size({'width':width,'height':1000})
                     print('SLS_UI_SCREENSHOT '+json.dumps({'name':name,'data':base64.b64encode(page.screenshot(full_page=True)).decode()}),flush=True)
         finally:page.close()
+
+    def test_export_reviewed_cap_and_invalidate_on_edit(self):
+        from xml.etree import ElementTree
+        page=self.context.new_page()
+        page.set_default_timeout(5000)
+        path=self.root/'active.config'
+        before=path.read_bytes()
+        url=self.browser_url+'/config.php?display=slsmassnotifyserver_enterprise'
+        try:
+            code='require '+json.dumps(str(MODULE/'ConfigCrypto.php'))+';$p=$argv[1];$s=\\FreePBX\\modules\\SlsConfigCrypto::readFile($p);$s["enterprise_labs"]=["enabled"=>true];$s["enterprise_integrations"]=["enabled"=>"1","public_warning"=>["enabled"=>"1","ipaws_enabled"=>"0"]];file_put_contents($p,\\FreePBX\\modules\\SlsConfigCrypto::encode($s));'
+            subprocess.run(['php','-r',code,str(path)],check=True,capture_output=True)
+            page.goto(url+'#labs-integrations')
+            page.locator('[data-labs-tab="integrations"]').click()
+            page.locator('#sls-provider-operations > summary').click()
+            form=page.locator('#sls-integration-cap')
+            preview=page.locator('#sls-integration-cap-preview')
+            export=form.locator('button[type=submit]')
+            headline=form.locator('[name=headline]')
+            for key,value in {'identifier':'mock-123','sender':'fixture@example.org','event':'Exercise',
+                    'headline':'Test <East>','description':'Practice only & fixture','area_description':'North office',
+                    'polygon':'40,-90 41,-90 40,-89 40,-90'}.items():
+                form.locator('[name='+key+']').fill(value)
+            with page.expect_response(lambda r:r.url==url and r.request.method=='POST') as response:
+                export.click()
+            result=response.value.json()
+            self.assertTrue(result.get('success'),result.get('message','Export returned no success flag'))
+            preview.wait_for()
+            download=page.get_by_role('link',name='Download reviewed CAP XML')
+            with page.expect_download() as file:download.click()
+            xml=file.value.path().read_bytes()
+            self.assertEqual(xml.decode(),preview.text_content())
+            document=ElementTree.fromstring(xml)
+            self.assertEqual(document.findtext('{*}status'),'Test')
+            self.assertEqual(document.findtext('{*}info/{*}headline'),'Test <East>')
+            self.assertEqual(document.findtext('{*}info/{*}description'),'Practice only & fixture')
+            file.value.delete()
+            self.assertTrue(page.locator('#sls-integration-ipaws-send').is_disabled())
+            envelope=page.locator('#sls-integration-ipaws-envelope')
+            envelope.evaluate('(n)=>{n.value="old fixture";n.dispatchEvent(new Event("input",{bubbles:true}));}')
+            headline.fill('Revised')
+            self.assertTrue(preview.is_hidden() and download.count()==0)
+            self.assertEqual(envelope.input_value(),'')
+            pending=[]
+            page.route(url,lambda route:pending.append(route))
+            export.click()
+            for _ in range(50):
+                if pending:break
+                page.wait_for_timeout(20)
+            self.assertEqual(len(pending),1)
+            headline.evaluate('(n)=>{n.value="Edited during request";n.dispatchEvent(new Event("input",{bubbles:true}));}')
+            pending[0].fulfill(json=result)
+            page.wait_for_function('!document.querySelector("#sls-integration-cap [type=submit]").disabled')
+            self.assertTrue(preview.is_hidden() and download.count()==0,'A stale export became reviewable.')
+            self.assertTrue(page.locator('#sls-integration-cap-validate').is_disabled())
+        finally:
+            page.close()
+            path.write_bytes(before)
 
     def test_door_actuation_requires_contextual_confirmation(self):
         page=self.context.new_page();path=self.root/'active.config';before=path.read_bytes();actions=self.root/'central-actions.jsonl';action_before=actions.read_bytes() if actions.exists() else b''

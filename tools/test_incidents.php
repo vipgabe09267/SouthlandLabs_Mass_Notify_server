@@ -133,6 +133,12 @@ incident_check($service->listing()['total'] === 1, 'Incident listing lost record
 // Planned drills remain inert until due, preserve audience snapshots, and do not catch up stale sends.
 $latestTemplate = $template; $now += 1000; $before = count($sent);
 $plan = $start; $plan['request_id'] = $request(20); $plan['is_test'] = true; $plan['planned_at'] = gmdate('c', $now + 120);
+$latestTemplate['message']=str_repeat('á',487);
+incident_reject(fn()=>$service->start($plan,$actor),'Scheduled a drill that cannot fit its required prefix.');
+$latestTemplate=$template;
+incident_reject(fn()=>$service->start(array_replace($plan,['planned_at'=>gmdate('Y-m-d\TH:i:s',$now+4800).'+00:65']),$actor),
+    'Invalid timezone offset silently selected the wrong drill time.');
+incident_check($service->listing()['total']===1 && count($sent)===$before,'An invalid plan created a record or delivery.');
 $planned = $service->start($plan, $actor); $service->process();
 incident_check(count($sent) === $before && $planned['state'] === 'planned', 'Planning a drill sent immediately.');
 $latestTemplate['delivery']['extensions'][] = '2000'; $now += 120; $service->process(); $service->process();
@@ -297,6 +303,15 @@ $now+=60;$before=count($sent);$service->process();
 $plannedRecord=$service->get($translatedPlan['id']);
 incident_check($plannedRecord['message']==='Salga de North wing.' && $plannedRecord['language_variant']==='es-mx','Planned drill adopted a later translation.');
 $lastOp=end($plannedRecord['operations']);incident_check($lastOp['message']==='DRILL / TEST. Salga de North wing.','Selected drill lost its explicit test marker.');
+$tooLong=['request_id'=>$request(916),'kind'=>'update','message'=>'Short update',
+    'language_messages'=>[['locale'=>'es-mx','reviewed'=>true,'review_note'=>'Reviewed','message'=>str_repeat('é',487)]]];
+incident_reject(fn()=>$service->update($translatedPlan['id'],$tooLong,$actor),'A translated drill could fail after the delivery claim.');
+incident_check(!isset($service->get($translatedPlan['id'])['operations'][$request(916)]),'Invalid translation stranded a submitting operation.');
+$latestTemplate=$template;
+$latestTemplate['title']='DRILL: {{location}}'; $latestTemplate['message']='DRILL / TEST. '.str_repeat('á',486);
+$labeled=$service->start(array_replace($start,['request_id'=>$request(917),'is_test'=>true]),$actor);
+incident_check($labeled['title']==='DRILL: North wing' && end($sent)['message']===$latestTemplate['message'],
+    'Already labelled drills must retain exactly one marker at the Unicode boundary.');
 $latestTemplate=$template;
 
 // Render real view with escaped fixture values. No production bootstrap or network.

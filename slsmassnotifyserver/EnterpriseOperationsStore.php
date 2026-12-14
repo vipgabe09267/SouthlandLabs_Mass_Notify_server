@@ -61,7 +61,7 @@ final class EnterpriseOperationsStore
     }
     public function transaction(callable $work)
     {
-        $lock=$this->files->admissionLock();
+        $lock=$this->files->admissionLock(500);
         if (!$lock) { throw new \DomainException('Enterprise operations history is busy. Retry the same request.'); }
         try {
             $state=InitializationJournal::initializeStore($this->files, 'enterprise-operations',

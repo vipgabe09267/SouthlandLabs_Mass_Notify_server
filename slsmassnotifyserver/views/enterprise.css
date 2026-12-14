@@ -167,3 +167,5 @@
   #sls-enterprise .sls-ent-row { flex-direction: column; align-items: flex-start; }
   #sls-enterprise .sls-ent-heading h1 { font-size: 26px; }
 }
+#sls-enterprise .sls-ent-preview { padding:14px 16px; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.55; color:#22354a; border:1px solid var(--ent-line); border-left:4px solid #17659c; background:#f5f9fc; border-radius:5px; }
+#sls-enterprise #sls-enterprise-drills .sls-ent-row { flex-wrap:wrap; overflow-wrap:anywhere; gap:10px; }

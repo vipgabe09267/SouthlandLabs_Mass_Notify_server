@@ -36,6 +36,11 @@ $freeze=static function(array $delivery,string $locale=''):array{
 };
 $speech=static function(array $delivery,string $locale):array{unset($delivery['_speech']);if(in_array($delivery['audio_mode'],['tts','tones_tts'],true))$delivery['_speech']=['locale'=>$locale,'path'=>'fixture:'.($locale ?: 'en'),'external_path'=>'fixture:'.($locale ?: 'en')];return $delivery;};
 $frozen=$freeze($template['delivery']);$planned=IncidentLanguages::plan($template,$frozen,$preferences,['location'=>'North'],'',false,$speech);
+$longDrill=$template;
+$longDrill['language_variants'][0]['message']=str_repeat('á',487).' {{location}}';
+language_reject(fn()=>IncidentLanguages::plan($longDrill,$frozen,$preferences,['location'=>'North'],'',true,$speech));
+$longDrill['language_variants'][0]['message']=str_repeat('á',480).' {{location}}';
+language_check(count(IncidentLanguages::plan($longDrill,$frozen,$preferences,['location'=>'North'],'',true,$speech))===4,'A translated drill exactly at the character limit was refused.');
 language_check(array_column($planned,'locale')===['','es','fr','ja'],'Recipients did not partition into reviewed languages with fallback.');
 foreach(IncidentLanguages::CHANNELS as$key){$actual=[];foreach($planned as$batch)$actual=array_merge($actual,$batch['delivery'][$key]);$expected=$frozen[$key];sort($actual);sort($expected);language_check($actual===$expected,'A recipient was added, lost or duplicated: '.$key);}
 language_check($planned[1]['delivery']['_speech']['locale']==='es'&&$planned[2]['delivery']['_speech']['locale']==='fr','Speech voice locale did not follow reviewed wording.');

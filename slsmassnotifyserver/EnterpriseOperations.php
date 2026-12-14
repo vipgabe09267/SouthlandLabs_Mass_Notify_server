@@ -263,7 +263,8 @@ trait SlsEnterpriseOperations
         $auditDirectory=EnterpriseOperationsStore::DIRECTORY.'/archive';
         $retirementHistory=(is_dir($auditDirectory)||file_exists(dirname($auditDirectory).'/.'.basename($auditDirectory).'-required'))?(new EnterpriseFloorplanAudit($auditDirectory))->recent():[];
         return ['config'=>$cfg,'floorplan_storage'=>$floorplanStorage,'revision'=>hash('sha256',json_encode($cfg,JSON_THROW_ON_ERROR)),'sites'=>array_values(array_filter(LocationDirectory::effective($settings['location_directory']??[])['nodes'],static fn($n)=>$n['type']==='site')),
-            'incident_choices'=>$incidents,'people'=>$people,'templates'=>array_map(static fn($t)=>['id'=>$t['id'],'name'=>$t['name'],'fields'=>$t['fields']],$this->incidentTemplates()),
+            'incident_choices'=>$incidents,'people'=>$people,'templates'=>array_map(static fn($t)=>array_intersect_key($t,
+                array_flip(['id','name','fields','title','message'])),$this->incidentTemplates()),
             'audiences'=>$this->getAnnouncementGroups(),'marker_choices'=>$markers,'tones'=>$this->getAvailableTones(),'timezone'=>$settings['pbx_timezone']??'','timezones'=>\DateTimeZone::listIdentifiers(),'reviews'=>$this->listEnterpriseApprovals()['reviews'],
             'drill_report'=>$this->getEnterpriseDrillReport()['assignments'],'floorplan_retirements'=>$retirementHistory];
     }
@@ -291,20 +292,44 @@ trait SlsEnterpriseOperations
             if(isset($state['drills'][$run])){if(!hash_equals($state['drills'][$run]['fingerprint'],$fingerprint)){throw new \DomainException('This drill request was already used for different details.');}return ['new'=>false,'record'=>$state['drills'][$run]];}
             $state['drills'][$run]=['id'=>$run,'assignment'=>$assignment,'owner'=>$person,'fingerprint'=>$fingerprint,'state'=>'submitting','created_at'=>gmdate('c'),'reviews'=>[]];return ['new'=>true];
         });
-        if(!$claim['new']){return ['success'=>true,'run'=>$claim['record'],'message'=>'Existing drill run returned. No announcement was repeated.'];}
+        if(!$claim['new']){return self::drillReceipt($claim['record'],true);}
         try{
-            $templates=$this->operatorOperationsState()['templates'];
+            $templates=$this->operatorPermittedTemplates($p,$this->getActiveSettings());
             if(!in_array($assignment['template_id'],array_column($templates,'id'),true)){throw new \DomainException('This drill template exceeds your current permitted audience.');}
             $result=$this->withOperator($p,fn():array=>$this->startIncident($start));
         }catch(\Throwable $error){$result=['success'=>false,'delivery_started'=>$error instanceof \DomainException?false:null,'message'=>$error instanceof \DomainException?$error->getMessage():'Drill launch did not confirm completion. Review incidents before taking another action.'];}
         $record=$this->enterpriseOperationsStore()->transaction(static function(array &$state)use($run,$result):array{
-            $r=&$state['drills'][$run];$r['state']=self::enterpriseDrillDeliveryState($result);$r['incident_id']=$result['id']??'';$r['result']=array_intersect_key($result,array_flip(['success','message','id','state']));return $r;
+            $r=&$state['drills'][$run];$r['state']=self::enterpriseDrillDeliveryState($result);$r['incident_id']=$result['id']??'';
+            $r['result']=array_intersect_key($result,array_flip(['success','id','state','error_code']));
+            return $r;
         });
-        return ['success'=>!empty($result['success']),'run'=>$record,'incident'=>$result];
+        $receipt=self::drillReceipt($record,false);
+        if(empty($result['success']) && $record['state']==='not_submitted' && !empty($result['message'])){
+            $receipt['message']=$result['message'].' No drill was submitted. Close and reopen the editor after correcting the problem.';
+        }
+        return $receipt+['incident'=>$result];
+    }
+    private static function drillReceipt(array $run,bool $replay): array
+    {
+        // Successful incident records contain the actual announcement text
+        // under "message". Never reuse it as an operation status.
+        unset($run['result']['message']);
+        $message=match($run['state']){
+            'planned'=>'Drill scheduled.',
+            'awaiting_approval'=>'Drill awaiting approval. Check the approval queue.',
+            'queued','submitted'=>'Drill submitted. Check the incident for delivery results.',
+            'not_submitted'=>'Drill was not submitted. Check the incident before starting a new run.',
+            default=>'Drill submission is unconfirmed. Review the incident and jobs before any new attempt.'
+        };
+        return ['success'=>in_array($run['state'],['planned','queued','submitted','awaiting_approval'],true),
+            'run'=>$run,'message'=>($replay?'Existing run. No announcement was repeated. ':'').$message];
     }
     private static function enterpriseDrillDeliveryState(array $result): string
     {
-        if(empty($result['success'])||!isset($result['id'])){return ($result['delivery_started']??null)===false?'not_submitted':'uncertain';}
+        if(empty($result['success'])||!isset($result['id'])){
+            return ($result['delivery_started']??null)===false || ($result['error_code']??'')==='invalid_incident_request'
+                ? 'not_submitted':'uncertain';
+        }
         if(($result['state']??'')==='planned'){return 'planned';}
         foreach($result['operations']??[] as $operation){
             if(($operation['kind']??'')==='initial'){
@@ -324,24 +349,45 @@ trait SlsEnterpriseOperations
             if(($p['operator_role']??'')!=='administrator'&&!in_array($person,$a['reviewer_ids'],true)&&$person!==$a['owner_id']){throw new \DomainException('Only this drill’s assigned owner, reviewers or an administrator may record a review.');}
             if(count($completed)!==count($r['assignment']['objectives'])){throw new \DomainException('Record one result for every objective in the original drill assignment.');}
             if(count($r['reviews'])>=100){throw new \DomainException('Drill review history reached its allocation. Export the report before further reviews.');}
-            $r['reviews'][]=['at'=>gmdate('c'),'person'=>$person,'completed'=>$completed,'note'=>$note];return ['success'=>true,'run'=>$r,'message'=>'Drill review recorded. Delivery evidence remains separate.'];
+            $r['reviews'][]=['at'=>gmdate('c'),'person'=>$person,'completed'=>$completed,'note'=>$note];
+            $visible=$r;unset($visible['result']['message']);
+            return ['success'=>true,'run'=>$visible,'message'=>'Drill review recorded. Delivery evidence remains separate.'];
         });
     }
     public function getEnterpriseDrillReport(): array
     {
         $p=$this->currentOperator();$person=$this->enterprisePerson($p);$cfg=EnterpriseOperationsConfig::normalize($this->getActiveSettings()['enterprise_operations']??[]);
         if(!$cfg['enabled']||!$cfg['drills']['enabled']){return ['success'=>true,'assignments'=>[]];}
-        $runs=$this->enterpriseOperationsStore()->transaction(static fn(array &$state):array=>$state['drills']);
-        $runs=array_replace($this->enterpriseOperationsStore()->archiveReport('drills'),$runs);$rows=[];
-        // Project current incident admission without replaying a drill or changing its frozen report.
-        foreach($runs as &$run){
-            if(!in_array($run['state']??'',['planned','awaiting_approval','submitting'],true)||empty($run['incident_id'])){continue;}
-            $incident=$this->incidentStore()->read($run['incident_id']);
-            if($incident!==null){$run['state']=self::enterpriseDrillDeliveryState(['success'=>true]+$incident);}
-        }unset($run);
+        $visible=[];
         foreach($cfg['drills']['assignments'] as $a){
-            if(($p['operator_role']??'')!=='administrator'&&$a['owner_id']!==$person&&!in_array($person,$a['reviewer_ids'],true)){continue;}
-            $matched=array_values(array_filter($runs,static fn($run)=>$run['assignment']['id']===$a['id']));
+            if(($p['operator_role']??'')==='administrator'||$a['owner_id']===$person||in_array($person,$a['reviewer_ids'],true)){
+                $visible[$a['id']]=$a;
+            }
+        }
+        $rows=[]; $byAssignment=[];
+        if($visible){
+            $store=$this->enterpriseOperationsStore();
+            $live=$store->transaction(static fn(array &$state):array=>$state['drills']);
+            $incidents=null;
+            foreach(array_replace($store->archiveReport('drills'),$live) as $id=>$run){
+                $assignment=$run['assignment']['id']??'';
+                if(!isset($visible[$assignment])){continue;}
+                $run['archived']=!isset($live[$id]);
+                unset($run['result']['message']);
+                // Read only authorized incident references. Never rewrite the
+                // launch record or dispatch a scheduled drill from a report.
+                if(in_array($run['state']??'',['planned','awaiting_approval','submitting'],true)&&!empty($run['incident_id'])){
+                    $incidents??=$this->incidentStore();
+                    $incident=$incidents->read($run['incident_id']);
+                    if($incident!==null){
+                        $run['state']=$incident['state']==='missed'?'missed':self::enterpriseDrillDeliveryState(['success'=>true]+$incident);
+                    }else{$run['state']='uncertain';}
+                }
+                $byAssignment[$assignment][]=$run;
+            }
+        }
+        foreach($visible as $a){
+            $matched=$byAssignment[$a['id']]??[];
             usort($matched, static function (array $left, array $right): int {
                 $order = (strtotime((string)($left['created_at'] ?? '')) ?: 0)
                     <=> (strtotime((string)($right['created_at'] ?? '')) ?: 0);
@@ -350,7 +396,7 @@ trait SlsEnterpriseOperations
             $a['runs']=$matched;
             $latest=$matched?end($matched):null;
             $a['status']=!$a['enabled']?'disabled':(!$latest?(strtotime($a['due_at'])<time()?'overdue':'assigned'):
-                (!empty($latest['reviews'])?'reviewed':(in_array($latest['state'],['queued','submitted'],true)?'launched_unreviewed':$latest['state'])));
+                (in_array($latest['state'],['queued','submitted'],true)?(!empty($latest['reviews'])?'reviewed':'launched_unreviewed'):$latest['state']));
             $rows[]=$a;
         }
         return ['success'=>true,'assignments'=>$rows,'exported_at'=>gmdate('c'),'meaning'=>'Review completion is an attributable observation. It does not prove receipt, playback or a person’s safety.'];

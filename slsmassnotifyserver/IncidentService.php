@@ -54,10 +54,15 @@ final class IncidentService
         $rendered = IncidentConfig::render($template, $input['fields'] ?? [], array_key_exists('language_variant', $input) ? $input['language_variant'] : '');
         $language = strtolower($input['language_variant'] ?? '');
         $test = IncidentConfig::flag($input['is_test'] ?? false, 'Drill flag');
-        if ($test) { $rendered['title'] = IncidentConfig::text('DRILL: ' . $rendered['title'], 80, 'Drill title including its required label'); }
+        if ($test) {
+            $rendered['title'] = IncidentConfig::drillTitle($rendered['title']);
+            // Keep the original wording in the incident, but check that the
+            // eventual labelled send can be claimed before saving the plan.
+            IncidentConfig::drillMessage($rendered['message']);
+        }
         $planned = '';
         if (($input['planned_at'] ?? '') !== '') {
-            if (!$test || !is_string($input['planned_at']) || !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/D', $input['planned_at'])) {
+            if (!$test || !is_string($input['planned_at']) || !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/D', $input['planned_at'])) {
                 throw new \InvalidArgumentException('Only drills can be scheduled; provide a timestamp with its timezone.');
             }
             try { $date = new \DateTimeImmutable($input['planned_at']); } catch (\Exception $error) { throw new \InvalidArgumentException('The drill start time is invalid.'); }
@@ -115,7 +120,7 @@ final class IncidentService
             if ($operation['state'] === 'submitting') { throw new \RuntimeException('An incident submission has not confirmed its job. Refresh the incident and review uncertainty before sending again.'); }
             if ($operation['state'] === 'awaiting_approval' || in_array('awaiting_approval',array_column($operation['language_jobs'] ?? [],'state'),true)) { throw new \DomainException('This incident has a message awaiting approval. Submit or reject that review before sending another update.'); }
         }
-        if ($record['is_test'] && !str_starts_with($message, 'DRILL / TEST. ')) { $message = IncidentConfig::text('DRILL / TEST. ' . $message, 500, 'Drill message including its required label'); }
+        if ($record['is_test']) { $message=IncidentConfig::drillMessage($message); }
         $record['operations'][$request] = ['request_id' => $request, 'fingerprint' => $fingerprint,
             'sequence' => count($record['operations']) + 1, 'kind' => $kind, 'message' => $message,
             'state' => 'submitting', 'claimed_at' => $this->at(), 'actor' => $actor, 'job_id' => '', 'error' => ''];
@@ -186,7 +191,7 @@ final class IncidentService
                     if (isset($fallbackDelivery['_speech']) && in_array($batch['delivery']['audio_mode'],['tts','tones_tts'],true)) { $batch['delivery']['_speech'] = $fallbackDelivery['_speech']; }
                 }
             }
-            if ($record['is_test'] && !str_starts_with($batch['message'], 'DRILL / TEST. ')) { $batch['message'] = IncidentConfig::text('DRILL / TEST. '.$batch['message'], 500, 'Drill message'); }
+            if ($record['is_test']) { $batch['message']=IncidentConfig::drillMessage($batch['message']); }
             $batch += ['state'=>'not_submitted','job_id'=>'','error'=>''];
         } unset($batch);
         $this->store->transaction($record['id'], function(array $current) use ($request, $batches): array {
@@ -257,6 +262,9 @@ final class IncidentService
             if ($record['state'] !== 'open') { throw new \InvalidArgumentException('Only an open incident accepts new announcements.'); }
             $locales=array_column($record['template']['language_variants'] ?? [],'locale');
             if (array_diff(array_keys($translations),$locales)) { throw new \InvalidArgumentException('Update translations must use a reviewed language in the frozen incident template.'); }
+            if ($record['is_test']) {
+                foreach ($translations as $translation) { IncidentConfig::drillMessage($translation['message']); }
+            }
             $this->claim($record, $request, $kind, $message, $actor, $fingerprint); $claimed = true;
             if ($translations) { $record['operations'][$request]['language_messages'] = $translations; }
             return $record;

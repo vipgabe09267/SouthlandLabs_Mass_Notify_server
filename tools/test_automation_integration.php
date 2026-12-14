@@ -36,6 +36,9 @@ incident_integration_check(($job['request']['automation_context']['event_id'] ??
 incident_integration_check($job['request']['message']==='DRILL / TEST. smoke at Main office' && $job['request']['is_test']===true,'Trigger bindings/drill labeling lost.');
 $incident=$processed['event']['results']['announcement'];
 incident_integration_check(($incident['created_by']['automation_context']['event_id'] ?? '')===$queued['event_id'],'Automatic follow-up lost originating trigger provenance.');
+incident_integration_check(($incident['state']??'')==='queued' && ($incident['job_id']??'')===$jobId
+    && !isset($incident['template']) && !isset($incident['message']) && strlen(json_encode($incident))<1024,
+    'Trigger receipt must identify the actual job without duplicating the roster, timeline or message.');
 $module->settings['automations']['rules'][0]['enabled']=false;
 $module->processAnnouncementJobs($jobId);$job=$jobs->read($jobId);
 incident_integration_check(count($module->commands)===0,'Revoked trigger reached the final desktop publisher.');

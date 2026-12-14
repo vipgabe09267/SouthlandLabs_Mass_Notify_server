@@ -16,6 +16,14 @@ function automationFixtureCleanup(string $root,bool $strict): void {
 $parent=sys_get_temp_dir().'/sls-automations-'.bin2hex(random_bytes(8));$passed=false;
 try {
 check(mkdir($parent,0700)&&chmod($parent,0700),'Unable to create the private automation fixture.');
+$long=['message'=>str_repeat('📣',3000),'nested'=>[['id'=>'"key":'],['id'=>str_repeat("\\\" \n",40000)]]];
+foreach ([0,JSON_UNESCAPED_UNICODE] as $flags) {
+    $document=json_encode($long,$flags|JSON_THROW_ON_ERROR);
+    check(SlsAtomicJson::decodeObject($document)===$long,'Long escaped Unicode JSON could not be read.');
+    rejects(fn()=>SlsAtomicJson::decodeObject('{"a":'.$document.',"\u0061":null}'),'Equivalent escaped duplicate after a long record');
+    rejects(fn()=>SlsAtomicJson::decodeObject('{"x":'.$document.',"b":{"k":1,"k":2}}'),'Nested duplicate after long content');
+}
+rejects(fn()=>SlsAtomicJson::decodeObject('{"x":1e999}'),'Nonfinite number in JSON storage');
 $root=$parent.'/automations';check(mkdir($root,0700),'Unable to create the automation journal fixture.');
 $action=AutomationConfig::action(['id'=>'act_'.str_repeat('a',24),'name'=>'Fixture screen','enabled'=>true,'kind'=>'brightsign_udp','host'=>'192.168.1.20','port'=>5000,'message'=>'evacuation']);
 $legacyScript=AutomationConfig::action(['id'=>'act_'.str_repeat('f',24),'name'=>'Legacy script','enabled'=>true,'kind'=>'script','path'=>'/opt/sls/action.sh','sha256'=>str_repeat('1',64)]);
@@ -37,11 +45,48 @@ check($service->activate($rule['id'],$reordered,'sensor')['id']===$event['id'],'
 rejects(fn()=>$service->activate($rule['id'],array_replace($input,['message'=>'changed']),'sensor'),'same identifier different content');
 rejects(fn()=>$service->activate($rule['id'],array_replace($input,['request_id'=>'event-2']),'sensor'),'cooldown');
 check($service->process($event['id'])['state']==='complete','action completes');
+$snapshot=fopen($root.'/worker-state.json','rb');
+$service->reconcile();
+$service->activate($rule['id'],$input,'sensor');
+clearstatcache(true,$root.'/worker-state.json');
+check(fstat($snapshot)['ino']===fileinode($root.'/worker-state.json'),'Duplicate delivery or idle polling rewrote unchanged history.');
+fclose($snapshot);
 $service->process($event['id']); check(count($calls)===1,'duplicate execution never replays action');
 $partialRoot=$parent.'/partial';check(mkdir($partialRoot,0700),'Unable to create the partial-action journal fixture.');
 $secondAction=AutomationConfig::action(array_replace($action,['id'=>'act_'.str_repeat('d',24),'name'=>'Second fixture screen']));
 $partialRule=AutomationConfig::rule(array_replace($rule,['id'=>'trg_'.str_repeat('e',24),'action_ids'=>[$action['id'],$secondAction['id']]]));
 $partialSettings=['enabled'=>'0','runtime_enabled'=>true,'automations'=>['schema'=>1,'rules'=>[$partialRule],'actions'=>[$action,$secondAction]]];
+// A competing poll may own the journal when a device result arrives.
+// Contention must not drop the next action or repeat the submitted one.
+$contendedRoot=$parent.'/contended';
+mkdir($contendedRoot,0700);
+$contendedStore=new AutomationStore($contendedRoot);
+$effects=[]; $peer=null;
+$contendedService=new AutomationService($contendedStore,static fn()=>$partialSettings,static fn()=>[],
+    static function($item)use(&$effects,&$peer,$contendedRoot){
+        $effects[]=$item['id'];
+        if (count($effects)===1) {
+            $peer=proc_open([PHP_BINARY,'-r',
+                '$h=fopen($argv[1],"r+");if(!flock($h,LOCK_EX|LOCK_NB))exit(1);echo "locked\n";fflush(STDOUT);usleep(80000);',
+                $contendedRoot.'/announcement-send.lock'],[1=>['pipe','w']],$pipes);
+            check(is_resource($peer) && fgets($pipes[1])==="locked\n",'Competing worker did not acquire the journal');
+            fclose($pipes[1]);
+        }
+        return ['state'=>'submitted'];
+    },static fn()=>$time);
+$contendedId=$contendedService->activate($partialRule['id'],$input,'sensor')['id'];
+try { $contendedResult=$contendedService->process($contendedId); }
+finally { if (is_resource($peer)) { check(proc_close($peer)===0,'Competing worker failed'); } }
+$contendedService->process($contendedId);
+check($contendedResult['state']==='complete' && $effects===$partialRule['action_ids']
+    && array_keys($contendedStore->read()['events'][$contendedId]['results'])===$effects,'Lost or repeated an action during journal contention');
+$held=fopen($contendedRoot.'/announcement-send.lock','r+');
+check(flock($held,LOCK_EX|LOCK_NB),'Test could not hold journal');
+$ran=false;$startWait=hrtime(true);
+try { $contendedStore->transaction(static function(&$state)use(&$ran){$ran=true;}); }
+catch (RuntimeException $e) { check(str_contains($e->getMessage(),'busy'),'Unexpected journal error'); }
+finally { fclose($held); }
+check(!$ran && hrtime(true)-$startWait<2000000000,'Busy journal allowed a mutation or an unbounded wait');
 $partialCalls=0;$partialStore=new AutomationStore($partialRoot);
 $partialService=new AutomationService($partialStore,static fn()=>$partialSettings,static function(){throw new RuntimeException('Unexpected notification');},
     static function()use(&$partialCalls){if(++$partialCalls===1){return ['state'=>'submitted'];}throw new DomainException('Second action authorization changed.');},static fn()=>$time);
@@ -102,15 +147,66 @@ $cap=AutomationConfig::rule(['id'=>'trg_'.str_repeat('2',24),'name'=>'CAP feed',
 $settings['automations']['rules'][]=$cap;$sent=gmdate('Y-m-d\TH:i:s\Z',$time);$expires=gmdate('Y-m-d\TH:i:s\Z',$time+300);
 $xml='<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><identifier>a1</identifier><sender>alerts@example.org</sender><sent>'.$sent.'</sent><status>Test</status><msgType>Alert</msgType><scope>Public</scope><info><event>Test event</event><headline>Reviewed headline</headline><expires>'.$expires.'</expires></info></alert>';
 $messages=AutomationInputs::cap($xml,$cap);check(count($messages)===1 && $messages[0]['is_test']===true,'CAP typed test and absolute expiry');
+rejects(fn()=>AutomationInputs::cap(str_replace('Z</sent>','+00:65</sent>',$xml),$cap),'Invalid CAP timezone offset');
 $full=str_replace('<headline>Reviewed headline</headline>','<language>es-MX</language><headline>Reviewed headline</headline><description>Smoke near the east entrance.</description><instruction>Use the west exit.</instruction><area><areaDesc>Building A</areaDesc></area>',$xml);
 check(AutomationInputs::cap($full,$cap)===[],'CAP language selection excludes unmatched text');
 $spanish=array_replace($cap,['language'=>'es']);$mapped=AutomationInputs::cap($full,$spanish);
 check(count($mapped)===1 && str_contains($mapped[0]['message'],'Use the west exit.') && str_contains($mapped[0]['message'],'Building A'),'CAP includes source instructions and affected area in selected language');
+// Exercise parser → admission → reopen → worker. Parsed CAP messages contain
+// paragraph separators, and configuration limits count characters, not bytes.
+$flowRoot=$parent.'/cap-roundtrip';
+mkdir($flowRoot,0700);
+$flowStore=new AutomationStore($flowRoot);
+$flowRule=array_replace($spanish,['name'=>str_repeat('á',80)]);
+$flowConfig=['runtime_enabled'=>true,'automations'=>['rules'=>[$flowRule],'actions'=>[$action]]];
+$flowCalls=[];
+$flow=new AutomationService($flowStore,static fn()=>$flowConfig,static fn()=>throw new RuntimeException('No incident configured'),
+    static function($device,$row) use (&$flowCalls) { $flowCalls[]=$row['message'];return ['state'=>'submitted']; },static fn()=>$time);
+$trigger=$flowRule['id'];
+$first=$flow->activate($trigger,$mapped[0],'cap');
+check((new AutomationStore($flowRoot))->read()['events'][$first['id']]['message']===$mapped[0]['message'],'Multiline CAP content was not retained.');
+check($flow->process($first['id'])['state']==='complete' && $flowCalls===[$mapped[0]['message']],'Multiline CAP did not dispatch exactly once.');
+$last=$mapped[0]['request_id'];
+$updates=[];
+for($i=1;$i<=3;$i++){
+    $own=hash('sha256','update-'.$i);
+    $updates[]=$flow->activate($trigger,array_replace($mapped[0],['request_id'=>$own,'sent_at'=>$time+$i,'operation'=>'update',
+        'references'=>[$own,$last],'invalidate'=>[$last],'message'=>'Update '.$i]),'cap');
+    $last=$own;
+}
+check(array_column($updates,'state')===['queued','queued','queued'],'An update to the latest CAP revision was discarded.');
+check($flow->process($updates[0]['id'])['state']==='cancelled' && $flow->process($updates[1]['id'])['state']==='cancelled','Superseded CAP was not blocked.');
+check($flow->process($updates[2]['id'])['state']==='complete' && $flowCalls===[$mapped[0]['message'],'Update 3'],'Only the newest CAP update should dispatch.');
+$cancelId=hash('sha256','stop');
+$flow->activate($trigger,array_replace($mapped[0],['operation'=>'cancel','request_id'=>$cancelId,'sent_at'=>$time+4,
+    'references'=>[$cancelId,$mapped[0]['request_id']],'invalidate'=>[$mapped[0]['request_id']]]),'cap');
+$desc=hash('sha256','descendant');
+$afterCancel=$flow->activate($trigger,array_replace($mapped[0],['operation'=>'update','request_id'=>$desc,'sent_at'=>$time+5,
+    'references'=>[$desc,$last],'invalidate'=>[$last]]),'cap');
+check($afterCancel['state']==='cancelled','Cancellation must still block descendants of a multi-update chain.');
+$beforeInvalid=$flowStore->read();
+rejects(fn()=>$flowStore->transaction(static function(array &$journal)use($first){$journal['events'][$first['id']]['message']="bad\0control";}),'Invalid history written to disk');
+check($beforeInvalid===$flowStore->read(),'Invalid write changed the prior trigger history.');
 rejects(fn()=>AutomationInputs::cap(str_replace('Use the west exit.',str_repeat('x',3001),$full),$spanish),'oversized CAP instructions reject rather than silently truncate');
 $event=$service->activate($cap['id'],$messages[0],'cap');
 $cancelSent=gmdate('Y-m-d\TH:i:s\Z',$time+1);
 $cancel=str_replace(['<identifier>a1</identifier>','<sent>'.$sent.'</sent>','<msgType>Alert</msgType>','<info>'],['<identifier>a2</identifier>','<sent>'.$cancelSent.'</sent>','<msgType>Cancel</msgType><references>alerts@example.org,a1,'.$sent.'</references>','<info>'],$xml);
 $cancelEvent=AutomationInputs::cap($cancel,$cap)[0];
+$batchDir=$parent.'/feed-batch';mkdir($batchDir,0700);
+$batchStore=new AutomationStore($batchDir);
+$batchWorker=new AutomationService($batchStore,static fn()=>$settings,static fn()=>[],static fn()=>['state'=>'submitted'],static fn()=>$time);
+$revision=str_replace(['<msgType>Cancel','Reviewed headline'],['<msgType>Update','Replacement headline'],$cancel);
+$atom=static fn(...$entries)=>'<feed xmlns="http://www.w3.org/2005/Atom"><entry>'.implode('</entry><entry>',$entries).'</entry></feed>';
+foreach ([$atom($revision,$xml),$atom($xml,$revision)] as $batch) {
+    $report=$batchWorker->ingestCap($cap,$batch);
+    check(count($report['queued'])===1 && $report['queued'][0]['message']==='Replacement headline'
+        && $report['accepted']===2 && count($batchStore->read()['events'])===2,'Feed exposed superseded work or replayed duplicate entries');
+}
+$staleSource=array_replace($cap,['feed_url'=>'https://other.example.org/cap.xml']);
+rejects(fn()=>$batchWorker->ingestCap($staleSource,$xml),'Stale feed accepted after URL change');
+$later=str_replace(['<identifier>a2','<sent>'.$cancelSent],['<identifier>a3','<sent>'.gmdate('Y-m-d\TH:i:s\Z',$time+2)],$cancel);
+check($batchWorker->ingestCap($cap,$atom($revision,$xml,$later))['queued']===[],'Cancelled feed revision escaped to dispatch');
+check(count(array_filter($batchStore->read()['events'],static fn($row)=>$row['state']==='queued'))===0,'Worker could claim cancelled Atom feed entry');
 check($service->activate($cap['id'],$cancelEvent,'cap')['state']==='cancelled','CAP cancellation bypasses cooldown without notification');
 check($service->process($event['id'])['state']==='cancelled','CAP cancellation suppresses original queued event');
 $duplicateReferences=str_replace('</references>',' alerts@example.org,a1,'.$sent.'</references>',$cancel);
@@ -176,9 +272,49 @@ $authRule=\SLS\MassNotify\AutomationConfig::rule(array_replace($rule,['id'=>'trg
 $authSettings=$settings;$authSettings['incident_workflows']=['schema'=>1,'templates'=>[$template]];
 $authSettings['announcement_groups']=[['id'=>'grp_aaaaaaaaaaaa','webhook_ids'=>['group_hook']],['id'=>'grp_bbbbbbbbbbbb']];
 $authSettings['automations']=['schema'=>1,'rules'=>[$authRule],'actions'=>[$action]];
+$mixed=$authSettings;
+$mixed['incident_workflows']['templates'][0]['fields']=[['key'=>'notice','label'=>'Notice']];
+$mixed['incident_workflows']['templates'][0]['message']='{{notice}}';
+$boundCap=array_replace($cap,['template_id'=>$template['id'],'fields'=>['notice'=>'@message']]);
+$mixed['automations']['rules']=[$boundCap];
+$mixedRoot=$parent.'/mixed-cap';
+mkdir($mixedRoot,0700);
+$mixedStore=new AutomationStore($mixedRoot);
+$mixedWorker=new AutomationService($mixedStore,static fn()=>$mixed,static fn()=>[],static fn()=>[],static fn()=>$time);
+$original=$mixedWorker->ingestCap($boundCap,$xml)['queued'][0];
+$badUpdate=str_replace(['<identifier>a2','org,a1,','Replacement headline'],['<identifier>ux','org,unrelated,',str_repeat('A',121)],$revision);
+$mixedResult=$mixedWorker->ingestCap($boundCap,$atom($badUpdate,$cancel));
+check($mixedResult['accepted']===1 && $mixedResult['rejected']===1 && $mixedResult['queued']===[]
+    && $mixedStore->read()['events'][$original['id']]['state']==='cancelled',
+    'Bad field binding rolled back an independent CAP cancellation');
+$oversize=$authSettings;
+$oversize['incident_workflows']['templates'][0]['title']=str_repeat('A',75);
+$oversizeRunner=new AutomationService($mixedStore,static fn()=>$oversize,static fn()=>[],static fn()=>[],static fn()=>$time);
+$prior=$mixedStore->read();
+rejects(fn()=>$oversizeRunner->activate($authRule['id'],$input,'sensor'),'Oversize drill accepted and allowed to launch independent device actions');
+check($mixedStore->read()===$prior,'Rejected drill changed the trigger journal');
 $authStore=new AutomationStore($authRoot);$authService=new AutomationService($authStore,static fn()=>$authSettings,static fn()=>[],static fn()=>[],static fn()=>$time);
 $authInput=array_replace($input,['request_id'=>'authorized-webhook','sent_at'=>$time,'expires_at'=>$time+300]);
 $authEvent=$authService->activate($authRule['id'],$authInput,'sensor');
+foreach (['not_submitted'=>'failed','uncertain'=>'uncertain','submitting'=>'uncertain',
+          'awaiting_approval'=>'complete','queued'=>'complete'] as $submission=>$expected) {
+    $fixtureDir=$parent.'/receipt-'.$submission;
+    check(mkdir($fixtureDir,0700),'Unable to create the receipt fixture');
+    $incident=['id'=>'inc_'.str_repeat('a',32),'state'=>'open','success'=>true,
+        'message'=>'private body','template'=>['roster'=>['private roster']],
+        'operations'=>[['kind'=>'initial','state'=>$submission],['kind'=>'update','state'=>'queued']]];
+    $fixture=new AutomationService(new AutomationStore($fixtureDir),static fn()=>$authSettings,static fn()=>$incident,
+        static fn()=>['state'=>'completed'],static fn()=>$time);
+    $queued=$fixture->activate($authRule['id'],$authInput,'sensor');
+    $processed=$fixture->process($queued['id']);
+    $receipt=$processed['results']['announcement'];
+    check($processed['state']===$expected && $receipt['state']===($submission==='submitting'?'uncertain':$submission),
+        'Initial announcement status hidden by successful record creation: '.$submission);
+    check(strpos(json_encode($receipt),'private')===false && ($processed['results'][$action['id']]['state']??'')==='completed',
+        'Excessive incident disclosure or missing independent action');
+    check(AutomationService::announcementReceipt($incident)===$receipt && AutomationService::announcementReceipt($receipt)===$receipt,
+        'Legacy and new receipt projections disagree');
+}
 $changedAuthSettings=$authSettings;$changedAuthSettings['incident_workflows']['templates'][0]['message']='Changed after authorization';
 $authProcessReads=0;$resolvedMessages=[];$snapshotAuthService=new AutomationService($authStore,
     static function()use(&$authProcessReads,&$authSettings,&$changedAuthSettings){$authProcessReads++;return $authProcessReads<=2?$authSettings:$changedAuthSettings;},
@@ -255,6 +391,36 @@ foreach(['viewer','sender','scheduler','warden']as$role){
 check($adminFixture->reads===0,'Denied role performed configuration discovery before authorization.');
 $adminFixture->role='administrator';
 check($adminFixture->getAutomationState()['config']===['schema'=>1,'rules'=>[],'actions'=>[]],'Administrator could not review trigger configuration.');
+class AutomationEditorFixture extends AutomationAccessFixture {
+    public array $settings;
+    public function __construct(array $settings){$this->settings=$settings;$this->role='administrator';}
+    public function getActiveSettings():array{return $this->settings;}
+    public function isSetupComplete(array $settings):bool{return true;}
+    public function freezeIncidentDelivery(array $delivery):array{return $delivery;}
+    public function persistPendingSettings(array $settings):void{$this->settings=$settings;}
+    public function save(array $item,string $kind='rules'):array {
+        return $this->saveAutomationItem(['kind'=>$kind,'item'=>$item,'revision'=>$this->getAutomationState()['revision']]);
+    }
+}
+$editorSettings=$authSettings;
+$editorSettings['location_directory']=['nodes'=>[['id'=>'loc_'.str_repeat('d',24),'name'=>'Site','type'=>'site']]];
+$editorSettings['automations']['actions'][]=array_replace($legacyScript,['enabled'=>false]);
+$editorSettings['incident_workflows']['templates'][0]['fields']=[['label'=>'Event name','key'=>'event']];
+$editorSettings['incident_workflows']['templates'][0]['message']='{{event}}';
+$editorSettings['automations']['rules'][0]['fields']=['event'=>'@event'];
+$editor=new AutomationEditorFixture($editorSettings);
+$sensor=$editor->getAutomationState()['config']['rules'][0];
+foreach (['@caller','@location',str_repeat('a',121)] as $binding) {
+    rejects(fn()=>$editor->save(array_replace($sensor,['fields'=>['event'=>$binding]])),'Unusable sensor field binding '.$binding);
+}
+check($editor->save($sensor)['enrollment_secret']==='','A normal edit replaced the identity secret');
+$changedKind=array_replace($sensor,['kind'=>'panic','location_id'=>$editorSettings['location_directory']['nodes'][0]['id']]);
+unset($changedKind['event']);
+$rotated=$editor->save($changedKind);
+check(strlen($rotated['enrollment_secret'])===64 && $rotated['enrollment_secret']!==$authRule['secret']
+    && strpos(json_encode($rotated['state']),$rotated['enrollment_secret'])===false,'Source type changes require a fresh enrollment');
+$changeMode=array_replace($editor->getAutomationState()['config']['actions'][1],['execution_mode'=>'trusted']);
+rejects(fn()=>$editor->save($changeMode,'actions'),'Changing script execution privileges without approval');
 // The PHP-to-worker handoff must tolerate legitimate short pipe writes.
 $runnerDirectory=$parent.'/runner';check(mkdir($runnerDirectory,0700),'Unable to create the action-runner fixture.');
 $runnerHelper=$runnerDirectory.'/sls_trigger_actions.py';

@@ -6,6 +6,10 @@ The private Asterisk test calls the shortcut through the FreePBX internal includ
 
 The incident editor test checks the saved audio mode and both tone fields. A private Asterisk registration checks the actual SIP NOTIFY body for one title and one message. Audio assembly checks the length of a single opening tone followed by one speech segment. The SIP capture cannot establish how a physical phone displays the message.
 
+The trigger fixtures cover signed sensor and panic requests, emergency-call observations and CAP feeds. A private PHP worker submits generated commands to local BrightSign and PATLITE test receivers and runs reviewed scripts. A disposable networkless Debian guest checks restricted Bash and Node.js execution. Physical devices and the site's external providers still require local acceptance.
+
+Chromium checks all four source editors, all three action editors, one-time enrollment, drill previews and coordination settings. The CAP export checks parse downloaded XML and pass alerts, updates and cancellations through the input parser. These checks do not qualify an external warning authority or remove the Enterprise Labs restrictions.
+
 ## 0.2.3-beta (published)
 
 [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.3-beta) · [Installation requirements](../INSTALL.md#administration-modes)

@@ -305,7 +305,7 @@ trait SlsEnterpriseIntegrations
     public function exportPublicWarning(array $input): array
     {
         $this->assertEnterpriseAdministrator(); $this->enabledEnterpriseIntegration('public_warning',false); require_once __DIR__.'/EnterprisePublicWarning.php';
-        return EnterprisePublicWarning::author($input,time());
+        return ['success'=>true]+EnterprisePublicWarning::author($input,time());
     }
     public function submitPublicWarning(array $input): array
     {

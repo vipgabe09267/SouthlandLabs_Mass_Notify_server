@@ -1,14 +1,30 @@
-#sls-automations .sls-auto-columns{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start}
+#sls-automations .sls-auto-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;align-items:start}
+#sls-automations .sls-auto-guide{margin-bottom:18px}
+#sls-automations .sls-auto-state{display:inline-block;margin:2px 0 2px 8px;padding:2px 7px;color:#475569;font-size:12px;background:#edf1f5;border-radius:5px;vertical-align:middle}
+#sls-automations .sls-auto-state.is-on{background:#e1f4ed;color:#135a4d}
+#sls-automations .sls-auto-item .sls-auto-routing{color:#254663;font-size:13px}
+#sls-automations .sls-auto-section{padding:12px 0 0;border-top:1px solid #d9e3ed}
+#sls-automations .sls-auto-secret-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#sls-automations .sls-auto-secret-row input{flex:1 1 140px}
+#sls-automations #sls-auto-endpoint{margin-bottom:15px;font-family:monospace}
+#sls-automations #sls-auto-route{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 15px;padding:12px;margin-bottom:18px;background:#f4f8fb;font-size:13px;overflow-wrap:anywhere}
+#sls-automations #sls-auto-route code{color:#254663;background:transparent;font-size:13px;white-space:normal}
+#sls-automations :is(#sls-auto-status,#sls-auto-editor){scroll-margin-top:85px}
+#sls-automations .sls-location-check span{overflow-wrap:anywhere}
 #sls-automations .sls-auto-list{display:grid;gap:10px;margin-top:16px;overflow-wrap:anywhere}
 #sls-automations .sls-auto-item{display:flex;gap:12px;justify-content:space-between;align-items:flex-start;padding:13px;border:1px solid var(--sls-border,#e2e8f0);border-radius:7px}
 #sls-automations .sls-auto-item p{margin:5px 0 0;font-size:12px;color:var(--sls-muted,#64748b)}
 #sls-automations .sls-auto-item>div{min-width:0}
 #sls-automations .sls-auto-empty{padding:20px;border:1px dashed var(--sls-border,#cbd5e1);border-radius:7px;background:var(--sls-bg,#f8fafc);color:var(--sls-muted,#64748b);text-align:center}
 #sls-automations .sls-auto-wide{grid-column:1/-1}
+#sls-automations textarea.form-control{min-height:84px;resize:vertical}
 #sls-automations .sls-auto-checks{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px}
 #sls-automations #sls-auto-secret{font-family:monospace}
 #sls-automations .sls-auto-result{margin-top:10px;padding-top:8px;border-top:1px solid var(--sls-border,#e2e8f0)}
 #sls-automations .sls-auto-setup{padding-left:22px;line-height:1.7}#sls-automations .sls-auto-setup li{padding:5px 0}
-#sls-automations .sls-auto-help{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border:1px solid var(--sls-muted,#64748b);border-radius:50%;font-size:11px;cursor:help;color:var(--sls-muted,#64748b)}
 @media(max-width:800px){#sls-automations .sls-auto-columns{grid-template-columns:minmax(0,1fr);gap:0}}
 @media(max-width:550px){#sls-automations .sls-auto-item{flex-wrap:wrap}#sls-automations .sls-location-fields{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:550px){
+    #sls-automations #sls-auto-route{grid-template-columns:minmax(0,1fr)}
+    #sls-automations .sls-auto-item .btn,#sls-automations .sls-location-card-footer .btn{min-height:40px}
+}

@@ -21,7 +21,10 @@ edit, cancel, dismiss or extend an earlier notification. General Settings contro
 the existing display timeout; the desktop app's ten-minute cap still applies.
 
 Drills have explicit `is_test: true` and can be scheduled for an absolute,
-timezone-aware timestamp. The minute worker skips drills more than fifteen minutes
+timezone-aware timestamp. The browser shows the scheduled instant in UTC
+before saving. The final title must fit 80 characters including `DRILL: `.
+The message must fit 500 characters including `DRILL / TEST. `. These limits
+also apply to each selected translation. The minute worker skips drills more than fifteen minutes
 late. An optional escalation ladder sends up to five configured follow-ups for
 outstanding human responses. Every step has its own frozen audience and durable
 attempt; it does not infer human safety from a software delivery receipt.

@@ -16,7 +16,9 @@ Create an assignment using an applied incident template, owner, optional reviewe
 
 Each launch uses a caller-generated 32-character hexadecimal `request_id`. Repeating the same request returns its existing run; changing its contents is rejected. A durable claim precedes incident creation. An uncertain launch is retained for review and is never replayed automatically.
 
-Owners/reviewers record objective results and attributable notes. Reports identify unassigned progress, overdue work, launch state and recorded reviews. Review completion does not prove carrier/inbox delivery, a person's safety or successful playback. A pending two-person review is shown as `awaiting_approval`, not a completed drill delivery.
+Before launch, check the preview, assigned owner and deadline. If a saved selection is unavailable, replace it or remove it explicitly. Disabled assignments cannot launch. Archived runs are read-only.
+
+Owners and reviewers record objective results and attributable notes. The report shows overdue assignments and the initial submission result. A pending two-person review appears as `awaiting_approval`. For a queued run, open the incident to review individual delivery results. If submission is uncertain, check existing jobs before starting another run. Completing a review does not prove playback or anyone's safety.
 
 Reports include live and archived runs. Repeating an archived launch request still returns its original run without another incident or announcement. A reviewed run can be archived through the administrator's retention control; unresolved or uncertain work remains active.
 

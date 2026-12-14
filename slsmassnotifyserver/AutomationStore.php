@@ -2,6 +2,7 @@
 declare(strict_types=1);
 namespace SLS\MassNotify;
 require_once __DIR__.'/InitializationJournal.php';
+require_once __DIR__.'/IncidentConfig.php';
 // CLI workers load the installed runtime copy before FreePBX loads the module.
 // Both paths declare the same shared job-store class.
 if (!class_exists('SlsAnnouncementJobStore', false)) {
@@ -25,8 +26,11 @@ final class AutomationStore
     private static function initial(): array {return ['schema'=>1,'events'=>[],'challenges'=>[],'cooldowns'=>[],'invalidated'=>[],'replay_fence_required'=>true];}
     private static function text($value, int $limit, bool $empty=false): bool
     {
-        return is_string($value) && strlen($value)<=$limit && preg_match('//u',$value)===1
-            && !preg_match('/[\p{C}]/u',$value) && ($empty || trim($value)!=='');
+        // Keep the same character limits and paragraph handling at both ends.
+        // CAP joins the headline, instructions and areas with blank lines.
+        if (!is_string($value) || strlen($value)>4*$limit) { return false; }
+        try { return IncidentConfig::text($value,$limit,'Stored trigger text',$empty)===$value; }
+        catch (\InvalidArgumentException $error) { return false; }
     }
     private function fence(): bool
     {
@@ -43,6 +47,10 @@ final class AutomationStore
             if($required){throw new \RuntimeException('Established trigger journal is missing. Restore its history; no event was admitted.');}
             return self::initial();
         }
+        return self::validated($state,$required);
+    }
+    private static function validated(array $state, bool $required): array
+    {
         $keys=array_keys($state);sort($keys,SORT_STRING);
         $legacyKeys=['challenges','cooldowns','events','invalidated','schema'];
         $currentKeys=['challenges','cooldowns','events','invalidated','replay_fence_required','schema'];
@@ -121,7 +129,7 @@ final class AutomationStore
         }
         return $state;
     }
-    private function initialize(): void
+    private function initialize(): array
     {
         $directory=$this->files->directory();$intentPath=$directory.'/initialization.pending';
         $expected="SLS_AUTOMATION_INIT_V1\n".hash('sha256',json_encode(self::initial(),JSON_THROW_ON_ERROR))."\n";
@@ -129,13 +137,18 @@ final class AutomationStore
         if($intent!==null){
             if($intent!==$expected||($present&&$this->files->state()!==self::initial())){throw new \RuntimeException('Trigger initialization conflicts with application history. Preserve both for review.');}
             if(!$present){$this->files->atomic('worker-state.json',self::initial());}
-            InitializationJournal::write($this->markerPath,self::MARKER);InitializationJournal::finish($intentPath,$expected);return;
+            InitializationJournal::write($this->markerPath,self::MARKER);InitializationJournal::finish($intentPath,$expected);
+            return $this->read();
         }
         if($present){
             $state=$this->read();
+            // read() has already verified the marker, file and schema while
+            // holding the admission lock. Only legacy stores need adoption.
+            if(isset($state['replay_fence_required'])){return $state;}
             InitializationJournal::write($this->markerPath,self::MARKER);
-            if(!isset($state['replay_fence_required'])){$state['replay_fence_required']=true;$this->files->atomic('worker-state.json',$state);}
-            return;
+            $state['replay_fence_required']=true;
+            $this->files->atomic('worker-state.json',$state);
+            return $this->read();
         }
         if($this->fence()){throw new \RuntimeException('Established trigger journal is missing. Restore its history.');}
         throw new \RuntimeException('Trigger initialization intent is unavailable. Preserve unknown history for review.');
@@ -150,7 +163,7 @@ final class AutomationStore
     public function transaction(callable $work)
     {
         $directory=$this->files->directory();$firstLock=!file_exists($directory.'/announcement-send.lock')&&!is_link($directory.'/announcement-send.lock');
-        $lock=$this->files->admissionLock();
+        $lock=$this->files->admissionLock(500);
         if (!$lock) { throw new \RuntimeException('Trigger journal is busy. Retry the same event identifier.'); }
         try {
             $present=file_exists($directory.'/worker-state.json')||is_link($directory.'/worker-state.json');
@@ -158,8 +171,12 @@ final class AutomationStore
                 if(!$firstLock){throw new \RuntimeException('Trigger state is missing without an initialization intent. Preserve the existing mutex and review recovery; no history was reset.');}
                 InitializationJournal::write($directory.'/initialization.pending',"SLS_AUTOMATION_INIT_V1\n".hash('sha256',json_encode(self::initial(),JSON_THROW_ON_ERROR))."\n");
             }
-            $this->initialize();
-            $state=$this->read(); $result=$work($state);
+            $original=$this->initialize();
+            $state=$original; $result=$work($state);
+            if ($state===$original) { return $result; }
+            // A bad or over-capacity change must leave the last readable
+            // generation intact, including its duplicate-event protection.
+            self::validated($state,true);
             if (strlen(json_encode($state,JSON_THROW_ON_ERROR)) > 1800000) { throw new \RuntimeException('Trigger journal is full. Export its history and review retention before admitting more events.'); }
             $this->files->atomic('worker-state.json',$state); return $result;
         } finally { \SlsAnnouncementJobStore::unlock($lock); }
@@ -181,7 +198,14 @@ final class AutomationStore
         if(!is_string($eventId)||!preg_match('/^[a-f0-9]{64}$/D',$eventId)){return false;}
         $state=$this->read(); $event=$state['events'][$eventId] ?? null;
         if (!$event || ($event['context'] ?? null) !== $context || !empty($event['blocked'])) { return false; }
-        foreach ($event['references'] as $reference) { if (($state['invalidated'][$reference] ?? 0)>$now) { return false; } }
+        if (($state['invalidated'][$eventId] ?? 0)>$now) { return false; }
+        // Updates carry the identities they superseded. Those tombstones
+        // belong to the predecessors. A later cancellation marks the whole
+        // matching branch blocked in the same journal transaction.
+        foreach ($event['references'] as $reference) {
+            if (($state['invalidated'][$reference] ?? 0)<=$now) { continue; }
+            if ($event['source']!=='cap' || hash('sha256',$event['rule_id'].'|'.$reference)===$eventId) { return false; }
+        }
         return true;
     }
 }

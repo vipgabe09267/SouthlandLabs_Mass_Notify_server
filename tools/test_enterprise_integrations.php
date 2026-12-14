@@ -2,6 +2,8 @@
 declare(strict_types=1);
 set_error_handler(static function($code,$message,$file,$line) { if(error_reporting()&$code) throw new ErrorException($message,0,$code,$file,$line); return false; });
 require dirname(__DIR__).'/slsmassnotifyserver/EnterpriseIntegrationsService.php';
+require_once dirname(__DIR__).'/slsmassnotifyserver/AutomationService.php';
+use SLS\MassNotify\{AutomationConfig,AutomationService,AutomationStore};
 use SLS\MassNotify\{EnterpriseIntegrationsConfig as Config,EnterpriseIntegrationsProvider as Provider,EnterpriseIntegrationsService as Service,EnterpriseIntegrationsStore as Store,EnterprisePublicWarning as Cap};
 function check(bool $ok,string $why): void { if(!$ok) throw new RuntimeException($why); }
 function rejects(callable $call,string $message=''): void { try{$call();}catch(Throwable $e){ if($message!=='') check(str_contains($e->getMessage(),$message),'Wrong rejection: '.$e->getMessage()); return;} throw new RuntimeException('Expected rejection '.$message); }
@@ -98,6 +100,31 @@ try {
  rejectsInvalid(fn()=>Cap::author(array_replace($warning,['sent'=>'2026-10-01T00:00:00+99:00']),$now));
  rejectsInvalid(fn()=>Cap::author(array_replace($warning,['polygon'=>'40,-90 41,-90 42,-90 40,-90']),$now));
  $futureReference=array_replace($warning,['msg_type'=>'Update','references'=>[['sender'=>$warning['sender'],'identifier'=>'future-warning','sent'=>$warning['sent']]]]);rejectsInvalid(fn()=>Cap::author($futureReference,$now));
+ // Real CAP export → parser → journal → isolated worker. No network adapters.
+ $device=AutomationConfig::action(['id'=>'act_'.str_repeat('a',24),'kind'=>'brightsign_udp','enabled'=>true,
+     'name'=>'Fixture','host'=>'10.1.2.3','port'=>5000,'message'=>'Fixture notice']);
+ $source=AutomationConfig::rule(['id'=>'trg_'.str_repeat('d',24),'kind'=>'cap','enabled'=>true,'name'=>'Office CAP',
+     'allow_tests'=>true,'feed_url'=>'https://alerts.example.org','sender'=>$warning['sender'],'event'=>$warning['event'],'action_ids'=>[$device['id']]]);
+ $capRuns=[];
+ $capWorker=new AutomationService(new AutomationStore($temporary.'/cap-acceptance'),
+     static fn()=>['runtime_enabled'=>true,'automations'=>['actions'=>[$device],'rules'=>[$source]]],
+     static fn()=>throw new RuntimeException('Unexpected incident'),
+     static function($action,$row)use(&$capRuns){$capRuns[]=$row;return ['state'=>'submitted'];},static fn()=>$now);
+ $first=array_replace($warning,['sent'=>gmdate('Y-m-d\TH:i:s\Z',$now-2)]);
+ $ref=array_intersect_key($first,array_flip(['identifier','sender','sent']));
+ $revised=array_replace($warning,['identifier'=>'fixture-update','msg_type'=>'Update','references'=>[$ref],
+     'sent'=>gmdate('Y-m-d\TH:i:s\Z',$now-1),'instruction'=>'Stand by.']);
+ $stop=array_replace($warning,['identifier'=>'fixture-cancel','msg_type'=>'Cancel','references'=>[$ref]]);
+ foreach([$first,$revised] as $notice){
+     $batch=$capWorker->ingestCap($source,Cap::author($notice,$now)['xml']);
+     check(count($batch['queued'])===1 && $capWorker->process($batch['queued'][0]['id'])['state']==='complete','Generated warning could not dispatch');
+ }
+ check(count($capRuns)===2 && $capRuns[0]['is_test'] && str_contains($capRuns[0]['message'],'Fixture <headline>')
+     && str_contains($capRuns[1]['message'],"Stand by.\n\n") && str_contains($capRuns[1]['message'],'Fixture triangle'),'Export lost reviewed details');
+ check(!$capWorker->ingestCap($source,Cap::author($stop,$now)['xml'])['queued'] && !$capWorker->permits($capRuns[1]['context']),
+     'Generated cancellation did not revoke the latest update');
+ $equivalent=array_replace($ref,['sent'=>gmdate('c',$now-2)]);
+ rejectsInvalid(fn()=>Cap::author(array_replace($revised,['references'=>[$ref,$equivalent]]),$now));
  $private=openssl_pkey_new(['private_key_type'=>OPENSSL_KEYTYPE_RSA,'private_key_bits'=>2048]);$csr=openssl_csr_new(['commonName'=>'IPAWSOPENCOG123'], $private,['digest_alg'=>'sha256']);$cert=openssl_csr_sign($csr,null,$private,1,['digest_alg'=>'sha256']);openssl_x509_export($cert,$pem);openssl_pkey_export($private,$keyPem);$authority=['cog_id'=>'123','logon_user'=>'fixture','certificate_pem'=>$pem,'private_key_pem'=>$keyPem,'private_key_password'=>''];
  $now=time();$signed=Cap::signCap($draft['xml'],$authority,$now);$doc=new DOMDocument();$doc->loadXML($signed);$xpath=new DOMXPath($doc);$xpath->registerNamespace('d','http://www.w3.org/2000/09/xmldsig#');$info=$xpath->query('//d:SignedInfo')->item(0);$sig=base64_decode($xpath->evaluate('string(//d:SignatureValue)'));check(openssl_verify($info->C14N(true,false),$sig,$cert,OPENSSL_ALGO_SHA256)===1,'CAP signature verification');
  $unsafeCap="\xff\xfe".mb_convert_encoding('<!DOCTYPE alert [<!ENTITY e "unsafe">]><alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"><identifier>&e;</identifier></alert>','UTF-16LE','UTF-8');rejectsInvalid(fn()=>Cap::signCap($unsafeCap,$authority,$now));

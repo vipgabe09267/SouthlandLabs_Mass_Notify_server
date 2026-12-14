@@ -216,10 +216,22 @@ final class SlsAnnouncementJobStore
         return $handle;
     }
 
-    /** Shared admission lock; never alias a job lock or accept a supplied path. */
-    public function admissionLock()
+    /** Try once by default. A journal writer can outwait a short concurrent
+     * read without retrying its transaction or any external action. */
+    public function admissionLock(int $waitMilliseconds = 0)
     {
-        return $this->serviceLock('announcement-send.lock');
+        if ($waitMilliseconds < 0 || $waitMilliseconds > 1000) {
+            throw new InvalidArgumentException('Invalid journal lock wait.');
+        }
+        $deadline = hrtime(true) + $waitMilliseconds * 1000000;
+        do {
+            $lock = $this->serviceLock('announcement-send.lock');
+            if ($lock || !$waitMilliseconds) { return $lock; }
+            $remaining = $deadline - hrtime(true);
+            if ($remaining < 1000) { return null; }
+            usleep(min(10000, intdiv($remaining, 1000)));
+        } while (hrtime(true) < $deadline);
+        return null;
     }
     public function clusterReplayLock() { return $this->serviceLock('cluster-replay.lock'); }
     public function clusterReplayState() { return $this->readNamed($this->directory.'/cluster-replay.json'); }

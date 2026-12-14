@@ -71,7 +71,7 @@
     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),25000);
     try {
       const body = new FormData(); body.set('slsmassnotifyserver_csrf', data.csrf); body.set('payload', JSON.stringify({ action, input }));
-      const response = await fetch(endpoint, { method: 'POST', body, credentials: 'same-origin', headers: { Accept: 'application/json' },signal:controller.signal });
+      const response = await fetch(endpoint, { method: 'POST', body, credentials: 'same-origin', redirect:'manual', cache:'no-store', headers: { Accept: 'application/json' },signal:controller.signal });
       let result; try { result = await response.json(); } catch { throw Error('The server did not return a valid result. Reload saved state before retrying.'); }
       if (!result || typeof result !== 'object' || Array.isArray(result)) throw Error('The server did not return a valid structured result. Reload saved state before retrying.');
       if (!response.ok || result.success !== true) {
@@ -181,11 +181,50 @@
   let handler;
   editor.addEventListener('close', () => root.dispatchEvent(new CustomEvent('sls:editor-closed')));
   function open(title, label = 'Save in editor') { body.replaceChildren(); root.querySelector('#sls-enterprise-editor-title').textContent = title; submit.textContent = label; handler = null; root.dispatchEvent(new CustomEvent('sls:editor-opened')); editor.showModal(); }
-  root.querySelectorAll('[data-close-enterprise]').forEach(n => n.addEventListener('click', () => editor.close()));
-  form.addEventListener('submit', async event => { event.preventDefault(); if (!handler || !form.reportValidity()) return; submit.disabled = true; try { const close = await handler(); if (close !== false) editor.close(); } catch (error) { feedback(error.message); } finally { submit.disabled = false; } });
+  let savingEditor = false;
+  editor.addEventListener('cancel',event => { if (savingEditor) event.preventDefault(); });
+  root.querySelectorAll('[data-close-enterprise]').forEach(n => n.addEventListener('click', () => { if (!savingEditor) editor.close(); }));
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (savingEditor || !handler || !form.reportValidity()) return;
+    savingEditor = true; submit.disabled = true;
+    body.querySelector('[data-editor-error]')?.remove();
+    try {
+      const close = await handler();
+      if (close !== false) editor.close();
+    } catch (error) {
+      const notice = node('div',error.message,'alert alert-danger');
+      notice.dataset.editorError = ''; notice.setAttribute('role','alert'); notice.tabIndex = -1;
+      body.prepend(notice); notice.focus();
+    } finally { savingEditor = false; submit.disabled = false; }
+  });
   const input = (type, value = '') => { const n = node('input'); n.type = type; n.value = value; return n; };
   function field(label, control, tip) { const wrap = node('label', label); wrap.append(control); if (tip) wrap.append(node('small', tip)); body.append(wrap); return control; }
-  function select(choices, value, multiple = false) { const n = node('select'); n.multiple = multiple; choices.forEach(row => { const option = node('option', row.name || row.label || row.id); option.value = row.id; option.selected = multiple ? (value || []).includes(row.id) : row.id === value; n.append(option); }); return n; }
+  function select(choices, value, multiple = false) {
+    const n = node('select');
+    n.multiple = multiple;
+    const selected = new Set(multiple ? value || [] : value ? [value] : []);
+    for (const row of choices) {
+      const option = node('option', row.name || row.label || row.id);
+      option.value = row.id;
+      option.selected = selected.delete(row.id);
+      n.append(option);
+    }
+    for (const key of selected) {
+      const option = node('option', 'Unavailable · ' + key);
+      option.value = key;
+      option.dataset.unavailable = 'true';
+      option.selected = true;
+      n.append(option);
+    }
+    if (selected.size) {
+      const validate = () => n.setCustomValidity(n.querySelector('option[data-unavailable]:checked')
+        ? 'Replace or deselect unavailable entries before saving.' : '');
+      n.addEventListener('change', validate);
+      validate();
+    }
+    return n;
+  }
   const values = control => Array.from(control.selectedOptions, option => option.value);
   const id = prefix => `${prefix}_${Array.from(crypto.getRandomValues(new Uint8Array(12)), n => n.toString(16).padStart(2, '0')).join('')}`;
   const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
@@ -249,9 +288,17 @@
       const reviewers = field('Reviewers', select(state.people, row.reviewer_ids || [], true));
       const sites = field('Sites', select(state.sites, row.site_ids || [], true));
       const due = field('Completion deadline', input('datetime-local')); due.required = true;
-      if (row.due_at) { const date = new Date(row.due_at); due.value = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); }
+      due.step = '1';
+      const localStamp = date => new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+      const deadlineStamp = () => due.value.length === 16 ? due.value + ':00' : due.value;
+      if (row.due_at) due.value = localStamp(new Date(row.due_at));
+      due.addEventListener('input', () => {
+        const date = new Date(due.value);
+        due.setCustomValidity(due.value && (!Number.isFinite(+date) || localStamp(date) !== deadlineStamp())
+          ? 'Choose a valid local time on this date.' : '');
+      });
       const objectives = field('Review objectives', node('textarea'), 'One objective per line, up to 25.'); objectives.value = (row.objectives || []).join('\n');
-      handler = () => saveRow(section, { ...row, name: name.value, enabled: active.checked, template_id: template.value, owner_id: owner.value, reviewer_ids: values(reviewers), site_ids: values(sites), due_at: new Date(due.value).toISOString().replace(/\.\d{3}Z$/, 'Z'), objectives: objectives.value.split(/\r?\n/).map(v => v.trim()).filter(Boolean) });
+      handler = () => saveRow(section, { ...row, name: name.value, enabled: active.checked, template_id: template.value, owner_id: owner.value, reviewer_ids: values(reviewers), site_ids: values(sites), due_at: row.due_at && localStamp(new Date(row.due_at)) === deadlineStamp() ? row.due_at : new Date(due.value).toISOString().replace(/\.\d{3}Z$/, 'Z'), objectives: objectives.value.split(/\r?\n/).map(v => v.trim()).filter(Boolean) });
     } else if (section === 'shift_routing') {
       const templates = field('Incident templates', select(state.templates, row.template_ids || [], true));
       const timezone = field('Timezone', select(state.timezones.map(key => ({ id: key, name: key })), row.timezone || state.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone));
@@ -338,9 +385,82 @@
   if (!state.drill_report.length) drills.append(node('div', 'No enabled drill assignments.', 'sls-ent-empty'));
   state.drill_report.forEach(assignment => {
     const card = node('article', undefined, 'sls-ent-card'); card.append(node('h3', assignment.name), node('p', `${assignment.status.replaceAll('_', ' ')} · due ${assignment.due_at} · owner ${assignment.owner_id}`));
-    const launch = node('button', 'Launch drill', 'btn btn-primary'); launch.type = 'button'; launch.addEventListener('click', () => { open(`Launch drill · ${assignment.name}`, 'Launch marked drill'); body.append(node('p', 'Every announcement in this run is marked DRILL / TEST. The applied template supplies the audience and delivery settings.')); const template = state.templates.find(row => row.id === assignment.template_id), fields = {}; (template?.fields || []).forEach(row => { const control = field(row.label, input('text')); control.required = true; control.maxLength = 120; fields[row.key] = control; }); const request = requestId(); handler = async () => { const values = Object.fromEntries(Object.entries(fields).map(([key, control]) => [key, control.value])); const result = await post('drill_start', { assignment_id: assignment.id, request_id: request, fields: values }); feedback(result.message || 'Drill run created. Review its incident delivery details.'); location.reload(); }; }); card.append(launch);
-    assignment.runs.forEach(run => { const line = node('div', undefined, 'sls-ent-row'); line.append(node('span', `${run.created_at} · ${run.state}`)); const review = node('button', 'Record review', 'btn btn-default btn-sm'); review.type = 'button'; review.addEventListener('click', () => { open('Review drill objectives', 'Record review'); const flags = run.assignment.objectives.map(text => { const flag = input('checkbox'); field(text, flag); return flag; }); const note = field('Review notes', node('textarea')); note.maxLength = 1000; handler = async () => { await post('drill_review', { run_id: run.id, completed: flags.map(flag => flag.checked), note: note.value }); location.reload(); }; }); line.append(review); card.append(line); }); drills.append(card);
+    const template = state.templates.find(row => row.id === assignment.template_id);
+    if (assignment.enabled && template) {
+      const launch = node('button', 'Launch drill', 'btn btn-primary'); launch.type = 'button';
+      launch.addEventListener('click', () => {
+        open('Launch drill · ' + assignment.name, 'Launch marked drill');
+        body.append(node('p', 'This sends a drill to the real audience of ' + template.name + '. Configured approvals still apply.'));
+        const fields = Object.create(null), request = requestId();
+        const preview = node('div', undefined, 'sls-ent-preview');
+        const update = () => {
+          const format = text => text.replace(/\{\{([a-z][a-z0-9_]*)\}\}/g, (_, key) => fields[key]?.value.trim() || '[' + key + ']').trim();
+          const title = format(template.title), message = format(template.message);
+          const subject = title.startsWith('DRILL: ') ? title : 'DRILL: ' + title;
+          const content = message.startsWith('DRILL / TEST. ') ? message : 'DRILL / TEST. ' + message;
+          preview.textContent = subject + '\n\n' + content;
+          const invalid = [...subject].length > 80 || [...content].length > 500;
+          const warning = 'Shorten the wording to 80 title and 500 message characters, including drill labels.';
+          if (invalid) preview.append(node('p', warning, 'alert alert-danger'));
+          for (const control of Object.values(fields)) {
+            const value = control.value.trim();
+            control.setCustomValidity(!value || value.includes('{{') || value.includes('}}') ? 'Enter plain text.' : '');
+          }
+          return !invalid;
+        };
+        for (const row of template.fields) {
+          const control = field(row.label, input('text'));
+          control.required = true; control.maxLength = 120; fields[row.key] = control;
+          control.addEventListener('input',update);
+        }
+        body.append(preview); update();
+        handler = async () => {
+          if (!update() || !form.reportValidity()) return false;
+          const values = Object.fromEntries(Object.entries(fields).map(([key, control]) => [key, control.value.trim()]));
+          await post('drill_start', { assignment_id: assignment.id, request_id: request, fields: values });
+          location.reload();
+        };
+      });
+      card.append(launch);
+    } else {
+      card.append(node('p', assignment.enabled ? 'The applied template is unavailable. Review this assignment.' : 'This assignment is disabled.'));
+    }
+    assignment.runs.forEach(run => {
+      const line = node('div', undefined, 'sls-ent-row'), info = node('div');
+      info.append(node('strong', run.state.replaceAll('_',' ')), node('span', run.created_at + ' · ' + run.reviews.length + ' reviews'));
+      if (/^inc_[a-f0-9]{32}$/.test(run.incident_id)) {
+        const link = node('a','Open incident');
+        link.href = 'config.php?display=slsmassnotifyserver_incidents&incident_id=' + encodeURIComponent(run.incident_id);
+        info.append(document.createTextNode(' · '),link);
+      }
+      line.append(info);
+      if (run.archived) line.append(node('span','Archived · read-only'));
+      else if (assignment.enabled) {
+        const review = node('button', 'Record review', 'btn btn-default btn-sm'); review.type = 'button';
+        review.addEventListener('click', () => {
+          open('Review drill objectives', 'Record review');
+          const flags = run.assignment.objectives.map(text => { const flag = input('checkbox'); field(text, flag); return flag; });
+          const note = field('Review notes', node('textarea')); note.maxLength = 1000;
+          handler = async () => {
+            await post('drill_review', { run_id: run.id, completed: flags.map(flag => flag.checked), note: note.value });
+            location.reload();
+          };
+        });
+        line.append(review);
+      }
+      card.append(line);
+    });
+    drills.append(card);
   });
-  root.querySelector('#sls-operations-archive').addEventListener('click', async event => { event.currentTarget.disabled = true; try { const result = await post('operations_archive', { retention_days: Number(root.querySelector('#sls-operations-retention').value) }); feedback('Completed coordination history archived.'); } catch (error) { feedback(error.message); } finally { event.currentTarget.disabled = false; } });
+  root.querySelector('#sls-operations-archive').addEventListener('click', async event => {
+    const button = event.currentTarget, days = root.querySelector('#sls-operations-retention');
+    if (!days.reportValidity() || days.value === '') { feedback('Choose a retention period from 1 to 365 days.'); return; }
+    button.disabled = true;
+    try {
+      await post('operations_archive', { retention_days: Number(days.value) });
+      feedback('Completed coordination history archived. Reload to see the updated report.');
+    } catch (error) { feedback(error.message); }
+    finally { button.disabled = false; }
+  });
   root.querySelector('#sls-drill-export').addEventListener('click', async () => { try { const report = await post('drill_report'), url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' })), link = node('a'); link.href = url; link.download = 'sls-drill-report.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); } catch (error) { feedback(error.message); } });
 })();

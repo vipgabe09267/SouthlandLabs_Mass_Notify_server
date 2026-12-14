@@ -32,16 +32,24 @@ final class SlsAtomicJson
 
     private static function validateJsonKeys(string $raw, int $depth = 64): void
     {
-        $keys=0;
-        $pattern=<<<'REGEX'
-~"(?:\\.|[^"\\])*"\s*:?~s
-REGEX;
-        $stripped=preg_replace_callback($pattern,static function(array $token) use (&$keys): string {
-            if (str_ends_with($token[0],':')) { $keys++; }
-            return '';
-        },$raw);
-        if ($stripped===null) { throw new RuntimeException('json_storage_invalid'); }
         $decoded=json_decode($raw,false,$depth,JSON_THROW_ON_ERROR);
+        // Native decoding has already checked string syntax. Count original
+        // object members without using regex stack space per character.
+        // Escaped quotes belong to a string when preceded by an odd number
+        // of backslashes. Whitespace before a key's colon is optional.
+        $keys=0; $offset=0;
+        while (($start=strpos($raw,'"',$offset))!==false) {
+            $offset=$start+1;
+            do {
+                $end=strpos($raw,'"',$offset);
+                if ($end===false) { throw new RuntimeException('json_storage_invalid'); }
+                $escaped=false;
+                for ($i=$end-1; $i>$start && $raw[$i]==='\\'; $i--) { $escaped=!$escaped; }
+                $offset=$end+1;
+            } while ($escaped);
+            $offset+=strspn($raw," \n\r\t",$offset);
+            if (($raw[$offset]??'')===':') { $keys++; }
+        }
         $stack=[$decoded];$decodedKeys=0;
         while ($stack) {
             $value=array_pop($stack);

@@ -26,7 +26,7 @@ final class AutomationInputs
     }
     private static function timestamp(string $value): int
     {
-        if (!preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|[+-][0-9]{2}:[0-9]{2})$/D',$value)) { throw new \InvalidArgumentException('CAP timestamps require explicit timezone offsets.'); }
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/D',$value)) { throw new \InvalidArgumentException('CAP timestamps require valid explicit timezone offsets.'); }
         $date=\DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:sP',$value);
         $errors=\DateTimeImmutable::getLastErrors();
         if (!$date || ($errors && ($errors['warning_count'] || $errors['error_count']))) { throw new \InvalidArgumentException('CAP contains an invalid timestamp.'); }

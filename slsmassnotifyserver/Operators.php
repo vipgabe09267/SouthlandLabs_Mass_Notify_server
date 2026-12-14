@@ -587,7 +587,7 @@ trait SlsOperators
 
     private function operatorDrillProjection(array $run): array
     {
-        $result = array_intersect_key($run, array_flip(['id','state','created_at','incident_id','owner','reviews','result']));
+        $result = array_intersect_key($run, array_flip(['id','state','created_at','incident_id','owner','reviews','result','archived']));
         $result['assignment'] = array_intersect_key($run['assignment'] ?? [], array_flip(['id','name','template_id','objectives']));
         return $result;
     }

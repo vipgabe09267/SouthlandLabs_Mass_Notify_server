@@ -355,6 +355,16 @@ final class IncidentConfig
         }
         return $out;
     }
+    public static function drillTitle(string $title): string
+    {
+        $label='DRILL: ';
+        return self::text(str_starts_with($title,$label) ? $title : $label.$title,80,'Drill title including its required label');
+    }
+    public static function drillMessage(string $message): string
+    {
+        $label='DRILL / TEST. ';
+        return self::text(str_starts_with($message,$label) ? $message : $label.$message,500,'Drill message including its required label');
+    }
     public static function render(array $template, $values, $language = ''): array
     {
         if (!is_string($language)) { throw new \InvalidArgumentException('Select a saved language variant or the default wording.'); }

@@ -39,6 +39,49 @@ final class AutomationService
         RuntimeState::requireRunning($settings);
         $resolved=AutomationConfig::resolve($settings,$ruleId); $rule=$resolved['rule']; $now=($this->clock)();
         if ($authentication!==null && !AutomationInputs::authenticateProof($rule,$authentication,$now)) { throw new \DomainException('Trigger authentication expired or its enrollment changed.'); }
+        return $this->store->transaction(self::prepareActivation($resolved,$input,$source,$now));
+    }
+    /** Publish a single journal generation per poll. A worker must never see
+     * the original before the same feed's update or cancellation is applied. */
+    public function ingestCap(array $polledRule, string $xml): array
+    {
+        $inputs=AutomationInputs::cap($xml,$polledRule);
+        $settings=($this->settings)();
+        RuntimeState::requireRunning($settings);
+        $resolved=AutomationConfig::resolve($settings,$polledRule['id']);
+        if ($polledRule['kind']!=='cap' || $polledRule!==$resolved['rule']) {
+            throw new \DomainException('The CAP source changed while polling. Wait for the next poll.');
+        }
+        usort($inputs,static fn($a,$b)=>[$a['operation']!=='cancel',$a['sent_at']] <=> [$b['operation']!=='cancel',$b['sent_at']]);
+        $now=($this->clock)(); $changes=[]; $ignored=0; $rejected=0;
+        foreach ($inputs as $input) {
+            if ($input['sent_at']+$polledRule['max_age_seconds']<=$now || $input['expires_at']<=$now
+                || ($input['is_test'] && !$polledRule['allow_tests'])) { $ignored++; continue; }
+            try { $changes[]=self::prepareActivation($resolved,$input,'cap',$now); }
+            catch (\DomainException $error) { $ignored++; }
+            catch (\InvalidArgumentException $error) { $rejected++; }
+        }
+        if (!$changes) { return ['accepted'=>0,'ignored'=>$ignored,'rejected'=>$rejected,'queued'=>[]]; }
+        return $this->store->transaction(static function(array &$state) use ($changes,$ignored,$rejected): array {
+            $ids=[]; $accepted=0;
+            foreach ($changes as $change) {
+                // A rejected entry must not leave half-applied lineage changes.
+                $candidate=$state;
+                try {
+                    $event=$change($candidate);
+                    $state=$candidate;
+                    $ids[$event['id']]=true; $accepted++;
+                } catch (\DomainException $error) { $ignored++; }
+                catch (\InvalidArgumentException $error) { $rejected++; }
+            }
+            $queued=array_values(array_filter(array_intersect_key($state['events'],$ids),
+                static fn($row)=>$row['state']==='queued' && !$row['blocked']));
+            return compact('accepted','ignored','rejected','queued');
+        });
+    }
+    private static function prepareActivation(array $resolved, array $input, string $source, int $now): \Closure
+    {
+        $rule=$resolved['rule']; $ruleId=$rule['id'];
         $phone=$source==='panic_phone' && $rule['kind']==='panic' && ($rule['dial_extension'] ?? '')!=='';
         if ($rule['kind']!==$source && !$phone) { throw new \DomainException('The enrolled source does not permit this activation method.'); }
         IncidentConfig::object($input,['request_id','sent_at','expires_at','event','message','caller','is_test','confirmation','references','invalidate','operation'],'Trigger event');
@@ -60,11 +103,12 @@ final class AutomationService
         if ($source==='emergency_call' && (!in_array($caller,$rule['callers'],true) || !in_array($event,$rule['numbers'],true))) { throw new \DomainException('Observed call does not match this trigger’s designated callers and numbers.'); }
         $id=hash('sha256',$ruleId.'|'.$requestId); $references=[]; $invalidate=[];
         foreach (['references','invalidate'] as $key) {
-            $items=IncidentConfig::listOf($input[$key] ?? [],50,'CAP references');
+            $items=IncidentConfig::listOf($input[$key] ?? [],$key==='references'?51:50,'CAP references');
             if ($items && $source!=='cap') { throw new \DomainException('Only trusted CAP updates/cancellations may supersede source events.'); }
             foreach ($items as $value) { ${$key}[]=IncidentConfig::identifier($value,'/^[a-f0-9]{64}$/D','CAP reference'); }
         }
         $expires=min($expires,$sent+$rule['max_age_seconds']);
+        if ($expires<=$now) { throw new \DomainException('The event reached the trigger’s maximum age.'); }
         $context=['rule_id'=>$ruleId,'revision'=>$resolved['revision'],'event_id'=>$id,'expires_at'=>$expires];
         sort($references,SORT_STRING); sort($invalidate,SORT_STRING);
         if (count($references)!==count(array_unique($references)) || count($invalidate)!==count(array_unique($invalidate))) {
@@ -75,7 +119,7 @@ final class AutomationService
             'operation'=>$operation,'confirmation'=>is_string($input['confirmation']??null)?$input['confirmation']:'',
             'references'=>$references,'invalidate'=>$invalidate];
         $fingerprint=hash('sha256',json_encode($fingerprintPayload,JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR));
-        return $this->store->transaction(static function(array &$state) use($resolved,$rule,$source,$now,$id,$input,$requestId,$context,$fingerprint,$event,$message,$caller,$test,$references,$invalidate,$operation,$phone): array {
+        return static function(array &$state) use($resolved,$rule,$source,$now,$id,$input,$requestId,$context,$fingerprint,$event,$message,$caller,$test,$references,$invalidate,$operation,$phone): array {
             AutomationStore::prune($state,$now);
             if (isset($state['events'][$id])) {
                 if (!hash_equals($state['events'][$id]['fingerprint'],$fingerprint)) { throw new \DomainException('This event identifier was already used with different content.'); }
@@ -92,23 +136,44 @@ final class AutomationService
             // cannot leave a known-stale alert active.
             if (!$invalidate && ($state['cooldowns'][$rule['id']] ?? 0)>$now) { throw new \DomainException('This trigger is cooling down. The event was not queued; preserve its identifier and retry after the configured cooldown.', 429); }
             if (count($state['events'])>=500 || count($state['invalidated'])+count($invalidate)>2048) { throw new \RuntimeException('Trigger journal capacity is full. Preserve history and review the source’s event volume.'); }
-            $previouslyInvalidated=array_keys($state['invalidated']);$lineage=array_values(array_unique(array_merge($references,$invalidate)));
-            foreach($state['events'] as $previous){
-                if(array_intersect($previous['references']??[],$invalidate)){$lineage=array_values(array_unique(array_merge($lineage,$previous['references']??[])));}
+            $blocked=$operation==='cancel'||isset($state['invalidated'][$id]);
+            $lineage=array_fill_keys(array_merge($references,$invalidate),true);
+            if ($source==='cap') {
+                $targets=array_fill_keys($invalidate,true);
+                $ancestors=[];
+                foreach ($state['events'] as &$previous) {
+                    if (!$targets) { break; }
+                    if ($previous['rule_id']!==$rule['id'] || $previous['source']!=='cap') { continue; }
+                    $prior=array_fill_keys($previous['references'],true);
+                    $matches=array_intersect_key($targets,$prior);
+                    if (!$matches && !isset($targets[$previous['id']])) { continue; }
+                    if ($operation!=='cancel') { $lineage+=$prior; }
+                    // An update can inherit superseded references from the current
+                    // revision. A cancelled branch never grants this exception.
+                    if (!$previous['blocked'] && array_diff_key($matches,$state['invalidated'])) {
+                        $ancestors+=$prior;
+                    }
+                    $previous['blocked']=true;
+                    if ($previous['state']==='queued') { $previous['state']='cancelled'; }
+                }
+                unset($previous);
+                if (count($lineage)>100) { throw new \DomainException('The CAP update chain exceeds 100 identities. Review the source feed.'); }
+                unset($ancestors[$requestId]);
+                $blocked=$blocked || (bool)array_intersect_key(array_diff_key($lineage,$ancestors),$state['invalidated']);
+                foreach ($invalidate as $reference) { $state['invalidated'][$reference]=$now+86400; }
             }
+            $lineage=array_keys($lineage);
             sort($lineage,SORT_STRING);
-            // A cancellation may arrive before the alert/update it names. Check
-            // the event's own identity and every known superseded ancestor, not
-            // only the direct invalidate list of an update.
-            $blocked=$operation==='cancel'||isset($state['invalidated'][$id])||(bool)array_intersect($lineage,$previouslyInvalidated);
-            foreach ($invalidate as $reference) { $state['invalidated'][$reference]=$now+86400; }
-            foreach ($state['events'] as &$previous) {
-                if (in_array($previous['id']??'', $invalidate, true) || array_intersect($previous['references'] ?? [],$invalidate)) { $previous['blocked']=true; if ($previous['state']==='queued') { $previous['state']='cancelled'; } }
-            } unset($previous);
             $fields=[];
             foreach ($rule['fields'] as $key=>$binding) { $fields[$key]=match($binding) {
                 '@location'=>$resolved['location']['name'] ?? '', '@event'=>$event, '@message'=>$message, '@caller'=>$caller, default=>$binding}; }
-            if ($resolved['template'] && $operation!=='cancel') { IncidentConfig::render($resolved['template'],$fields); }
+            if ($resolved['template'] && $operation!=='cancel') {
+                $rendered=IncidentConfig::render($resolved['template'],$fields);
+                if ($test) {
+                    IncidentConfig::drillTitle($rendered['title']);
+                    IncidentConfig::drillMessage($rendered['message']);
+                }
+            }
             $cancel=$operation==='cancel';
             $row=['id'=>$id,'fingerprint'=>$fingerprint,'rule_id'=>$rule['id'],'rule_name'=>$rule['name'],'source'=>$source,
                 'created_at'=>$now,'state'=>($cancel||$blocked) ? 'cancelled' : 'queued','context'=>$context,'references'=>$lineage,
@@ -117,7 +182,7 @@ final class AutomationService
             $state['events'][$id]=$row; unset($state['challenges'][$id]);
             $state['cooldowns'][$rule['id']]=$now+$rule['cooldown_seconds'];
             return $row;
-        });
+        };
     }
     private function permittedResolution(array $context): ?array
     {
@@ -130,6 +195,30 @@ final class AutomationService
     public function permits(array $context): bool
     {
         return $this->permittedResolution($context)!==null;
+    }
+    /** The incident owns the roster and message. Keep only the initial handoff here. */
+    public static function announcementReceipt(array $result): array
+    {
+        if (!isset($result['operations'])) {
+            if (($result['error_code'] ?? '')==='incident_storage_unavailable') { $result['state']='uncertain'; }
+            return array_intersect_key($result,array_flip(['success','state','id','incident_id','job_id','review_id',
+                'created_by','error_code','detail','message']));
+        }
+        $initial=[];
+        foreach ($result['operations'] as $operation) {
+            if (($operation['kind'] ?? '')==='initial') { $initial=$operation; break; }
+        }
+        $state=$initial['state'] ?? 'uncertain';
+        if (!in_array($state,['queued','submitted','awaiting_approval','not_submitted'],true)) { $state='uncertain'; }
+        $receipt=['success'=>!empty($result['success']) && !in_array($state,['not_submitted','uncertain'],true),
+            'state'=>$state,'id'=>$result['id'],'incident_id'=>$result['id']];
+        foreach (['job_id','review_id'] as $field) {
+            if (!empty($initial[$field])) { $receipt[$field]=$initial[$field]; }
+        }
+        if (isset($result['created_by']['automation_context'])) {
+            $receipt['created_by']=['automation_context'=>$result['created_by']['automation_context']];
+        }
+        return $receipt;
     }
     public function process(string $id): array
     {
@@ -161,14 +250,18 @@ final class AutomationService
             $resolved=$this->permittedResolution($row['context']);
             if ($resolved===null) { throw new \DomainException('Trigger authorization changed or this source event expired/superseded. No remaining actions were submitted.'); }
             if ($resolved['template']) {
-                $result=($this->announce)($resolved,$row);
+                $result=self::announcementReceipt(($this->announce)($resolved,$row));
                 $results['announcement']=$result;
-                if (empty($result['success'])) { $state='failed'; }
+                if (empty($result['success'])) { $state=($result['state']??'')==='uncertain' ? 'uncertain' : 'failed'; }
                 $this->progress($id,$results);
             }
             foreach ($resolved['actions'] as $action) {
-                if ($this->permittedResolution($row['context'])===null) { $results[$action['id']]=['state'=>'cancelled','detail'=>'Trigger expired, changed, or was superseded before this action.']; $state='failed'; }
-                else { $results[$action['id']]=($this->action)($action,$row); if (!in_array($results[$action['id']]['state'] ?? '',['submitted','completed'],true)) { $state='failed'; } }
+                $result=$this->permittedResolution($row['context'])===null
+                    ? ['state'=>'cancelled','detail'=>'Trigger expired, changed, or was superseded before this action.']
+                    : ($this->action)($action,$row);
+                $results[$action['id']]=$result;
+                if (($result['state'] ?? '')==='uncertain') { $state='uncertain'; }
+                elseif ($state!=='uncertain' && !in_array($result['state'] ?? '',['submitted','completed'],true)) { $state='failed'; }
                 $this->progress($id,$results);
             }
         } catch (\DomainException $error) {
@@ -176,7 +269,7 @@ final class AutomationService
             // A domain guard before the first effect is a clean cancellation.
             // Once any result has been recorded, retain a failure state so the
             // operator is not told that the entire event was cancelled.
-            $state=count($results)>1 ? 'failed' : 'cancelled';
+            if ($state!=='uncertain') { $state=count($results)>1 ? 'failed' : 'cancelled'; }
         }
         catch (\Throwable $error) { $results['worker']=['state'=>'uncertain','detail'=>'Trigger worker could not confirm completion. Review saved action results before any manual resend.']; $state='uncertain'; }
         return $this->store->transaction(static function(array &$journal) use($id,$results,$state): array {

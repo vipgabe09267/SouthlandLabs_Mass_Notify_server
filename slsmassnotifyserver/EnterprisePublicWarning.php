@@ -47,13 +47,15 @@ final class EnterprisePublicWarning
         $sent=self::at($input['sent']??'','CAP sent time'); $expires=self::at($input['expires']??'','CAP expiry');
         if (abs($sent-$now)>300 || $expires<=$sent || $expires<=$now || $expires>$sent+86400) { throw new \InvalidArgumentException('Public warnings require a current sent time and a future expiry within 24 hours.'); }
         $status=self::choice($input['status']??'Test',['Actual','Test','Exercise'],'status'); $type=self::choice($input['msg_type']??'Alert',['Alert','Update','Cancel'],'message type');
-        $references=[]; foreach (IncidentConfig::listOf($input['references']??[],20,'CAP references') as $ref) {
+        $references=[]; $seen=[]; foreach (IncidentConfig::listOf($input['references']??[],20,'CAP references') as $ref) {
             $ref=IncidentConfig::object($ref,['sender','identifier','sent'],'CAP reference');
             $refSenderText=IncidentConfig::text($ref['sender']??'',128,'Reference sender');
             $refSender=IncidentConfig::identifier($refSenderText,'/^[^\s,<>]{1,128}$/uD','Reference sender');
             if ($refSender!==$sender) { throw new \InvalidArgumentException('Updates and cancellations must reference the same sender.'); }
             $refId=IncidentConfig::identifier($ref['identifier']??'','/^[A-Za-z0-9_.:-]{1,128}$/D','Reference identifier'); $refTime=self::at($ref['sent']??'','Reference sent time');
             if($refTime>=$sent){throw new \InvalidArgumentException('CAP references must identify an earlier warning from the same sender.');}
+            if(isset($seen[$refId][$refTime])){throw new \InvalidArgumentException('Reference each earlier warning only once.');}
+            $seen[$refId][$refTime]=true;
             $references[]=$refSender.','.$refId.','.$ref['sent'];
         }
         if (($type!=='Alert' && !$references) || ($type==='Alert' && $references)) { throw new \InvalidArgumentException('Update/Cancel require references; a new Alert must not claim references.'); }

@@ -229,6 +229,14 @@ rejected(fn()=>$drillFixture->enterpriseOperationsAction('floorplan_overlay',['p
 rejected(fn()=>$drillFixture->enterpriseOperationsAction('drill_start',['assignment_id'=>[]]),'nested drill assignment identifier');
 $drillStore->transaction(static fn(array &$state):bool=>true);
 $drillJournal=$base.'/drill-report/worker-state.json';$drillBefore=file_get_contents($drillJournal);
+$peer=proc_open([PHP_BINARY,'-r',
+    '$h=fopen($argv[1],"r+");if(!flock($h,LOCK_EX|LOCK_NB))exit(1);echo "locked\n";fflush(STDOUT);usleep(80000);',
+    dirname($drillJournal).'/announcement-send.lock'],[1=>['pipe','w']],$pipes);
+check(is_resource($peer) && fgets($pipes[1])==="locked\n",'Competing drill reader did not acquire the journal');
+fclose($pipes[1]);$claims=0;
+try { $drillStore->transaction(static function(&$state)use(&$claims){$claims++;}); }
+finally { check(proc_close($peer)===0,'Competing drill reader failed'); }
+check($claims===1 && file_get_contents($drillJournal)===$drillBefore,'Drill transaction was lost, repeated or changed history on contention');
 rejected(fn()=>$drillStore->transaction(static function(array &$state):void{$state['drills']['run_'.str_repeat('e',64)]='malformed';}),'malformed durable drill row');
 check(file_get_contents($drillJournal)===$drillBefore,'Rejected malformed drill changed durable history.');
 $assignment=['id'=>'drill_'.str_repeat('9',24),'name'=>'Evacuation exercise','enabled'=>true,'template_id'=>$template,
@@ -246,6 +254,8 @@ check($report['status']==='launched_unreviewed'&&$report['runs'][0]['state']==='
 check($drillStore->transaction(static fn(array &$state):array=>$state['drills'])[$runId]['state']==='awaiting_approval','report projection leaves frozen drill journal intact');
 $drillFixture->incidents[$incidentId]['operations'][0]['state']='not_submitted';
 check($drillFixture->getEnterpriseDrillReport()['assignments'][0]['status']==='not_submitted','rejected drill is not labeled launched');
+$drillFixture->incidents[$incidentId]=['id'=>$incidentId,'state'=>'missed','operations'=>[]];
+check($drillFixture->getEnterpriseDrillReport()['assignments'][0]['status']==='missed','Missed scheduled exercise reported as uncertain.');
 $olderRun='run_'.str_repeat('c',64);$newerRun='run_'.str_repeat('d',64);
 $drillStore->transaction(static function(array &$state)use($assignment,$olderRun,$newerRun):void {
     // Persist the newer reviewed run before an older unfinished run.
@@ -260,4 +270,5 @@ check(array_column($report['runs'],'id')===[$olderRun,$newerRun],'live drill his
 check($drillStore->maintain(strtotime('2026-10-13T00:00:00Z'),86400)['archived']['drills']===1,'reviewed run archived while older unfinished run remains live');
 $report=$drillFixture->getEnterpriseDrillReport()['assignments'][0];
 check($report['status']==='reviewed'&&array_column($report['runs'],'id')===[$olderRun,$newerRun],'archival must not change latest drill evidence');
+check(array_column($report['runs'],'archived')===[false,true],'Report must mark archived runs read-only.');
 echo "Enterprise operations: safety timing, shifts/DST, dual approval, durable replay and private images passed.\n";

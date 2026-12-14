@@ -134,17 +134,22 @@ submit.addEventListener('click',async()=>{
  }
 });
 }
-function renderIncidentWording(template,controls){
- const wording=template.title+'\n\n'+template.message;
- return wording.replace(/\{\{([a-z][a-z0-9_]{0,31})\}\}/g,
-  (placeholder,key)=>controls[key]?.value.trim()??placeholder);
+function renderIncidentWording(template,controls,drill=false){
+ const format=text=>text.replace(/\{\{([a-z][a-z0-9_]{0,31})\}\}/g,
+  (placeholder,key)=>controls[key]?.value.trim()??placeholder).trim();
+ let title=format(template.title),message=format(template.message);
+ if(drill){
+  if(!title.startsWith('DRILL: '))title='DRILL: '+title;
+  if(!message.startsWith('DRILL / TEST. '))message='DRILL / TEST. '+message;
+ }
+ return title+'\n\n'+message;
 }
 root.querySelectorAll('[data-template]').forEach(button=>button.addEventListener('click',()=>{const t=state.templates.find(r=>r.id===button.dataset.template),id=requestId();open('Launch · '+t.name,'Launch incident');const controls={};t.fields.forEach(r=>controls[r.key]=field(r.label,node('input','',{maxlength:'120',required:'required'})));const drillBox=node('label','',{class:'ops-check'}),drill=node('input','',{type:'checkbox'});drillBox.append(drill,node('span','This is a drill / test'));body.append(drillBox);
  const variants=t.language_variants||[];
  const language=field('Reviewed language',select([['','Default wording'],...variants.map(r=>[r.locale,r.label])]));
  const review=node('div','',{class:'ops-preview'});body.append(review);function update(){
   const variant=variants.find(r=>r.locale===language.value)||t;
-  review.textContent=(drill.checked?'DRILL / TEST\n':'')+renderIncidentWording(variant,controls);
+  review.textContent=renderIncidentWording(variant,controls,drill.checked);
  }
  body.oninput=update;update();handler=()=>call('start_incident',{template_id:t.id,request_id:id,fields:Object.fromEntries(Object.entries(controls).map(([k,n])=>[k,n.value.trim()])),is_test:drill.checked,language_variant:language.value});}));
 root.querySelectorAll('[data-person]').forEach(button=>button.addEventListener('click',()=>{const incident=state.incidents.find(r=>r.id===button.dataset.incident),person=incident.roster.find(r=>r.id===button.dataset.person),id=requestId();open('Record response · '+person.name,'Record response');const response=field('Human response',select([['safe','Safe / accounted for'],['needs_assistance','Needs assistance'],['missing','Missing / not accounted for'],['received','Person confirms receipt']])),note=field('Optional observation',node('textarea','',{maxlength:'500'}));handler=()=>call('roll_call',{incident_id:incident.id,person_id:person.id,request_id:id,response:response.value,note:note.value.trim()});}));
@@ -153,7 +158,7 @@ root.querySelectorAll('[data-remove-schedule]').forEach(button=>button.addEventL
 const enterprise=state.enterprise||{approvals:[],drills:[],floorplans:[]};
 root.querySelectorAll('[data-approval]').forEach(button=>button.addEventListener('click',()=>{const review=enterprise.approvals.find(r=>r.id===button.dataset.approval),action=button.dataset.approvalAction;open(action==='approve'?'Approve frozen announcement':action==='submit'?'Submit approved announcement':'Reject unsubmitted announcement',button.textContent);body.append(node('strong',review.title),node('p',review.message,{class:'ops-review-copy'}));Object.entries(review.recipients).forEach(([channel,ids])=>{if(ids.length)body.append(node('p',channel.replaceAll('_',' ')+' · '+ids.join(', ')));});body.append(node('p',action==='approve'?'Your approval is attributed to this login and expires with the request.':action==='submit'?'The server checks two distinct current approvers before it starts delivery.':'Rejection closes this unsubmitted review. Previously submitted delivery retains its history.',{class:'ops-muted'}));handler=()=>call('approval_'+action,{review_id:review.id});}));
 root.querySelectorAll('[data-drill-start]').forEach(button=>button.addEventListener('click',()=>{const assignment=enterprise.drills.find(r=>r.id===button.dataset.drillStart),template=state.templates.find(r=>r.id===assignment.template_id),id=requestId();if(!template)return;open('Launch assigned drill · '+assignment.name,'Launch test incident');const controls={};template.fields.forEach(r=>controls[r.key]=field(r.label,node('input','',{maxlength:'120',required:'required'})));const review=node('div','',{class:'ops-preview'});body.append(review,node('p','This sends a DRILL / TEST incident to the reviewed template audience. Any configured approval policy still applies.',{class:'ops-muted'}));function update(){
-  review.textContent='DRILL / TEST\n'+renderIncidentWording(template,controls);
+  review.textContent=renderIncidentWording(template,controls,true);
  }
  body.oninput=update;update();handler=()=>call('drill_start',{assignment_id:assignment.id,request_id:id,fields:Object.fromEntries(Object.entries(controls).map(([key,n])=>[key,n.value.trim()]))});}));
 root.querySelectorAll('[data-drill-review]').forEach(button=>button.addEventListener('click',()=>{const assignment=enterprise.drills.find(r=>r.id===button.dataset.drillAssignment),run=assignment.runs.find(r=>r.id===button.dataset.drillReview);open('Record drill review · '+assignment.name,'Save attributable review');const flags=(run.assignment.objectives||[]).map(objective=>{const label=node('label','',{class:'ops-check ops-drill-objective'}),flag=node('input','',{type:'checkbox'});label.append(flag,node('span',objective));body.append(label);return flag;});const note=field('Observation or follow-up',node('textarea','',{maxlength:'1000'}));body.append(node('p','Checked objectives record your observation. They do not change delivery receipts or human safety responses.',{class:'ops-muted'}));handler=()=>call('drill_review',{run_id:run.id,completed:flags.map(n=>n.checked),note:note.value.trim()});}));
