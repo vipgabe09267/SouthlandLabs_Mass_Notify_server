@@ -388,6 +388,15 @@ $invalidNumber = "[ Included context 'bad-number' created by 'pbx_config' ]\n"
     . " 6. Wait(1) [extensions_additional.conf:6]\n 7. Congestion(20) [extensions_additional.conf:7]\n"
     . " 8. Hangup() [extensions_additional.conf:8]\n";
 paging_check(!PagingFixtureModule::livePagingDialplanHasConflict($invalidNumber), 'Standard FreePBX invalid-number fallback occupied every unused extension');
+$shortcut = "[ Included context 'sls-trigger-panic' created by 'pbx_config' ]\n"
+    . " '8998' => 1. Goto(sls-trigger-panic,8998,confirm) [extensions_additional.conf:1]\n"
+    . " [confirm] 2. Set(AGISIGHUP=no) [extensions_additional.conf:2]\n"
+    . " 3. AGI(/usr/local/bin/sls_mass_notify/sls_mass_notify_panic.php) [extensions_additional.conf:3]\n"
+    . " 4. Hangup() [extensions_additional.conf:4]\n";
+paging_check(!PagingFixtureModule::livePagingDialplanHasConflict($shortcut.$invalidNumber,'sls-trigger-panic'), 'Reload rejected its own labelled panic shortcut');
+paging_check(PagingFixtureModule::livePagingDialplanHasConflict($shortcut.$invalidNumber), 'Paging took an existing panic shortcut');
+paging_check(PagingFixtureModule::livePagingDialplanHasConflict(str_replace('3. AGI','4. AGI',$shortcut),'sls-trigger-panic'), 'Priority gap ignored');
+paging_check(PagingFixtureModule::livePagingDialplanHasConflict($shortcut.$invalidNumber."[ Included context 'custom' created by 'pbx_config' ]\n '8998' => 1. Dial(PJSIP/other) [custom.conf:1]\n",'sls-trigger-panic'), 'An owned shortcut masked a second route');
 paging_check(!PagingFixtureModule::livePagingDialplanHasConflict(str_replace('Set(CDR_PROP(disable)=true)', 'NoCDR()', $invalidNumber)), 'Legacy invalid-number fallback occupied unused extensions');
 foreach ([str_replace("'_X.'", "'799'", $invalidNumber), str_replace("'pbx_config'", "'custom'", $invalidNumber),
     str_replace('Congestion(20)', 'Dial(PJSIP/fixture)', $invalidNumber), str_replace(' 8. Hangup() [extensions_additional.conf:8]', '', $invalidNumber),

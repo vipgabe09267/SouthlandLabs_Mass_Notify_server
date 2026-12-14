@@ -365,6 +365,12 @@ trait SlsLivePaging
                 $context = $match[1]; $generated = strpos($line, "created by 'pbx_config'") !== false;
                 $pattern = ''; $priorities = [];
             }
+            // Asterisk prints the destination label before priority 2. Count
+            // it on subsequent reloads so priority 3 does not look like a gap.
+            if ($ownedContext === 'sls-trigger-panic' && $context === $ownedContext && $generated
+                && $priorities === ["Goto(sls-trigger-panic,$pattern,confirm)"]) {
+                $line = preg_replace('/^\s*\[confirm\]\s+(?=2\.\s+Set\(AGISIGHUP=no\)\s+\[)/', '', $line);
+            }
             if (preg_match("/^\\s*'([^']+)'\\s*=>\\s*([0-9]+)\\.\\s*(.*?)\\s*\\[[^\\]]+\\]\\s*$/", $line, $match)) {
                 if ($isConflict()) { return true; }
                 $pattern = $match[1]; $priorities = [];
