@@ -4056,6 +4056,7 @@ class Slsmassnotifyserver implements \BMO
 		$includeTts = in_array($audioMode, ['tts', 'tones_tts'], true);
 		$includeTones = in_array($audioMode, ['tones', 'tones_tts'], true);
 		$settings['announcement_pronunciation'] = $context['pronunciation_rules'] ?? [];
+		$settings['incident_speech_title'] = $context['incident_speech_title'] ?? null;
 		$requestedVoice = (string)($context['piper_voice'] ?? '');
 		$voiceLookup = array_fill_keys(array_column($this->getAvailablePiperVoices(), 'path'), true);
 		if ($includeTts && $requestedVoice === '') {
@@ -4105,9 +4106,14 @@ class Slsmassnotifyserver implements \BMO
 			}
 		}
 
-		$sequence = $this->buildAnnouncementAudioSequence($ttsBase, $settings);
+		try {
+			$sequence = $this->buildAnnouncementAudioSequence($ttsBase, $settings);
+		} catch (\DomainException $error) {
+			return ['success'=>false, 'delivery_started'=>false, 'error'=>'audio_preparation_rejected', 'message'=>$error->getMessage()];
+		}
 		if ($sequence === '') {
-			return ['success' => false, 'message' => _('Announcement audio sequence could not be built.')];
+			return ['success'=>false, 'delivery_started'=>false, 'error'=>'audio_preparation_rejected',
+				'message'=>_('Unable to prepare the complete announcement. Check the selected tones, speech and audio workspace. No call was queued.')];
 		}
 
 		$audioDuration = $this->getAnnouncementSequenceDuration($sequence);
@@ -4201,7 +4207,8 @@ class Slsmassnotifyserver implements \BMO
 			throw new \DomainException(_('The selected speech model or its configuration failed checksum verification. Run Repair Installation before generating speech.'));
 		}
 		$maxSeconds = $this->normalizeTtsMaxSeconds($settings['tts_max_seconds'] ?? 30);
-        $ttsText = $this->buildAnnouncementTtsText($message, $maxSeconds, $settings['announcement_pronunciation'] ?? [], (string)($settings['announcement_piper_voice'] ?? $settings['piper_voice'] ?? self::PIPER_VOICE));
+		$ttsText = $this->buildAnnouncementTtsText($message, $maxSeconds, $settings['announcement_pronunciation'] ?? [], $voice,
+			$settings['incident_speech_title'] ?? null);
 		if ($ttsText === '') {
 			throw new \DomainException(_('Speech cannot be generated from an empty announcement. Enter the message before sending.'));
 		}
@@ -4270,57 +4277,50 @@ class Slsmassnotifyserver implements \BMO
 		}
 	}
 
-    private function buildAnnouncementTtsText($message, $maxSeconds, array $pronunciation = [], string $voice = '')
-    {
-        $message = trim(preg_replace('/\s+/', ' ', (string)$message));
-        $prefixes = ['es' => 'Aviso. ', 'fr' => 'Annonce. ', 'de' => 'Durchsage. ', 'pt' => 'Comunicado. '];
-        $language = substr(basename($voice), 0, 2);
-        return $message === '' ? '' : ($prefixes[$language] ?? 'Announcement. ') . \SLS\MassNotify\SpeechRules::apply($message, $pronunciation);
+	private function buildAnnouncementTtsText($message, $maxSeconds, array $pronunciation = [], string $voice = '', ?string $incidentTitle = null)
+	{
+		$message = trim(preg_replace('/\s+/u', ' ', (string)$message));
+		if ($message === '') { return ''; }
+		if ($incidentTitle === null) {
+			$prefixes = ['es'=>'Aviso. ', 'fr'=>'Annonce. ', 'de'=>'Durchsage. ', 'pt'=>'Comunicado. '];
+			$language = substr(basename($voice), 0, 2);
+			return ($prefixes[$language] ?? 'Announcement. ') . \SLS\MassNotify\SpeechRules::apply($message, $pronunciation);
+		}
+		// Keep the mandatory drill marker first, outside pronunciation overrides.
+		$marker = 'DRILL / TEST. ';
+		$prefix = str_starts_with($message, $marker) ? $marker : '';
+		$body = substr($message, strlen($prefix));
+		$title = trim(preg_replace('/\s+/u', ' ', $incidentTitle));
+		if ($prefix !== '') {
+			// IncidentService and IncidentLanguages label the display title too.
+			$title = preg_replace('~^DRILL(?::| / TEST\\.)\\s+~', '', $title);
+		}
+		$stem = rtrim($title, " .!?;:");
+		if ($stem !== '' && !preg_match('/^' . preg_quote($stem, '/') . '(?:$|[\s.!?,;:])/iu', $body)) {
+			$body = $title . (preg_match('/[.!?…:。！？]$/u', $title) ? ' ' : '. ') . $body;
+		}
+		return $prefix . \SLS\MassNotify\SpeechRules::apply($body, $pronunciation);
 	}
 
 	private function buildAnnouncementAudioSequence($ttsBase, array $settings)
 	{
-		$parts = [];
 		$files = [];
 		$openingTone = $this->normalizeToneName((string)($settings['opening_tone'] ?? self::DEFAULT_ANNOUNCEMENT_OPENING_TONE));
 		$closingTone = $this->normalizeToneName((string)($settings['closing_tone'] ?? self::DEFAULT_ANNOUNCEMENT_CLOSING_TONE));
-
-		if ($openingTone !== '' && is_readable(self::TONES_DIR . '/' . $openingTone . '.wav')) {
-			$quietOpeningTone = $this->createQuietAnnouncementTone($openingTone, $settings['announcement_tts_volume'] ?? 25);
-			if ($quietOpeningTone !== '' && is_readable(self::TTS_DIR . '/' . $quietOpeningTone . '.wav')) {
-				$parts[] = self::ASTERISK_SOUND_PREFIX . '/tts/' . $quietOpeningTone;
-				$files[] = self::TTS_DIR . '/' . $quietOpeningTone . '.wav';
-			} else {
-				$parts[] = self::ASTERISK_SOUND_PREFIX . '/tones/' . $openingTone;
-				$files[] = self::TONES_DIR . '/' . $openingTone . '.wav';
+		foreach (['opening'=>$openingTone, 'speech'=>$ttsBase, 'closing'=>$closingTone] as $role=>$name) {
+			if ($name === '') { continue; }
+			if ($role !== 'speech') {
+				if (!is_readable(self::TONES_DIR . '/' . $name . '.wav')) { return ''; }
+				$name = $this->createQuietAnnouncementTone($name, $settings['announcement_tts_volume'] ?? 25);
 			}
+			if ($name === '' || !is_readable(self::TTS_DIR . '/' . $name . '.wav')) { return ''; }
+			$files[] = self::TTS_DIR . '/' . $name . '.wav';
 		}
-		if ($ttsBase !== '' && is_readable(self::TTS_DIR . '/' . $ttsBase . '.wav')) {
-			$parts[] = self::ASTERISK_SOUND_PREFIX . '/tts/' . $ttsBase;
-			$files[] = self::TTS_DIR . '/' . $ttsBase . '.wav';
-		}
-		if ($closingTone !== '' && is_readable(self::TONES_DIR . '/' . $closingTone . '.wav')) {
-			$quietClosingTone = $this->createQuietAnnouncementTone($closingTone, $settings['announcement_tts_volume'] ?? 25);
-			if ($quietClosingTone !== '' && is_readable(self::TTS_DIR . '/' . $quietClosingTone . '.wav')) {
-				$parts[] = self::ASTERISK_SOUND_PREFIX . '/tts/' . $quietClosingTone;
-				$files[] = self::TTS_DIR . '/' . $quietClosingTone . '.wav';
-			} else {
-				$parts[] = self::ASTERISK_SOUND_PREFIX . '/tones/' . $closingTone;
-				$files[] = self::TONES_DIR . '/' . $closingTone . '.wav';
-			}
-		}
-
-		$sequenceKey = $ttsBase !== '' ? $ttsBase : substr(hash('sha256', implode('|', $files)), 0, 16);
+		// Tone filenames bind their content and volume. Hash the ordered list,
+		// including the entire speech identifier, before the 64-byte name limit.
+		$sequenceKey = substr(hash('sha256', implode('|', $files)), 0, 39);
 		$combined = $this->combineAudioParts($sequenceKey, $files, 'announcement_sequence');
-		if ($combined !== '') {
-			return self::ASTERISK_SOUND_PREFIX . '/tts/' . $combined;
-		}
-
-		if (count($parts) === 1) {
-			$sequence = (string)$parts[0];
-			return preg_match('/^[A-Za-z0-9_\/,-]+$/', $sequence) ? $sequence : '';
-		}
-		return '';
+		return $combined === '' ? '' : self::ASTERISK_SOUND_PREFIX . '/tts/' . $combined;
 	}
 
 	private function announcementAudioFileMetadata($path, $allowMissing = false)
@@ -4701,6 +4701,7 @@ class Slsmassnotifyserver implements \BMO
 				'failure_code' => $row['failure_code'], 'detail' => $row['detail']];
 		}
 		$token = $this->lastPhoneAdmission['token'];
+		$accountCode = 'slsp' . substr(hash('sha256', $token), 0, 16);
 		$targets = [];
 		foreach ($this->lastPhoneAdmission['targets'] as $recipient) { $targets[] = ['id' => $recipient, 'external' => false]; }
 		foreach ($this->lastPhoneAdmission['outbound_targets'] as $recipient) { $targets[] = ['id' => $recipient, 'external' => true]; }
@@ -4725,7 +4726,7 @@ class Slsmassnotifyserver implements \BMO
 			}
 			$audioContext = $external ? 'sls-outbound-voice' : 'sls-alert-audio';
 			$body = "Channel: Local/{$recipient}@{$audioContext}/n\n"
-				. "Account: slsphone_{$token}\n"
+				. "Account: {$accountCode}\n"
 				. "CallerID: \"SLL Mass Notify Server\" <SLL>\n"
 				. "Setvar: __SLS_PHONE_TOKEN={$token}\n"
 				. "Setvar: __SLS_PHONE_RECIPIENT={$recipient}\n"

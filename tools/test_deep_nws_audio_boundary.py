@@ -1,5 +1,7 @@
 #!/usr/bin/python3
-"""Actual NWS callfile loop, private spool, inert current-source predicate."""
+"""Actual NWS admission parsing and callfile loop with a private spool."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import shlex
@@ -14,9 +16,9 @@ SOURCE=ROOT/'slsmassnotifyserver/bin/sls_mass_notify_nws_poll.sh'
 
 
 class NwsAudioBoundary(unittest.TestCase):
-    def execute(self,cancel_after_first=False,removed=''):
+    def execute(self,cancel_after_first=False,removed='',token='a'*32):
         text=SOURCE.read_text()
-        start=text.index('  for recipient in "${admitted_recipients[@]}"; do')
+        start=text.index('  if ! admission_lines=',text.index('queue_audio_to_recipients() {'))
         end=text.index('\n}\n\nacquire_audio_delivery_slot()',start)
         loop=text[start:end]
         with tempfile.TemporaryDirectory(prefix='sls-nws-spool-boundary-') as name:
@@ -35,11 +37,8 @@ CONFIG_JSON_FILE={config}
 cancelled={cancelled}
 source_change={change}
 removed={removed}
-admitted_recipients=(1001 1002)
+admission_json={admission}
 NWS_ALERT_RECIPIENTS=(1001 1002)
-accepted_count=2
-voicemail_copy_failed=0
-phone_token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 SLS_AUDIO_CONTEXT=sls-alert-audio
 SLS_CALLERID_NAME=Fixture
 SLS_CALLERID_NUM=SLS
@@ -60,8 +59,8 @@ mv() {{
  if [ "$source_change" = 1 ]; then : > "$cancelled"; fi
 }}
 fixture_queue() {{
- queued_delivery_is_current || return 1
 '''.format(outgoing=shlex.quote(str(outgoing)),staging=shlex.quote(str(staging)),log=shlex.quote(str(root/'log')),
+                admission=shlex.quote(json.dumps({'ok':True,'token':token,'targets':['1001','1002']})),
                 config=shlex.quote(str(root/'config')),cancelled=shlex.quote(str(root/'cancelled')),
                 change='1' if cancel_after_first else '0',removed=shlex.quote(removed))
             script.write_text(setup+loop+'\n}\nfixture_queue\ncode=$?\nprintf "status=%s queued=%s\\n" "$code" "$queued"\n')
@@ -70,8 +69,17 @@ fixture_queue() {{
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(result.stderr,'')
             files=[path.read_text() for path in outgoing.iterdir()]
+            account='slsp'+hashlib.sha256(token.encode('ascii')).hexdigest()[:16]
+            for call in files:
+                self.assertEqual([s for s in call.splitlines() if s.startswith('Account: ')],['Account: '+account])
+                self.assertIn('Setvar: __SLS_PHONE_TOKEN='+token+'\n',call)
             self.assertEqual(list(staging.iterdir()),[])
             return files,result.stdout
+
+    def test_short_account_code_cannot_replace_the_full_ticket(self):
+        files,status=self.execute(token='slsp'+'a'*16)
+        self.assertEqual(files,[])
+        self.assertIn('status=1 queued=0',status)
 
     def test_unchanged_source_queues_both_original_private_tickets(self):
         files,status=self.execute()

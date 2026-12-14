@@ -1178,7 +1178,13 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             self.assertEqual(mode.input_value(), 'tones_tts')
             mode.select_option('none')
             self.assertEqual((opening.input_value(),closing.input_value()), ('',''))
+            mode.select_option('tones')
+            self.assertFalse(mode.evaluate('el => el.checkValidity()'))
+            closing.select_option('Fixture_Tone')
+            self.assertTrue(mode.evaluate('el => el.checkValidity()'))
+            self.assertEqual(mode.input_value(), 'tones')
             mode.select_option('tts')
+            self.assertTrue(mode.evaluate('el => el.checkValidity()'))
             opening.select_option('Fixture_Tone')
             with page.expect_navigation():
                 dialog.get_by_role('button',name='Save template',exact=True).click()

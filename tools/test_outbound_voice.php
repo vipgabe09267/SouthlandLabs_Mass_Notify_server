@@ -118,6 +118,15 @@ $fixture->settings['outbound_voice']['piper_voice'] = '';
 $fixture->audioRequests = [];
 $splitResult = $fixture->dispatch($split);
 voice_assert($splitResult['success'] && count($fixture->audioRequests) === 2, 'Distinct speech selections were not dispatched independently');
+voice_assert(!isset($fixture->audioRequests[0]['incident_speech_title']), 'Ordinary announcement inherited an incident title');
+foreach (['initial'=>'Office drill','all_clear'=>'','update'=>'','escalation'=>''] as $kind=>$expected) {
+    $fixture->audioRequests=[];
+    $incident=array_replace($split,['title'=>'Office drill','incident_context'=>[
+        'schema'=>1,'kind'=>$kind,'sequence'=>1,'severity'=>'critical','is_test'=>false,'incident_id'=>'inc_'.str_repeat('a',32)]]);
+    $outcome=$fixture->dispatch($incident);
+    voice_assert($outcome['success'] && array_column($fixture->audioRequests,'incident_speech_title')===[$expected,$expected],
+        'Internal and external speech did not follow the same incident title policy for '.$kind);
+}
 voice_assert($fixture->audioRequests[0]['phones'] === ['1000'] && $fixture->audioRequests[0]['outbound_targets'] === []
     && $fixture->audioRequests[0]['piper_voice'] === 'internal-voice', 'Internal recipients used external speech');
 voice_assert($fixture->audioRequests[1]['phones'] === [] && $fixture->audioRequests[1]['piper_voice'] === 'external-voice', 'External voice snapshot followed edited configuration');

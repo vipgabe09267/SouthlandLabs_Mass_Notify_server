@@ -41,6 +41,8 @@ a = p.parse_args()
 if a.model == 'failure': sys.exit(7)
 if a.model == 'output_bound': sys.exit(65)
 assert Path(a.input_file).read_text().strip().endswith('finalword'), 'speech input was truncated'
+if a.model == '4':
+    assert Path(a.input_file).read_text().strip() == 'Office drill. Use the east exit finalword'
 with wave.open(a.output_file, 'wb') as out:
     out.setnchannels(1); out.setsampwidth(2); out.setframerate(8000)
     out.writeframes(b'\0\0' * int(float(a.model) * 8000))
@@ -63,6 +65,29 @@ try {
     }
     $fixture->invalidVoices = [];
     if ($build->invoke($fixture, $message, 1) !== 'Announcement. ' . $message) { throw new RuntimeException('Speech text was shortened before synthesis.'); }
+    // Null is an ordinary page, an empty string is an incident follow-up.
+    foreach ([
+        ['Office drill', 'Use the east exit.', 'Office drill. Use the east exit.'],
+        ['Office drill!', 'Use the east exit.', 'Office drill! Use the east exit.'],
+        ['Office drill', 'Office drill. Use the east exit.', 'Office drill. Use the east exit.'],
+        ['Office drill', 'Office drill', 'Office drill'],
+        ['Zone 1', 'Zone 10 is open.', 'Zone 1. Zone 10 is open.'],
+        ['Office drill', 'DRILL / TEST. Use the east exit.', 'DRILL / TEST. Office drill. Use the east exit.'],
+        ['DRILL: Evacuation', 'DRILL / TEST. Use the east exit.', 'DRILL / TEST. Evacuation. Use the east exit.'],
+        ['Aviso de prueba', 'Salga por la puerta indicada.', 'Aviso de prueba. Salga por la puerta indicada.'],
+        ['', 'All clear. Return to work.', 'All clear. Return to work.'],
+        ['Office drill', ' ', ''],
+    ] as [$title,$body,$expected]) {
+        if ($build->invoke($fixture,$body,30,[],'es_MX-ald-medium.onnx',$title)!==$expected) {
+            throw new RuntimeException('Incident speech changed the title, test label or message.');
+        }
+    }
+    $rules=[['phrase'=>'SLL','spoken'=>'Southland'],['phrase'=>'TEST','spoken'=>'REPLACED']];
+    if ($build->invoke($fixture,'DRILL / TEST. Contact SLL.',30,$rules,'en_US-amy-low.onnx','SLL drill')
+        !=='DRILL / TEST. Southland drill. Contact Southland.') { throw new RuntimeException('Pronunciation changed the test marker or missed the incident title.'); }
+    $prepared=$generate->invoke($fixture,'Use the east exit finalword',array_replace($settings,[
+        'announcement_piper_voice'=>'4','incident_speech_title'=>'Office drill']));
+    unlink($directory.'/'.$prepared.'.wav');
     foreach (['es_ES-davefx-medium.onnx'=>'Aviso. ', 'fr_FR-siwis-medium.onnx'=>'Annonce. ', 'de_DE-thorsten-low.onnx'=>'Durchsage. ', 'pt_BR-faber-medium.onnx'=>'Comunicado. '] as $model=>$prefix) {
         if ($build->invoke($fixture, 'Texto finalword', 1, [], '/voices/'.$model) !== $prefix.'Texto finalword') { throw new RuntimeException('Native announcement prefix or complete message was lost.'); }
     }
@@ -117,6 +142,26 @@ try {
     $rendered=$directory.'/'.basename($play).'.wav';
     if (!is_file($rendered) || filesize($rendered)!==44+6*16000) {
         throw new RuntimeException('Incident assembly omitted or repeated a selected sound.');
+    }
+    $assemble=new ReflectionMethod($fixture,'buildAnnouncementAudioSequence');
+    $speechOnly=$assemble->invoke($fixture,$speech,$settings+['opening_tone'=>'','closing_tone'=>'']);
+    $closing=$assemble->invoke($fixture,$speech,$settings+['opening_tone'=>'','closing_tone'=>'fixture-tone']);
+    if (count(array_unique([$play,$speechOnly,$closing]))!==3
+        || filesize($directory.'/'.basename($speechOnly).'.wav')!==44+4*16000 || filesize($rendered)!==44+6*16000) {
+        throw new RuntimeException('The same TTS file with different tone choices reused another sequence.');
+    }
+    $first='announcement_tts_20261214020210_'.str_repeat('1',32);
+    $second=substr($first,0,-22).str_repeat('2',22);
+    copy($directory.'/'.$speech.'.wav',$directory.'/'.$first.'.wav');
+    copy($directory.'/fixture-tone.wav',$directory.'/'.$second.'.wav');
+    $noTones=['opening_tone'=>'','closing_tone'=>''];
+    if ($assemble->invoke($fixture,$first,$noTones)===$assemble->invoke($fixture,$second,$noTones)) {
+        throw new RuntimeException('Two TTS jobs with the same leading characters shared a playback path.');
+    }
+    foreach ([[$speech,'absent',''],[$speech,'','absent'],['absent','fixture-tone','']] as [$clip,$opening,$ending]) {
+        if ($assemble->invoke($fixture,$clip,['opening_tone'=>$opening,'closing_tone'=>$ending])!=='') {
+            throw new RuntimeException('A missing audio segment yielded a partial announcement.');
+        }
     }
     $combine=new ReflectionMethod($fixture,'combineAudioParts');
     $parts=[$directory.'/fixture-tone.wav',$directory.'/'.$quiet.'.wav'];

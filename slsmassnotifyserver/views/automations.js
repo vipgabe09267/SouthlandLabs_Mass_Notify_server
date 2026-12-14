@@ -93,7 +93,7 @@
                 field('numbers_text','Designated dialled numbers','Exact numbers to observe, separated by commas. Observation does not change call routing.',{max:2100});
             }
             if (draft.kind === 'panic') {
-                field('dial_extension','Phone activation extension (optional)','Assign an unused internal number to a phone’s speed-dial key. The caller must hear the confirmation prompt and press 1.',{max:20,required:false});
+                field('dial_extension','Phone activation extension (optional)','Assign an unused internal number to a speed-dial key. Press 1 during or after the prompt to send. Hang up before pressing 1 to cancel.',{max:20,required:false});
                 field('callers_text','Authorized phone extensions','Comma-separated existing PJSIP extensions. Caller ID alone never authorizes activation.',{max:2100,required:false});
                 field('confirmation_prompt','Spoken confirmation','Generated with the selected announcement TTS voice during Apply Config. Explain the purpose and ask the caller to press 1. These calls create real alerts.',{max:300,wide:true});
             }

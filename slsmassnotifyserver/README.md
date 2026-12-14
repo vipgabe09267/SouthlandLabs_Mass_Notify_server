@@ -8,7 +8,7 @@ Send a page to desk phones, show a message on desktops, and notify people by ema
 
 **[0.2.3-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.3-beta)** · FreePBX 17 · Debian 12 (amd64) · [Changelog](CHANGELOG.md)
 
-**0.2.4-beta is unpublished.** It fixes internal panic shortcuts that disconnect before confirmation. The install commands below still use the signed 0.2.3-beta release.
+**0.2.4-beta is unpublished.** It fixes internal panic shortcuts, return pages to the calling phone, incident speech and call logging. The install commands below still use the signed 0.2.3-beta release.
 
 > **Beta software.** Test your phones, desktop clients and delivery providers before use. Do not rely on SLL for emergency or life-safety alerts.
 

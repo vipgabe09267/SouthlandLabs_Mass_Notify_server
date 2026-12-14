@@ -140,6 +140,13 @@ final class AutomationStore
         if($this->fence()){throw new \RuntimeException('Established trigger journal is missing. Restore its history.');}
         throw new \RuntimeException('Trigger initialization intent is unavailable. Preserve unknown history for review.');
     }
+    /** A short-lived lock per shortcut, independent of the trigger journal. */
+    public function phoneConfirmationLock(string $ruleId)
+    {
+        IncidentConfig::identifier($ruleId,'/^trg_[a-f0-9]{24}$/D','Panic trigger');
+        return $this->files->lock('job_'.substr(hash('sha256','panic-confirmation|'.$ruleId),0,32));
+    }
+
     public function transaction(callable $work)
     {
         $directory=$this->files->directory();$firstLock=!file_exists($directory.'/announcement-send.lock')&&!is_link($directory.'/announcement-send.lock');

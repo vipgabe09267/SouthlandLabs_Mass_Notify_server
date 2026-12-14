@@ -28,21 +28,36 @@ final class AutomationPhone
             foreach (['panic_'.$rule['id'],'panic_queued','panic_failed'] as $key) {
                 if (!isset($prompts[$key]) || !($this->sound)($prompts[$key])) { throw new \RuntimeException('Panic prompts are unavailable. Apply Config before activating this shortcut.'); }
             }
-            $service=new AutomationService(($this->store)(),$this->settings,static function(){ throw new \LogicException('Phone admission cannot deliver an announcement.'); },static function(){ throw new \LogicException('Phone admission cannot execute an action.'); });
+            $store=($this->store)();
+            $service=new AutomationService($store,$this->settings,static function(){ throw new \LogicException('Phone admission cannot deliver an announcement.'); },static function(){ throw new \LogicException('Phone admission cannot execute an action.'); });
             $request=substr(hash('sha256',$rule['id'].'|'.$environment['agi_uniqueid']),0,32);
             $challenge=$service->challenge($rule['id'],$request);
             $this->agi->answer(); $this->agi->autoHangup(45);
-            // Stream the whole purpose/confirmation prompt before accepting DTMF.
-            $this->agi->play($prompts['panic_'.$rule['id']]);
-            if ($this->agi->digits('beep',1)!=='1') { return ['state'=>'not_confirmed']; }
+            // GET DATA listens during playback as well as after the prompt.
+            if ($this->agi->digits($prompts['panic_'.$rule['id']],1)!=='1') { return ['state'=>'not_confirmed']; }
             $remaining=$challenge['not_before']-time(); if ($remaining>0) { usleep(min(2,$remaining)*1000000); }
-            $now=time();
+            $confirmation=null;
             try {
-                $event=$service->activate($rule['id'],['request_id'=>$request,'sent_at'=>$now,'expires_at'=>$now+$rule['max_age_seconds'],
-                    'event'=>'panic','message'=>'Phone panic activation requested.','caller'=>$caller,'is_test'=>false,'confirmation'=>$challenge['confirmation']], 'panic_phone');
-                ($this->worker)($event['id']);
-                $this->agi->play($prompts['panic_queued']); return ['state'=>'queued','event_id'=>$event['id']];
-            } catch (\Throwable $error) { $this->agi->play($prompts['panic_failed']); return ['state'=>'unconfirmed']; }
+                try {
+                    $confirmation=$store->phoneConfirmationLock($rule['id']);
+                    if (!$confirmation) { throw new \RuntimeException('Shortcut confirmation in progress.'); }
+                    $now=time();
+                    $event=$service->activate($rule['id'],['request_id'=>$request,'sent_at'=>$now,'expires_at'=>$now+$rule['max_age_seconds'],
+                        'event'=>'panic','message'=>'Phone panic activation requested.','caller'=>$caller,'is_test'=>false,'confirmation'=>$challenge['confirmation']], 'panic_phone');
+                } catch (\Throwable $error) {
+                    $this->agi->play($prompts['panic_failed']);
+                    return ['state'=>'unconfirmed'];
+                }
+                // Admission is durable. A lost acknowledgment must never prompt
+                // the caller to re-submit or strand the accepted event.
+                try { $this->agi->play($prompts['panic_queued']); } catch (\Throwable $ignored) {}
+                try { $this->agi->hangup(); } catch (\Throwable $ignored) {}
+            } finally {
+                \SlsAnnouncementJobStore::unlock($confirmation);
+            }
+            try { ($this->worker)($event['id']); }
+            catch (\Throwable $error) { error_log('SLL accepted a panic event. The scheduled worker must pick it up.'); }
+            return ['state'=>'queued','event_id'=>$event['id']];
         } finally { $this->slots->releaseCallSlot(); }
     }
 }

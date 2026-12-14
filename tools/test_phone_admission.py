@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Private-store and synthetic Asterisk fixtures; never contacts a real PBX."""
 import fcntl
+import hashlib
 import importlib.util
 import io
 import json
@@ -212,6 +213,40 @@ class PhoneAdmissionTests(unittest.TestCase):
         batch = self.contents()['batches'][token]
         self.assertEqual(list(batch['targets']), ['1002'])
         self.assertEqual(batch['targets']['1002']['dials'], targets['1002'])
+
+    def test_short_cdr_account_preserves_full_tickets_and_legacy_evidence(self):
+        token = self.admit()
+        code = phone.accountcode(token)
+        self.assertEqual(len(token), 32)
+        self.assertEqual(code, 'slsp' + hashlib.sha256(token.encode('ascii')).hexdigest()[:16])
+        self.assertLessEqual(len(code), 20)
+        with self.assertRaisesRegex(phone.PhoneAdmissionError, 'phone_ticket_invalid'):
+            phone.accountcode(code)
+        self.store.bind_origin(token, '1000', '1.1', 'Local/1000@sls-alert-audio-1;2')
+        self.store.bind_contact(token, '1000', '1.2', 'PJSIP/1000-1', self.targets['1000'][0])
+        for account in (code, 'slsphone_' + token):
+            self.now += 61
+            self.store.collector_heartbeat(self.generation)
+            # An unbound child still occupies capacity but cannot write an outcome.
+            live = self.inventory([{'uniqueid':'1.3', 'accountcode':account}])
+            with self.assertRaisesRegex(phone.PhoneAdmissionError, 'capacity_busy'):
+                self.store.admit(self.targets, 3, live, service='nws')
+            self.assertFalse(self.store.record_event({'Event':'Hangup', 'Uniqueid':'1.3', 'AccountCode':account, 'Cause':'16'}))
+        self.assertTrue(self.store.record_event({'Event':'DialEnd', 'DestUniqueid':'1.2',
+            'DestAccountCode':'slsphone_' + token, 'DialStatus':'BUSY'}))
+        self.assertTrue(self.store.record_event({'Event':'Hangup', 'Uniqueid':'1.2', 'AccountCode':code, 'Cause':'17'}))
+        row = self.contents()['batches'][token]['channels']['1.2']
+        self.assertEqual((row['dial_status'],row['hangup_cause']),('BUSY',17))
+
+    def test_compact_code_collisions_cannot_displace_existing_tickets(self):
+        original, fresh = 'a'*32, 'b'*32
+        with mock.patch.object(phone.os, 'urandom', side_effect=[bytes.fromhex(original), bytes.fromhex(fresh)]):
+            self.assertEqual(phone.new_ticket({original: {}}), fresh)
+        with mock.patch.object(phone, 'accountcode', return_value='slsp' + '0'*16):
+            with self.assertRaisesRegex(phone.PhoneAdmissionError, 'phone_orphaned_channels_active'):
+                phone.active_account_tokens({original:{'status':'active'}, fresh:{'status':'reserved'}})
+            with self.assertRaisesRegex(phone.PhoneAdmissionError, 'phone_ticket_invalid'):
+                phone.new_ticket({original: {}})
 
     def test_active_capacity_does_not_expire_after_nominal_duration(self):
         token = self.admit()

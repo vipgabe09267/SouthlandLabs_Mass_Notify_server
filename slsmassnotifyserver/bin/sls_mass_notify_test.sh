@@ -650,6 +650,9 @@ queue_test_audio_to_recipients() {
     report_fault "delivery" "Phone admission returned an invalid ticket; no new audio was submitted"
     return 1
   fi
+  local phone_account
+  phone_account="$(printf '%s' "$phone_token" | /usr/bin/sha256sum)" || return 1
+  [[ "${phone_account:0:16}" =~ ^[a-f0-9]{16}$ ]] || return 1
   admitted_recipients=("${admitted_recipients[@]:1}")
   TEST_CALL_QUEUE_FAILURES=$((TEST_CALL_QUEUE_FAILURES + ${#valid_recipients[@]} - ${#admitted_recipients[@]}))
   # Admission can wait for capacity. Recheck once more before any call file is
@@ -667,7 +670,7 @@ queue_test_audio_to_recipients() {
     fi
     if ! cat > "$callfile" << CALL
 Channel: Local/${recipient}@${SLS_AUDIO_CONTEXT}/n
-Account: slsphone_${phone_token}
+Account: slsp${phone_account:0:16}
 Setvar: __SLS_PHONE_TOKEN=${phone_token}
 Setvar: __SLS_PHONE_RECIPIENT=${recipient}
 CallerID: "${SLS_CALLERID_NAME}" <${SLS_CALLERID_NUM}>

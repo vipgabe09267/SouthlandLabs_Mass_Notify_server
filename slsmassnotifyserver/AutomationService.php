@@ -135,12 +135,19 @@ final class AutomationService
     {
         if (!RuntimeState::running(($this->settings)())) { return ['state'=>'queued', 'deferred'=>true, 'message'=>'SLL notifications are stopped.']; }
         IncidentConfig::identifier($id,'/^[a-f0-9]{64}$/D','Trigger event identifier'); $now=($this->clock)();
-        $row=$this->store->transaction(static function(array &$state) use($id,$now): array {
+        $row=$this->store->transaction(function(array &$state) use($id,$now): array {
             $row=$state['events'][$id] ?? null;
             if (!$row) { throw new \DomainException('Trigger event does not exist.'); }
             if ($row['state']==='running' && ($row['claimed_at'] ?? 0)<$now-240) { $row['state']='uncertain'; $row['error']='The worker stopped after claiming this event. Actions will not be replayed automatically.'; }
             if ($row['state']!=='queued') { $state['events'][$id]=$row; return $row+['claimed'=>false]; }
             if ($row['context']['expires_at']<=$now || !empty($row['blocked'])) { $row['state']='expired'; $state['events'][$id]=$row; return $row+['claimed'=>false]; }
+            if ($row['source']==='panic_phone') {
+                // The periodic worker can see the new event while its caller
+                // is still hearing the acknowledgment. Leave it queued.
+                $confirmation=$this->store->phoneConfirmationLock($row['rule_id']);
+                if (!$confirmation) { return $row+['claimed'=>false]; }
+                \SlsAnnouncementJobStore::unlock($confirmation);
+            }
             $running=count(array_filter($state['events'],static fn($v)=>$v['state']==='running' && ($v['claimed_at'] ?? 0)>=$now-240));
             if ($running>=4) { return $row+['claimed'=>false]; }
             $row['state']='running'; $row['claimed_at']=$now; $state['events'][$id]=$row; return $row+['claimed'=>true];
@@ -148,6 +155,9 @@ final class AutomationService
         if (!$row['claimed']) { unset($row['claimed']); return $row; } unset($row['claimed']);
         $results=[]; $state='complete';
         try {
+            // Give the phone time to process BYE before a return page.
+            // No journal lock is held. Recheck authorization and expiry next.
+            if ($row['source']==='panic_phone') { usleep(1000000); }
             $resolved=$this->permittedResolution($row['context']);
             if ($resolved===null) { throw new \DomainException('Trigger authorization changed or this source event expired/superseded. No remaining actions were submitted.'); }
             if ($resolved['template']) {

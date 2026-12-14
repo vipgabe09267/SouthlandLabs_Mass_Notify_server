@@ -1399,8 +1399,14 @@ trait SlsAnnouncementDelivery
                 $batches[] = ['phones' => [], 'outbound' => $outboundTargets, 'voice' => $externalVoice];
             }
             $phoneAudio = []; $externalAudio = [];
+            // The opening page uses its frozen, localized title. Updates,
+            // escalations and all-clears have their own spoken instructions.
+            $incidentTitle = isset($request['incident_context'])
+                ? (($request['incident_context']['kind'] ?? '') === 'initial' ? $request['title'] : '')
+                : null;
             foreach ($batches as $batch) {
                 try { $audio = $this->sendAnnouncementTtsAudio($batch['phones'], $request['message'], [
+                    'incident_speech_title' => $incidentTitle,
                     'audio_mode' => $request['audio_mode'], 'opening_tone' => $request['opening_tone'],
                     'closing_tone' => $request['closing_tone'], 'piper_voice' => $batch['voice'],
                     'pronunciation_rules' => $request['pronunciation_rules'] ?? [],

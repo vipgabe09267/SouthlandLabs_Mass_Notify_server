@@ -88,19 +88,23 @@ function deliveryEditor(parent,current,title){current=current||{};const section=
   return controls[key]=field(grid,key==='opening_tone'?'Opening tone':'Closing tone',select(options,current[key]||''));
  });
  const hasTone=()=>tones.some(t=>t.value!=='');
+ const validateTones=()=>mode.setCustomValidity(mode.value==='tones'&&!hasTone()?'Select an opening or closing tone for Tones only.':'');
  // Match the effective delivery of templates saved by older incident editors.
  if(mode.value==='tts'&&hasTone())mode.value='tones_tts';
+ validateTones();
  tones.forEach(t=>t.addEventListener('change',()=>{
   if(hasTone()){
    if(mode.value==='tts')mode.value='tones_tts';
    if(mode.value==='none')mode.value='tones';
   }else if(mode.value==='tones_tts')mode.value='tts';
   else if(mode.value==='tones')mode.value='none';
+  validateTones();
  }));
  mode.addEventListener('change',()=>{
   if(mode.value==='none'||mode.value==='tts'){
    tones.forEach(t=>{t.value='';t.setCustomValidity('');});
   }
+  validateTones();
  });
  controls.style=field(grid,'Visual style',select([['standard','Plain text'],['colored','Colored announcement']],current.style||'standard'));const color=node('input',{type:'color'});color.value=current.background_color||'#1f2937';controls.background_color=field(grid,'Background color',color);return()=>{const out={};Object.keys(controls).forEach(key=>{out[key]=controls[key].multiple?Array.from(controls[key].selectedOptions).map(o=>o.value):controls[key].value;});return out;};}
 function rowList(parent,title,columns,initial,max){const section=node('div',{class:'sls-inc-section'}),rows=node('div');section.append(node('h3',{},title),rows);const add=node('button',{type:'button',class:'btn btn-default btn-sm'},'Add row');section.append(add);parent.append(section);const entries=[];function create(value){if(entries.length>=max){status('This section supports at most '+max+' rows.',true);return;}const wrapper=node('div',{class:'sls-inc-row'+(columns.length>=3?' sls-inc-roster-row':'')}),entry={id:value.id||('person_'+id().slice(0,24)),controls:{},wrapper};columns.forEach(column=>{const control=column[0]==='location_id'?select([['','No delegated location']].concat((data.choices.locations||[]).map(r=>[r.id,r.name])),value[column[0]]||''):column[0]==='desktop_username'?select([['','Operator roll call only']].concat((data.choices.desktop_clients||[]).map(r=>[r.id,r.name])),value[column[0]]||''):input(value[column[0]],column[2],column[3]);control.setAttribute('aria-label',column[1]);control.setAttribute('placeholder',column[1]);entry.controls[column[0]]=control;wrapper.append(control);});const remove=node('button',{type:'button',class:'btn btn-default btn-sm','aria-label':'Remove '+title+' row'},'Remove');remove.addEventListener('click',()=>{entries.splice(entries.indexOf(entry),1);wrapper.remove();});wrapper.append(remove);entries.push(entry);rows.append(wrapper);}add.addEventListener('click',()=>create({}));initial.forEach(create);return()=>entries.map(entry=>{const row={id:entry.id};Object.keys(entry.controls).forEach(key=>row[key]=entry.controls[key].value.trim());return row;});}

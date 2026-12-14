@@ -37,12 +37,22 @@ function removePanicFixture(string $root, int $device, int $inode): void {
 }
 class PanicAgiFixture extends LivePagingAgi {
     public string $endpoint='1000'; public string $key='1'; public array $calls=[]; public ?Closure $onDigits=null;
+    public ?Closure $onReceipt=null;
+    public bool $failWorker=false;
+    public bool $disconnected=false;
     public function __construct() {}
     public function variable(string $expression):string {$this->calls[]=['identity',$expression];return $this->endpoint;}
     public function answer():void {$this->calls[]=['answer'];}
     public function autoHangup(int $seconds):void {$this->calls[]=['deadline',$seconds];}
-    public function play(string $file):void {$this->calls[]=['play',$file];}
-    public function digits(string $file,int $maximum):string {$this->calls[]=['digits',$maximum];if ($this->onDigits!==null) {($this->onDigits)();}return $this->key;}
+    public function play(string $file):void {
+        $this->calls[]=['play',$file];
+        if ($this->onReceipt!==null) { ($this->onReceipt)($file); }
+    }
+    public function hangup():void {
+        $this->calls[]=['hangup'];
+        if ($this->disconnected) { throw new RuntimeException('agi_hangup'); }
+    }
+    public function digits(string $file,int $maximum):string {$this->calls[]=['digits',$file,$maximum];if ($this->onDigits!==null) {($this->onDigits)();}return $this->key;}
 }
 [$faultRoot,$faultStat]=createPanicFixtureRoot('sls-panic-cleanup');
 try {
@@ -68,15 +78,20 @@ $workers=[];
 $run=static function(PanicAgiFixture $agi,array $environment,string $name)use(&$settings,$root,&$workers):array {
     $directory=$root.'/'.$name;panicCheck(mkdir($directory,0700),'Unable to create a panic scenario fixture.');
     $session=new AutomationPhone($agi,new LivePagingState($directory),static function()use(&$settings){return $settings;},static fn()=>new AutomationStore($directory.'/events'),
-        static function($id)use(&$workers){$workers[]=$id;},static fn()=>true);
+        static function($id)use(&$workers,$agi){
+            $agi->calls[]=['worker'];
+            if ($agi->failWorker) { throw new RuntimeException('worker unavailable'); }
+            $workers[]=$id;
+        },static fn()=>true);
     return $session->run($environment);
 };
 $agi=new PanicAgiFixture();$result=$run($agi,$env,'confirmed');
 panicCheck(($result['state']??null)==='queued' && count($workers)===1,'Confirmed internal panic did not queue exactly one event.');
-$kinds=array_column($agi->calls,0);$playIndex=array_search('play',$kinds,true);$digitsIndex=array_search('digits',$kinds,true);
-panicCheck(is_int($playIndex)&&is_int($digitsIndex)&&$playIndex<$digitsIndex
-    && $kinds[0]==='identity'&&in_array('answer',$kinds,true)&&in_array('deadline',$kinds,true),
-    'Confirmation call setup or spoken-purpose ordering was incomplete.');
+$prompts=LivePagingConfig::promptFiles($settings);
+panicCheck(array_column($agi->calls,0)===['identity','answer','deadline','digits','play','hangup','worker']
+    && $agi->calls[3]===['digits',$prompts['panic_'.$rule['id']],1]
+    && $agi->calls[4]===['play',$prompts['panic_queued']],
+    'Collect one key during the purpose prompt, acknowledge the durable event and hang up before dispatch.');
 $journal=(new AutomationStore($root.'/confirmed/events'))->read();
 panicCheck(is_array($journal['events']??null)&&count($journal['events'])===1,'Confirmed panic journal shape changed.');
 $event=array_values($journal['events'])[0];
@@ -94,6 +109,33 @@ $agi=new PanicAgiFixture();$agi->onDigits=static function()use(&$settings){$sett
 panicCheck(($run($agi,$env,'revoked')['state']??null)==='unconfirmed' && count($workers)===1,'Revocation during the confirmation prompt still activated panic.');
 $settings['automations']['rules'][0]['enabled']=true;
 $settings['runtime_enabled']=false;$agi=new PanicAgiFixture();panicCheck(($run($agi,$env,'paused')['state']??null)==='disabled'&&count($workers)===1&&$agi->calls===[],'Stopped runtime admitted a phone panic or answered its call.');$settings['runtime_enabled']=true;
+$agi=new PanicAgiFixture(); $agi->key='';
+panicCheck($run($agi,$env,'no-key')['state']==='not_confirmed' && count($workers)===1, 'Silence confirmed a shortcut.');
+$agi=new PanicAgiFixture(); $agi->disconnected=true;
+$agi->onReceipt=static function() { throw new RuntimeException('agi_hangup'); };
+$result=$run($agi,$env,'disconnected');
+panicCheck($result['state']==='queued' && count($workers)===2
+    && array_slice(array_column($agi->calls,0),-3)===['play','hangup','worker'],
+    'A disconnect after confirmation lost an accepted event or replayed an outcome prompt.');
+$agi=new PanicAgiFixture(); $agi->failWorker=true;
+$result=$run($agi,$env,'start-failure');
+panicCheck($result['state']==='queued' && count($workers)===2
+    && (new AutomationStore($root.'/start-failure/events'))->read()['events'][$result['event_id']]['state']==='queued'
+    && !in_array(['play',$prompts['panic_failed']],$agi->calls,true),
+    'Worker launch failure incorrectly reported a durable event as rejected.');
+$agi=new PanicAgiFixture();
+$processed=[]; $during=null; $service=null;
+$agi->onReceipt=static function()use($root,$settings,&$processed,&$service,&$during) {
+    $concurrent=new AutomationStore($root.'/worker-race/events');
+    $service=new \SLS\MassNotify\AutomationService($concurrent,static fn()=>$settings,static fn()=>['success'=>true],
+        static function($action,$event)use(&$processed){$processed[]=$event['id'];return ['state'=>'completed'];});
+    $id=array_key_first($concurrent->read()['events']);
+    $during=$service->process($id)['state'];
+};
+$result=$run($agi,$env,'worker-race');
+panicCheck($during==='queued' && !$processed, 'A scheduled worker delivered before the confirmation call released the handset.');
+$service->process($result['event_id']); $service->process($result['event_id']);
+panicCheck($processed===[$result['event_id']], 'Worker reconciliation lost or duplicated an accepted activation.');
 $prompts=LivePagingConfig::promptFiles($settings);
 panicCheck(isset($prompts['panic_'.$rule['id']],$prompts['panic_queued'],$prompts['panic_failed']),'Panic confirmation/outcome prompts were not included in the protected prompt manifest.');
 $settings['automations']['rules'][0]['confirmation_prompt']='Different approved wording. Press one to activate.';

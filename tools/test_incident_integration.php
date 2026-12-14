@@ -170,6 +170,12 @@ incident_integration_check(!isset($GLOBALS['sls_control_principal']), 'Cron poli
 // snapshot. Only installed-model bytes are disposable checksum fixtures.
 mkdir($directory.'/voices', 0700);
 $native = new IncidentIntegratedFixture(); $native->settings = $module->settings;
+$emptyAudio=$template;
+$emptyAudio['delivery']['audio_mode']='tones';
+$emptyAudio['delivery']['extensions']=['1000'];
+$rejected=$native->saveIncidentTemplate($emptyAudio);
+incident_integration_check(empty($rejected['success']) && str_contains($rejected['message']??'','opening or closing tone'),
+    'Tones-only incident accepted a silent selection or failed without guidance.');
 $native->settings['announcement_piper_voice'] = IncidentIntegratedFixture::PIPER_VOICE;
 $native->settings['outbound_voice']['piper_voice'] = $directory.'/voices/en_US-lessac-medium.onnx';
 $models = ['en'=>'en_US-lessac-low.onnx', 'es'=>'es_ES-davefx-medium.onnx', 'fr'=>'fr_FR-siwis-medium.onnx',

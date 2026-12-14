@@ -15,7 +15,7 @@ $rule = AutomationConfig::rule([
 ]);
 $template = IncidentConfig::template([
     'id'=>$rule['template_id'], 'name'=>'Fixture only', 'title'=>'Office', 'message'=>'Private test',
-    'delivery'=>['extensions'=>['1001'], 'audio_mode'=>'tts'],
+    'delivery'=>['extensions'=>['1000'], 'audio_mode'=>'tts'],
 ]);
 $settings = [
     'runtime_enabled'=>true, 'automations'=>['rules'=>[$rule]],
@@ -69,12 +69,31 @@ if (($argv[1] ?? '') === '--dialplan') {
 }
 
 $root = dirname(__DIR__);
+if (($argv[1] ?? '') === '--private-worker') {
+    // Exercise the real claim/revalidation path. Only the isolated Python
+    // fixture can originate a call, via its own private Asterisk spool.
+    $service = new \SLS\MassNotify\AutomationService(new AutomationStore($root.'/state/events'),
+        static fn()=>$settings, static function($resolved,$event) use($root) {
+            if ($resolved['template']['delivery']['extensions'] !== [$event['caller']]) {
+                throw new RuntimeException('The return page did not select the caller.');
+            }
+            file_put_contents($root.'/return-ready', microtime(true)."\n", FILE_APPEND|LOCK_EX);
+            return ['success'=>true];
+        }, static function() { throw new RuntimeException('Unexpected device action.'); });
+    $service->process($argv[2]);
+    $service->process($argv[2]);
+    exit;
+}
 $agi = new LivePagingAgi(STDIN,STDOUT);
 $env = $agi->environment();
 $queued = [];
 $phone = new AutomationPhone($agi,new LivePagingState($root.'/state'),static fn()=>$settings,
     static fn()=>new AutomationStore($root.'/state/events'),
-    static function(string $id) use (&$queued) { $queued[]=$id; },
+    static function(string $id) use (&$queued,$root) {
+        $queued[]=$id;
+        exec('/usr/bin/php '.escapeshellarg(__FILE__).' --private-worker '.escapeshellarg($id)
+            .' </dev/null >'.escapeshellarg($root.'/private-worker.log').' 2>&1 &');
+    },
     static fn($sound)=>is_file($root.'/data/sounds/'.$sound.'.wav'));
 $result = $phone->run($env);
 $events = (new AutomationStore($root.'/state/events'))->read()['events'];

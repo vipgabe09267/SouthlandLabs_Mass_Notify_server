@@ -136,7 +136,9 @@ echo json_encode(\\SLS\\MassNotify\\LivePagingConfig::promptFiles($settings));
     for sound in set(prompts.values()) | set(panic['prompts'].values()):
         path = root/'data/sounds'/(sound+'.wav'); path.parent.mkdir(parents=True,exist_ok=True)
         with wave.open(str(path),'wb') as handle:
-            handle.setnchannels(1); handle.setsampwidth(2); handle.setframerate(8000); handle.writeframes(b'\0\0'*800)
+            # The first key must work while the purpose prompt is still playing.
+            frames = 24000 if sound == panic['prompts']['panic_trg_' + 'a'*24] else 800
+            handle.setnchannels(1); handle.setsampwidth(2); handle.setframerate(8000); handle.writeframes(b'\0\0'*frames)
     for name, frequency, seconds in [('beep',880,.3),('fixture-speech',1000,5)]:
         with wave.open(str(root/'data/sounds'/(name+'.wav')),'wb') as handle:
             handle.setnchannels(1);handle.setsampwidth(2);handle.setframerate(8000)
@@ -325,9 +327,19 @@ exten => s,1,AGI(/usr/local/bin/sls_mass_notify/sls_mass_notify_phone_agi.py,end
 exten => s,1,NoOp(SLS_RETURNED_TO_IVR_${SLS_FIXTURE_CASE})
  same => n,Hangup()
 [fixture-shortcut-caller]
-exten => _[12],1,Wait(1)
+exten => _[12],1,Wait(${SLS_TEST_DELAY})
  same => n,SendDTMF(${EXTEN})
- same => n,Wait(4)
+ same => n,Wait(12)
+ same => n,NoOp(SLS_SHORTCUT_STILL_UP)
+ same => n,Hangup()
+exten => h,1,NoOp(SLS_SHORTCUT_RELEASED)
+[from-internal]
+exten => 1000,1,Answer()
+ same => n,Wait(2)
+ same => n,Hangup()
+[fixture-return]
+exten => s,1,Playback(beep)
+ same => n,NoOp(SLS_RETURN_PLAYBACK_${PLAYBACKSTATUS})
  same => n,Hangup()
 ''' + panic['plan'])
     runtime_worker = Path('/usr/local/bin/sls_mass_notify/sls_live_paging_visual.py')
@@ -478,9 +490,10 @@ raise SystemExit(module.main())
             register_contact(300, t85w)
             # Calling through the includes is essential: originating directly into
             # the final context would hide a mismatch in the AGI environment.
-            for digit, state, events in [('2', 'not_confirmed', 0), ('1', 'queued', 1)]:
+            for digit, delay, state, events in [('2', 3.8, 'not_confirmed', 0), ('1', 0.25, 'queued', 1)]:
                 call = root/'panic.call'
                 call.write_text('Channel: PJSIP/1000/sip:8998@127.0.0.1:5068\nMaxRetries: 0\nWaitTime: 8\n'
+                                f'Setvar: SLS_TEST_DELAY={delay}\n'
                                 f'Context: fixture-shortcut-caller\nExtension: {digit}\nPriority: 1\n')
                 call.rename(root/f'spool/outgoing/fixture-panic-{digit}.call')
                 result = root/'panic.json'
@@ -493,7 +506,29 @@ raise SystemExit(module.main())
                 shortcut = json.loads(result.read_text())
                 result.unlink()
                 assert shortcut == {'context':'sls-trigger-panic', 'state':state, 'events':events}, shortcut
-            print('Private PJSIP shortcut cancelled on 2 and queued once on 1. No worker started.', flush=True)
+            ready = root/'return-ready'
+            for _ in range(70):
+                if ready.exists() and ready.read_text().endswith('\n'):
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError('No return dispatch: '+(root/'private-worker.log').read_text()[-900:])
+            evidence = (root/'log/evidence').read_text()
+            releases = re.findall(r'(?m)^\[(\d+\.\d+)\].*NoOp\(.*SLS_SHORTCUT_RELEASED', evidence)
+            assert len(releases) == 2 and 'SLS_SHORTCUT_STILL_UP' not in evidence, evidence[-1400:]
+            assert len(ready.read_text().splitlines()) == 1
+            gap = float(ready.read_text()) - float(releases[-1])
+            assert gap >= .75, ('dispatch started before the caller could return to idle', gap)
+            call.write_text('Channel: PJSIP/1000/sip:1000@127.0.0.1:5068\nMaxRetries: 0\nWaitTime: 5\n'
+                            'Context: fixture-return\nExtension: s\nPriority: 1\n')
+            call.rename(root/'spool/outgoing/fixture-return.call')
+            for _ in range(60):
+                if 'SLS_RETURN_PLAYBACK_SUCCESS' in (root/'log/evidence').read_text():
+                    break
+                time.sleep(.1)
+            else:
+                raise RuntimeError('Private same-endpoint playback failed: '+(root/'log/evidence').read_text()[-1300:])
+            print(f'Private PJSIP shortcut cancelled on 2, accepted early 1 once, released caller, then returned audio on 1000 (dispatch gap {gap:.3f}s).', flush=True)
             # Exercise the native AMI Variable parser and the actual SIP body.
             spec = importlib.util.spec_from_file_location('fixture_notify', repo/'slsmassnotifyserver/bin/sls_mass_notify/sls_notify.py')
             notify = importlib.util.module_from_spec(spec)

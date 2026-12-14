@@ -1341,6 +1341,9 @@ for extension in targets: print(extension)
     report_fault "delivery" "Phone admission returned an invalid ticket; no new audio was submitted"
     return 1
   fi
+  local phone_account
+  phone_account="$(printf '%s' "$phone_token" | /usr/bin/sha256sum)" || return 1
+  [[ "${phone_account:0:16}" =~ ^[a-f0-9]{16}$ ]] || return 1
   admitted_recipients=("${admitted_recipients[@]:3}")
   queued_delivery_is_current || return 1
 
@@ -1350,7 +1353,7 @@ for extension in targets: print(extension)
     callfile=$(mktemp "$SPOOL_TMP/sls_alert_XXXXXX.call")
     cat > "$callfile" << CALL
 Channel: Local/${recipient}@${SLS_AUDIO_CONTEXT}/n
-Account: slsphone_${phone_token}
+Account: slsp${phone_account:0:16}
 Setvar: __SLS_PHONE_TOKEN=${phone_token}
 Setvar: __SLS_PHONE_RECIPIENT=${recipient}
 CallerID: "${SLS_CALLERID_NAME}" <${SLS_CALLERID_NUM}>

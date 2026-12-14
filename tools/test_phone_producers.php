@@ -77,8 +77,9 @@ try {
     phone_producer_check($invoke($reply) === 2, 'Admitted mixed audience was not queued');
     $calls = array_map('file_get_contents', glob($root . '/outgoing/*'));
     foreach ($calls as $call) {
-        phone_producer_check(strpos($call, 'Account: slsphone_' . str_repeat('a', 32)) !== false && strpos($call, 'MaxRetries: 0') !== false, 'Ticket or no-retry guard missing from call file');
-        phone_producer_check(strpos($call, 'Setvar: __SLS_PHONE_TOKEN=') !== false && strpos($call, '/n' . "\n") !== false, 'Inherited ticket or Local lifecycle preservation missing');
+        $code = 'slsp' . substr(hash('sha256', $reply['token']), 0, 16);
+        phone_producer_check(str_contains($call, "Account: $code\n") && str_contains($call, 'MaxRetries: 0'), 'CDR-safe account code or no-retry guard missing');
+        phone_producer_check(str_contains($call, 'Setvar: __SLS_PHONE_TOKEN=' . $reply['token'] . "\n") && str_contains($call, "/n\n"), 'Full inherited ticket or Local lifecycle preservation missing');
     }
 	foreach (glob($root . '/outgoing/*') as $callPath) {
 		$metadata = lstat($callPath);

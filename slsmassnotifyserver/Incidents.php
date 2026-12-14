@@ -145,10 +145,18 @@ trait SlsIncidents
                 && strtotime($context['expires_at'])>time() && $context['expires_at']===gmdate('c',strtotime($operation['claimed_at'])+600);
         } catch (\Throwable $error) { return false; }
     }
+    private static function requireIncidentTone(array $delivery): void
+    {
+        if ($delivery['audio_mode']==='tones' && $delivery['opening_tone']==='' && $delivery['closing_tone']==='') {
+            throw new \InvalidArgumentException('Select an opening or closing tone for Tones only, or choose another phone audio mode.');
+        }
+    }
+
     /** Resolve saved groups once, without permitting subsequent group additions. */
     protected function freezeIncidentDelivery(array $delivery, string $locale = '', bool $freezeSpeech = true): array
     {
         $delivery = IncidentConfig::delivery($delivery); $settings = $this->getActiveSettings();
+        self::requireIncidentTone($delivery);
         $groups = array_column($this->getAnnouncementGroups(), null, 'id');
         foreach ($delivery['group_ids'] as $id) {
             if (!isset($groups[$id])) { throw new \InvalidArgumentException('A saved incident group no longer exists. Update its template.'); }
@@ -366,6 +374,12 @@ trait SlsIncidents
             if (!$this->isSetupComplete($this->getActiveSettings())) { throw new \InvalidArgumentException($this->getSetupRequiredMessage()); }
             if (($input['id'] ?? '') === '') { $input['id'] = 'tpl_' . bin2hex(random_bytes(12)); }
             $template = IncidentConfig::template($input);
+            self::requireIncidentTone($template['delivery']);
+            if ($template['escalation']['enabled']) {
+                foreach (IncidentConfig::escalationSteps($template['escalation']) as $step) {
+                    self::requireIncidentTone($step['delivery']);
+                }
+            }
             $settings = $this->getPendingSettings() ?? $this->getActiveSettings();
             $workflow = IncidentConfig::normalize($settings['incident_workflows'] ?? []);
             $rows = $workflow['templates']; $found = false;

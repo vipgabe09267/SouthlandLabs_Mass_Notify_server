@@ -2,7 +2,7 @@
 
 ## 0.2.4-beta (unpublished)
 
-A loopback PJSIP call in an isolated Asterisk instance reproduced the disconnect on the old route. With the corrected route, the caller reached the confirmation prompt through the FreePBX internal includes. Pressing 2 queued nothing. Pressing 1 queued one event in a private journal. The fixture did not run a delivery worker. Physical handset and signed upgrade checks remain open.
+The private Asterisk test calls the shortcut through the FreePBX internal includes. It checks that 2 cancels and that 1 during a three-second prompt queues one event. A private worker claims the event and checks the selected extension. The fixture verifies that the caller disconnected before dispatch, then sends audio back to that loopback extension and checks Asterisk playback. It uses no production trunks or handsets.
 
 The incident editor test checks the saved audio mode and both tone fields. A private Asterisk registration checks the actual SIP NOTIFY body for one title and one message. Audio assembly checks the length of a single opening tone followed by one speech segment. The SIP capture cannot establish how a physical phone displays the message.
 

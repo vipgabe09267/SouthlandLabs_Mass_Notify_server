@@ -31,13 +31,22 @@ challenge, review its trigger/location, wait at least two seconds, then activate
 within its 60-second validity. A replay of the same accepted request returns the
 same event without repeating the action.
 
-An optional internal dial-in shortcut supports explicitly listed PJSIP callers.
-Choose an unused extension and configure its confirmation prompt. Apply Config
-prepares speech. The caller must press 1 to activate; hanging up or sending the
-wrong key does not activate it. This is distinct from group paging, whose PIN
-and caller-number rules are documented in [Paging](PAGING.md). No external panic
-shortcut or desktop panic button is enabled implicitly. A desktop panic UI
-requires matching app support for this contract.
+For a phone shortcut, choose an unused internal extension, list the authorized
+PJSIP callers and set the confirmation prompt. Apply Config prepares the audio.
+After the PBX answers, press **1** during or after the prompt to activate the
+configured recipients and actions. To check the route without sending, hang
+up before pressing 1. A different key or no response cancels the request.
+
+Once queued, the alert stays queued even if the caller hangs up during the
+acknowledgment. The PBX releases the caller and gives the phone a second
+to return to idle before dispatch. If the caller is also a recipient, its
+ability to auto-answer a return page still depends on the handset. Check
+Trigger history and the phone outcome before trying again.
+
+The first spoken incident uses the saved title and message. A drill starts
+with its test warning. Updates and all-clears speak the new message.
+See [Paging](PAGING.md) for the separate group paging and PIN rules.
+An internal shortcut does not enable outside callers or a desktop panic button.
 
 ## Signed sensor and panic HTTP contract
 

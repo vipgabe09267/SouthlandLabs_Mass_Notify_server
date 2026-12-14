@@ -2,9 +2,13 @@
 
 ## 0.2.4-beta (unpublished)
 
-- Fixed internal panic shortcuts that disconnected before the confirmation prompt. Authorized callers can hang up to cancel or press 1 to send the configured alert. Existing shortcut numbers and caller lists stay the same.
+- Fixed internal panic shortcuts that disconnected before confirmation or missed an early keypress. Authorized callers can press **1** during or after the prompt. Hang up before pressing 1 to cancel.
+- The shortcut releases the calling phone before dispatch so it can receive its own page. A disconnect during the queued acknowledgment leaves one accepted event.
+- Incident speech opens with the saved title on both internal and external calls. Drills keep the test warning first. Updates and all-clears speak the new instructions without repeating the original alarm title.
+- Fixed dropped call records on FreePBX installations with 20-character account codes. Existing phone history and full authorization tickets remain valid.
 - Plain-text phone and desktop alerts now use the incident title. A single automatically detected T85W receives the original paragraph breaks and handles its own line wrapping.
 - Selecting an incident tone now updates the phone audio mode. Older speech templates with a selected opening or closing tone play it with the message. An empty closing tone stays silent.
+- Tones-only templates require a tone. Distinct audio sequences no longer share a recording when their names have a common prefix. Missing segments stop audio submission and produce a delivery error.
 
 ## 0.2.3-beta
 

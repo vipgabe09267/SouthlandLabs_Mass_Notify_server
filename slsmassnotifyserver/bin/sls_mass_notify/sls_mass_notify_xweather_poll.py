@@ -1162,7 +1162,7 @@ def queue_audio(recipients, sound, archive=False, voicemail_context=None, delive
                 source_decision=suppression[0] or 'cancelled',
                 source_reason=suppression[1] or 'recipient_removed_or_disabled')
         return 0, [], page_hold_seconds
-    from sls_phone_admission import admit_internal
+    from sls_phone_admission import accountcode, admit_internal
     correlation = os.environ.get('SLS_TEST_DELIVERY_ID', '') if archive else (
         'vm-' + hashlib.sha256((CURRENT_GROUP_ID + '|' + voicemail_context['event_id']).encode()).hexdigest()
         if voicemail_context else '')
@@ -1189,7 +1189,7 @@ def queue_audio(recipients, sound, archive=False, voicemail_context=None, delive
         wait_time = TEST_CALL_WAIT_SECONDS if archive else 180
         body = (
             f"Channel: Local/{extension}@sls-alert-audio/n\n"
-            f"Account: slsphone_{admission['token']}\n"
+            f"Account: {accountcode(admission['token'])}\n"
             f"Setvar: __SLS_PHONE_TOKEN={admission['token']}\n"
             f"Setvar: __SLS_PHONE_RECIPIENT={extension}\n"
             "CallerID: \"SLL Lightning Alert\" <SLL>\n"

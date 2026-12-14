@@ -155,7 +155,8 @@ class QueuedLightningBoundary(unittest.TestCase):
     def test_unchanged_source_positive_control_spools_exact_private_ticket(self):
         result,files=self.spool()
         self.assertEqual(result[0],1);self.assertEqual(len(files),1)
-        self.assertIn('Account: slsphone_'+'a'*32,files[0].read_text())
+        self.assertIn('Account: '+phone.accountcode('a'*32)+'\n',files[0].read_text())
+        self.assertIn('Setvar: __SLS_PHONE_TOKEN='+'a'*32+'\n',files[0].read_text())
 
     def test_source_cleared_during_capacity_admission_cannot_spool(self):
         def cleared():self.observation['active']=False;self.save_observation()

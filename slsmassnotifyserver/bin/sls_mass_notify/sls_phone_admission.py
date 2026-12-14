@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import importlib.util
 import argparse
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -238,7 +239,31 @@ def checked_voicemail_fallback(value, service, targets):
 def accountcode(token):
     if not isinstance(token, str) or not TOKEN.fullmatch(token):
         raise PhoneAdmissionError('phone_ticket_invalid')
-    return 'slsphone_' + token
+    # FreePBX CDR/CEL accountcode columns can be limited to 20 characters.
+    # Only the full ticket is accepted by the admission and AGI checks.
+    return 'slsp' + hashlib.sha256(token.encode('ascii')).hexdigest()[:16]
+
+
+def new_ticket(batches):
+    used = {accountcode(token) for token in batches}
+    for _ in range(8):
+        token = os.urandom(16).hex()
+        if accountcode(token) not in used:
+            return token
+    raise PhoneAdmissionError('phone_ticket_invalid')
+
+
+def active_account_tokens(batches):
+    """Allow older full tags until their channels close. Never guess a collision."""
+    result = {}
+    for token, batch in batches.items():
+        if batch['status'] == 'closed':
+            continue
+        short = accountcode(token)
+        if short in result:
+            raise PhoneAdmissionError('phone_orphaned_channels_active')
+        result[short] = result['slsphone_' + token] = token
+    return result
 
 
 def inventory_rows(inventory):
@@ -607,11 +632,12 @@ class PhoneAdmissionStore:
         known_uids = {uid for batch in state['batches'].values() if batch['status'] != 'closed' for uid in batch['channels']}
         local_pairs = {row['channel'][:-2] for batch in state['batches'].values() if batch['status'] != 'closed'
                        for row in batch['channels'].values() if re.fullmatch(r'Local/.+;[12]', row['channel'])}
+        accounts = active_account_tokens(state['batches'])
         for uid, row in current.items():
             code = row['accountcode']
             channel = str(row.get('channel', ''))
-            tagged = code.startswith('slsphone_')
-            known_tag = tagged and code[9:] in state['batches'] and state['batches'][code[9:]]['status'] != 'closed'
+            tagged = code.startswith('slsphone_') or re.fullmatch(r'slsp[a-f0-9]{16}', code)
+            known_tag = code in accounts
             if tagged and not known_tag:
                 raise PhoneAdmissionError('phone_orphaned_channels_active')
             legacy = (str(row.get('context', '')) in {'sls-alert-audio', 'nws-alert-audio'}
@@ -626,7 +652,7 @@ class PhoneAdmissionStore:
             # PBX macros can overwrite account codes. A known Uniqueid still
             # holds capacity even if its tag changes. A reused ID after restart
             # may conservatively delay release, never authorize or free a call.
-            live = {uid for uid, row in current.items() if row['accountcode'] == accountcode(token) or uid in batch['channels']}
+            live = {uid for uid, row in current.items() if accounts.get(row['accountcode']) == token or uid in batch['channels']}
             if live:
                 continue
             # After an AMI gap, FreePBX may have created a trunk child and
@@ -693,7 +719,7 @@ class PhoneAdmissionStore:
                 raise PhoneAdmissionError('phone_recipient_busy')
             if outbound:
                 self.reserve_outbound_budget(state, len(outbound), outbound_daily_limit, now)
-            token = os.urandom(16).hex()
+            token = new_ticket(state['batches'])
             state['batches'][token] = {'status': 'reserved', 'service': service, 'correlation': correlation,
                 'created_at': now, 'updated_at': now, 'start_deadline': now + start_window,
                 'created_tick': tick, 'updated_tick': tick, 'start_deadline_tick': tick + start_window,
@@ -824,7 +850,7 @@ class PhoneAdmissionStore:
                 raise PhoneAdmissionError('phone_recipient_busy')
             now, tick = self.clock(), self.monotonic()
             start_window = min(60, fallback['expires_at'] - now, fallback['expires_tick'] - tick)
-            token = os.urandom(16).hex()
+            token = new_ticket(state['batches'])
             state['batches'][token] = {'status': 'reserved', 'purpose': 'voicemail', 'service': source['service'],
                 'correlation': source['correlation'], 'created_at': now, 'updated_at': now,
                 'start_deadline': now + start_window, 'created_tick': tick, 'updated_tick': tick,
@@ -1068,10 +1094,10 @@ class PhoneAdmissionStore:
             code = str(event.get('AccountCode') or code)
         if not UNIQUEID.fullmatch(uid):
             return False
-        token = code[9:] if code.startswith('slsphone_') and TOKEN.fullmatch(code[9:]) else None
+        tagged = re.fullmatch(r'(?:slsp[a-f0-9]{16}|slsphone_[a-f0-9]{32})', code)
         source_uid = str(event.get('Uniqueid', '')) if kind == 'DialBegin' else uid
         source_name = str(event.get('Channel', '')) if kind == 'DialBegin' else str(event.get('DestChannel' if kind == 'DialEnd' else 'Channel', ''))
-        if token is None:
+        if not tagged:
             # Do not acquire a writer lock/fsync the full ledger for unrelated
             # PBX traffic. Bound identities are durable before their Dial starts;
             # any candidate is still checked authoritatively under the lock.
@@ -1089,8 +1115,9 @@ class PhoneAdmissionStore:
                           and batch['generation'] == health['generation']
                           and source_uid in batch['channels']
                           and batch['channels'][source_uid]['channel'] == source_name]
-            if len(candidates) == 1:
-                token = candidates[0][0]
+            if len(candidates) > 1:
+                return False
+            token = candidates[0][0] if candidates else active_account_tokens(state['batches']).get(code)
             batch = state['batches'].get(token)
             if (not batch or batch['status'] == 'closed' or batch['boot_id'] != self.boot_id
                     or batch['generation'] != health['generation']):
