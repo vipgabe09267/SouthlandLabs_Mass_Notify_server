@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4-beta (unpublished)
+
+- Fixed internal panic shortcuts that disconnected before the confirmation prompt. Authorized callers can hang up to cancel or press 1 to send the configured alert. Existing shortcut numbers and caller lists stay the same.
+- Plain-text phone and desktop alerts now use the incident title. A single automatically detected T85W receives the original paragraph breaks and handles its own line wrapping.
+- Selecting an incident tone now updates the phone audio mode. Older speech templates with a selected opening or closing tone play it with the message. An empty closing tone stays silent.
+
 ## 0.2.3-beta
 
 ### Administration

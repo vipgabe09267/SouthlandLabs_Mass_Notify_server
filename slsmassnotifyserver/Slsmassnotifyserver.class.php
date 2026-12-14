@@ -100,7 +100,7 @@ class Slsmassnotifyserver implements \BMO
 	use SlsEnterpriseCluster;
 	use SlsEnterpriseLabs;
 	use SlsEnterpriseIntegrations;
-	const MODULE_VERSION = '0.2.3-beta';
+	const MODULE_VERSION = '0.2.4-beta';
 	const INCIDENT_JOB_CONTRACT = 1;
 	const EVENTS_LOG = '/var/log/sls_mass_notify_events.jsonl';
 	const LEGACY_EVENTS_LOG = '/var/log/nws_weather_alert_events.jsonl';
@@ -3975,6 +3975,7 @@ class Slsmassnotifyserver implements \BMO
 		$command = '/usr/bin/timeout ' . (!empty($options['managed_deadline']) ? '--foreground ' : '') . '--signal=TERM --kill-after=1 90 /usr/bin/python3 -I '
 			. escapeshellarg(self::VISUAL_PUSH_SCRIPT)
 			. ' --announcement=' . escapeshellarg((string)$message)
+			. ' --announcement-title=' . escapeshellarg((string)($options['title'] ?? 'Announcement'))
 			. ' --announcement-timeout-seconds ' . max(0, (int)$displayTimeout);
 		if (($options['is_test'] ?? false) === true) { $command .= ' --is-test'; }
 		if ($mode === 'api_only' && isset($options['schedule_deadline_at'])) {
@@ -3995,7 +3996,6 @@ class Slsmassnotifyserver implements \BMO
 		}
 		if (!empty($options['image'])) {
 			$command .= ' --announcement-image'
-				. ' --announcement-title ' . escapeshellarg((string)($options['title'] ?? 'Announcement'))
 				. ' --announcement-bg-color ' . escapeshellarg((string)($options['background_color'] ?? '#1f2937'));
 		}
 		if ($mode === 'api_only') {

@@ -193,7 +193,12 @@ $service=new \SLS\MassNotify\IncidentService(new \SLS\MassNotify\IncidentStore(_
  fn($t,$d,$f,$l,$test)=>\SLS\MassNotify\IncidentLanguages::plan($t,$d,$preferences,$f,$l,$test,fn($targets)=>$targets));
 $incident=$service->start(['template_id'=>$template['id'],'request_id'=>str_repeat('d',32),'fields'=>[],'is_test'=>false],['identity'=>'Browser fixture','source'=>'test']);$incident=$service->get($incident['id']);
 ?><!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;font:14px Arial}.container-fluid{padding:0 15px}.btn{display:inline-block;padding:6px 12px}</style></head><body><?php
-echo load_view(MODULE.'/views/incidents.php',['templates'=>[$template],'active_templates'=>[$template],'choices'=>$choices,'tones'=>[],
+if (isset($_GET['templates'])) {
+ $incident=null;
+ $template['delivery']['audio_mode']='tts';
+ $template['delivery']['opening_tone']='Fixture_Tone';
+}
+echo load_view(MODULE.'/views/incidents.php',['templates'=>[$template],'active_templates'=>[$template],'choices'=>$choices,'tones'=>['Fixture_Tone'],
  'recipient_languages'=>$preferences,'active_recipient_languages'=>$preferences,'incident'=>$incident,'listing'=>['success'=>true,'incidents'=>[]],'csrf_token'=>str_repeat('b',64)]);
 ?></body></html>
 '''.replace('MODULE',json.dumps(str(MODULE)))
@@ -1151,6 +1156,39 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         page.set_viewport_size({'width':1440,'height':1000})
         self.assertEqual(self.errors,[])
         print('Structured Labs Chromium: saved CSV source selection, real dry-run/apply, mandatory deactivation review and redacted disabled VAPID generation passed.',flush=True)
+
+    def test_incident_tone_selection_and_speech(self):
+        page = self.context.new_page()
+        try:
+            page.goto(self.browser_url+'/config.php?display=slsmassnotifyserver_incidents&templates=1')
+            page.locator('[data-edit-template]').first.click()
+            dialog = page.locator('#sls-inc-modal')
+            mode = dialog.get_by_label('Phone audio', exact=True).first
+            opening = dialog.get_by_label('Opening tone', exact=True).first
+            closing = dialog.get_by_label('Closing tone', exact=True).first
+            self.assertEqual((mode.input_value(),opening.input_value(),closing.input_value()),
+                             ('tones_tts','Fixture_Tone',''))
+            mode.select_option('tts')
+            opening.select_option('Fixture_Tone')
+            self.assertEqual(mode.input_value(), 'tones_tts')
+            closing.select_option('Fixture_Tone')
+            mode.select_option('tts')
+            self.assertEqual((opening.input_value(),closing.input_value()), ('',''))
+            closing.select_option('Fixture_Tone')
+            self.assertEqual(mode.input_value(), 'tones_tts')
+            mode.select_option('none')
+            self.assertEqual((opening.input_value(),closing.input_value()), ('',''))
+            mode.select_option('tts')
+            opening.select_option('Fixture_Tone')
+            with page.expect_navigation():
+                dialog.get_by_role('button',name='Save template',exact=True).click()
+            saved = json.loads((self.root/'browser-incident-action.json').read_text())
+            self.assertEqual(saved['action'], 'save_template')
+            delivery = saved['input']['delivery']
+            self.assertEqual((delivery['audio_mode'],delivery['opening_tone'],delivery['closing_tone']),
+                             ('tones_tts','Fixture_Tone',''))
+        finally:
+            page.close()
 
     def test_recipient_language_preferences_review_and_receipt_ui(self):
         page=self.page;page.goto(self.browser_url+'/config.php?display=slsmassnotifyserver_incidents')

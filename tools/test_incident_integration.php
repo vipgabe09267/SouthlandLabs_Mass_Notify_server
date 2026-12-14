@@ -56,7 +56,7 @@ class IncidentIntegratedFixture
     private function normalizeDesktopClientId($value) { return strtolower($value); }
     private function normalizeWebhookDestinations($rows, $kind) { return $rows; }
     public function getAnnouncementGroups() { return $this->settings['announcement_groups'] ?? []; }
-    private function getAvailableTones() { return []; }
+    private function getAvailableTones() { return ['Fixture_Tone']; }
     private function normalizeToneName($value) { return $value; }
     private function normalizeHexColor($value, $fallback) { return $value; }
     private function normalizeAnnouncementTimeoutMode($value) { return $value; }
@@ -107,6 +107,8 @@ $module->processAnnouncementJobs($jobId); $job = $store->read($jobId);
 incident_integration_check($job['state'] === 'complete' && count($module->commands) === 2, 'Real job worker did not complete isolated desktop publication.');
 incident_integration_check($module->webhookContexts[1] === $job['request']['incident_context'], 'Durable worker lost exact webhook incident context.');
 $command = $module->commands[1];
+incident_integration_check(str_contains($command, "--announcement-title='DRILL: Fixture incident'") && substr_count($command, 'Fixture message') === 1,
+    'Plain desktop delivery lost the incident title or repeated the message.');
 incident_integration_check(strpos($command, ' --is-test') !== false && strpos($command, ' --api-only') !== false && strpos($command, ' --desktop-all') === false, 'Incident worker changed test or recipient scope.');
 preg_match("/--incident-json='([^']+)'/", $command, $matches);
 incident_integration_check(isset($matches[1]) && json_decode($matches[1], true) === $job['request']['incident_context'], 'Worker/publisher command lost exact incident context.');
@@ -179,6 +181,7 @@ foreach (array_merge(array_values($models), ['en_US-lessac-medium.onnx', 'en_US-
     }
 }
 $spoken = $template; $spoken['delivery']['extensions']=['1000']; $spoken['delivery']['audio_mode']='tts';
+$spoken['delivery']['opening_tone']='Fixture_Tone';
 $spoken['language_variants']=[['locale'=>'es-mx', 'label'=>'Reviewed Spanish', 'title'=>'Aviso de prueba',
     'message'=>'Salga por la puerta indicada.', 'review_note'=>'Fixture reviewer revision 1', 'reviewed'=>true]];
 $spoken['escalation']=['enabled'=>true,'steps'=>[['name'=>'Supervisor', 'after_seconds'=>60, 'delivery'=>$spoken['delivery']]]];
@@ -188,6 +191,8 @@ $spanish=$native->startIncident($voiceInput);
 incident_integration_check(!empty($spanish['success']), 'Reviewed Spanish speech failed before the isolated job: '.($spanish['message']??''));
 $spanishPath=$directory.'/voices/'.$models['es'];
 $initial=$store->read($spanish['operations'][$voiceInput['request_id']]['job_id']);
+incident_integration_check($initial['request']['audio_mode']==='tones_tts' && $initial['request']['opening_tone']==='Fixture_Tone'
+    && $initial['request']['closing_tone']==='', 'A saved opening tone was dropped or a default closing tone appeared in the speech job.');
 incident_integration_check($initial['request']['voice']===$spanishPath && $initial['request']['external_voice']===$spanishPath
     && $initial['request']['message']==='DRILL / TEST. Salga por la puerta indicada.', 'Initial incident used another language, external English override or altered reviewed words.');
 incident_integration_check($spanish['template']['escalation']['steps'][0]['delivery']['_speech']['path']===$spanishPath,

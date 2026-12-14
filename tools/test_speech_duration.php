@@ -8,7 +8,7 @@ mkdir($directory, 0700);
 $reflection = new ReflectionClass(\FreePBX\modules\Slsmassnotifyserver::class);
 $source = file($reflection->getFileName());
 $methods = '';
-foreach (['generateAnnouncementTtsFile', 'buildAnnouncementTtsText', 'normalizeTtsMaxSeconds', 'normalizeTtsVolume', 'volumePercentToScalar', 'readNativeBackupFile', 'unlinkNamedFileIfIdentity', 'announcementAudioFileMetadata', 'isValidAnnouncementAudioCache', 'reserveGeneratedMedia', 'combineAudioParts', 'createQuietAnnouncementTone', 'normalizeToneName', 'getAnnouncementSequenceDuration'] as $name) {
+foreach (['generateAnnouncementTtsFile', 'buildAnnouncementTtsText', 'normalizeTtsMaxSeconds', 'normalizeTtsVolume', 'volumePercentToScalar', 'readNativeBackupFile', 'unlinkNamedFileIfIdentity', 'announcementAudioFileMetadata', 'isValidAnnouncementAudioCache', 'reserveGeneratedMedia', 'combineAudioParts', 'buildAnnouncementAudioSequence', 'createQuietAnnouncementTone', 'normalizeToneName', 'getAnnouncementSequenceDuration'] as $name) {
     $method = $reflection->getMethod($name);
     $methods .= implode('', array_slice($source, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
 }
@@ -109,6 +109,15 @@ try {
     rename($directory.'/'.$base.'.wav',$directory.'/fixture-tone.wav');
     $quiet=(new ReflectionMethod($fixture,'createQuietAnnouncementTone'))->invoke($fixture,'fixture-tone',25);
     if ($quiet==='') { throw new RuntimeException('Bounded tone conversion failed.'); }
+    // An incident with one selected opening and an empty closing must play
+    // one second of lead-in, the entire two-second tone and one speech pass.
+    $speech=$generate->invoke($fixture,$message,array_replace($settings,['announcement_piper_voice'=>'3']));
+    $play=(new ReflectionMethod($fixture,'buildAnnouncementAudioSequence'))->invoke(
+        $fixture,$speech,$settings+['opening_tone'=>'fixture-tone','closing_tone'=>'']);
+    $rendered=$directory.'/'.basename($play).'.wav';
+    if (!is_file($rendered) || filesize($rendered)!==44+6*16000) {
+        throw new RuntimeException('Incident assembly omitted or repeated a selected sound.');
+    }
     $combine=new ReflectionMethod($fixture,'combineAudioParts');
     $parts=[$directory.'/fixture-tone.wav',$directory.'/'.$quiet.'.wav'];
     $combined=$combine->invoke($fixture,'roundtrip',$parts,'fixture');

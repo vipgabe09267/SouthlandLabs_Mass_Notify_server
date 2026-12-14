@@ -177,13 +177,13 @@ if [ -n "${SLS_MASS_NOTIFY_MODULE:-}" ] \
     "SLS_MASS_NOTIFY_MODULE is fixed to the FreePBX raw module name '$MODULE'; refusing an alternate value." >&2
   exit 2
 fi
-INSTALLER_RELEASE_VERSION="0.2.3-beta"
+INSTALLER_RELEASE_VERSION="0.2.4-beta"
 TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz}"
 URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="a574a0d631682ba64513cd74753de45e2e5c48eb6aa85bf794837cd6ef83fba9"
+EXPECTED_TGZ_SHA256="678fc1a8363b9e2b7930466939199ffc2b5594b3b5de2f263ab4a5af014071a6"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -2543,7 +2543,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != 'de3bcc912cc61376e8490648bbd568e2d934a62c3943e41ee4e8af7483e840ea'):
+                        or hashlib.sha256(source).hexdigest() != '32b2631ad4cad46a3bf4fb3e7a4d64690040348583e754bad79466274257a295'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.

@@ -2,7 +2,7 @@
 
 ## Administration modes in 0.2.3-beta
 
-Choose `--admin-ui freepbx`, `--admin-ui dedicated` or `--admin-ui both` through the verified installer. The default is FreePBX on a supported fresh install. An unqualified Dashboard pair requires an explicit alternative or a module review. An unattended upgrade preserves its installed mode or stops if it no longer qualifies. See [installation requirements](../INSTALL.md#administration-in-the-023-beta-candidate).
+Choose `--admin-ui freepbx`, `--admin-ui dedicated` or `--admin-ui both` through the verified installer. The default is FreePBX on a supported fresh install. An unqualified Dashboard pair requires an explicit alternative or a module review. An unattended upgrade preserves its installed mode or stops if it no longer qualifies. See [installation requirements](../INSTALL.md#administration-modes).
 
 **General Settings → Administration** shows the installed mode and page status. Open `/admin/config.php?display=slsmassnotifyserver_other#settings-administration` on the FreePBX HTTPS site to resume a paused page. The operator portal at `/mass-notify/` has its own policy. The page does not create another password database or change the target for notification clients.
 
@@ -23,7 +23,7 @@ A root-started native backup also preserves group-read access to the operational
 
 After a single-module restore, check the SLL restore status and run Repair Installation from General Settings to finish integration. Confirm the repair completed and the installed health checks passed. A zero exit from the FreePBX single-module command can accompany an error in a module restore handler. A pending restore marker with a preparing state requires recovery review before repair. Keep any recovery paths named by the module. [FreePBX Backup single-module restore handler](https://github.com/FreePBX/backup/blob/release/17.0/Handlers/Restore/Single.php).
 
-The published release is **0.2.2-beta**. Use the signed installer for tag `v0.2.2-beta`. For recovery, retain the failed transaction and the original authenticated assets. [Release downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta).
+The published release is **0.2.3-beta**. Use the signed installer for tag `v0.2.3-beta`. For recovery, retain the failed transaction and the original authenticated assets. [Release downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.3-beta).
 
 The user reports that 0.1.10-beta installed successfully, passed 16 doctor checks and preserved MFA/settings/keys after the administrator explicitly accepted 21 missing history records. This is user-reported, not independent target qualification of the new 0.1.9-beta artifacts. The naming correction retains existing MFA/history behavior. Do not overwrite settings, reset MFA or replace the ledger; preserve the recorded administrator decision with the transaction evidence. L passed 424/424 independent isolated suites with required browser/schema checks and both bounded native cases: fresh 0.1.9 installation and explicit authenticated 0.1.10-to-0.1.9 PHP-FPM/HTTPS correction. Public assets and exact-tag provenance were verified. See [qualification boundaries](QUALIFICATION_MATRIX.md).
 
@@ -96,7 +96,7 @@ The 0.2.1-beta installer applies the November 2026 PHP security floors to the CL
 
 A held package which satisfies the checks can stay held. For an older interpreter, inspect the distribution, source package and full installed revision with `dpkg-query -W -f='${binary:Package} ${source:Package} ${source:Version}\n' php8.2-cli libapache2-mod-php8.2 php8.2-fpm`, limiting the command to installed SAPIs. A vendor suffix alone cannot qualify an older PHP patch level. A new upstream branch or an older branch with a separately maintained fix requires publisher review of the advisory and affected SAPIs. [Debian security FAQ](https://www.debian.org/security/faq).
 
-For the 0.2.3-beta candidate the native module floors are Framework `17.0.35`, Core `17.0.19`, Dashboard `17.0.5`, Backup `17.0.13` and Recordings `17.0.6`. Existing older or unqualified registrations stop before an SLL transaction starts; update them through native Module Admin and retry. SLL does not run an automatic `upgradeall`. These reviewed floors cover the vendor advisories cited below and do not certify the entire host as vulnerability-free:
+Version 0.2.3-beta requires at least Framework `17.0.35`, Core `17.0.19`, Dashboard `17.0.5`, Backup `17.0.13` and Recordings `17.0.6`. The installer stops before activation if a required module is too old. Update it through FreePBX Module Admin and retry. SLL does not run an automatic `upgradeall`. The minimum versions account for the following vendor advisories. Review other installed modules separately.
 
 During installation, repair and removal, SLL isolates the native FreePBX reload in a private mount namespace. The reload sees a copy of its service account’s crontab. FreePBX can regenerate playback and update schedules there while the live scheduler continues to use the existing entries.
 

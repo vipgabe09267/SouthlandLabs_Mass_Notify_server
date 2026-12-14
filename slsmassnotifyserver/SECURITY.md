@@ -10,7 +10,7 @@ Include the SLL, FreePBX and Asterisk versions, which interface was affected, wh
 
 ## Supported releases
 
-The supported prerelease is currently `0.2.2-beta`. Use its [signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.2-beta). Version 0.2.3-beta is an unpublished candidate. The older `V0.1.9-beta` and `v0.1.10-beta` downloads were withdrawn.
+The supported prerelease is currently `0.2.3-beta`. Use its [signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.3-beta). The older `V0.1.9-beta` and `v0.1.10-beta` downloads were withdrawn.
 
 Verify the bootstrap checksum and use `--upgrade` on installed systems. The installer checks the publisher signature and the installer and package hashes. The updater skips equal versions. Use the authenticated manual installer for an approved same-version correction. [Release verification](docs/RELEASE_TRUST.md)
 
@@ -18,7 +18,7 @@ Verify the bootstrap checksum and use `--upgrade` on installed systems. The inst
 
 Restrict the FreePBX site to trusted administrators. Use HTTPS and keep FreePBX, its modules and the operating system patched.
 
-In 0.2.3-beta the optional `/sll-admin` page uses the existing HTTPS site. Its navigation can load before sign-in. FreePBX checks the session and section permissions for the settings inside it. SLL applies its role checks and form protections there too. Only a full FreePBX administrator can change page access or the start page over HTTPS.
+The optional `/sll-admin` page uses the existing HTTPS site. Its navigation can load before sign-in. FreePBX checks the session and section permissions for the settings inside it. SLL applies its role checks and form protections there too. Only a full FreePBX administrator can change page access or the start page over HTTPS.
 
 Pausing the page blocks new visits. Existing sessions and the native FreePBX pages remain available. To revoke access, change the account’s FreePBX permissions and SLL role. Sign out ends the shared FreePBX session in that browser. The [operator portal](docs/OPERATORS.md) at `/mass-notify/` has separate credentials and permissions.
 

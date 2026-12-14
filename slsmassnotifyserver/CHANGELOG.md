@@ -1,22 +1,31 @@
 # Changelog
 
-## 0.2.3-beta (unpublished)
+## 0.2.4-beta (unpublished)
+
+- Fixed internal panic shortcuts that disconnected before the confirmation prompt. Authorized callers can hang up to cancel or press 1 to send the configured alert. Existing shortcut numbers and caller lists stay the same.
+- Plain-text phone and desktop alerts now use the incident title. A single automatically detected T85W receives the original paragraph breaks and handles its own line wrapping.
+- Selecting an incident tone now updates the phone audio mode. Older speech templates with a selected opening or closing tone play it with the message. An empty closing tone stays silent.
+
+## 0.2.3-beta
 
 ### Administration
 
-- Choose FreePBX, the dedicated HTTPS page at `/sll-admin`, or both. Both keeps Announcements in its saved Dashboard position. The page uses FreePBX sign-in and permissions.
-- Manage the start page and pause access in **General Settings → Administration**. FreePBX Backup saves these choices. Restoring a backup keeps a locally paused page closed.
-- Check the desktop API on the configured local HTTPS origin when a reverse proxy serves the public hostname.
-- Added the SLL icon, compact mobile navigation and a clearer distinction between the desktop app’s HTTPS hostname and SIP registration. Canceling setup edits restores the saved hostname and ports.
-- Return to the composer after sign-in. The Dashboard presents a recovery message if FreePBX returns a login or setup page during submission.
+- Added an optional HTTPS page at `/sll-admin`. Choose FreePBX, Dedicated or Both in the installer. Both keeps the Announcements widget in its saved Dashboard position.
+- Added **General Settings → Administration** to check the page, choose a start screen and pause access. FreePBX Backup saves these preferences. Restoring a backup keeps a locally paused page closed.
+- Added mobile navigation, an SLL favicon and a direct link back to FreePBX. Signing in from Announcements returns you to the composer.
+- Clarified which hostname desktop clients, API links and phone images use. Canceling an edit restores the saved hostname and ports. The local HTTPS check verifies the desktop route on the configured origin behind a reverse proxy.
 
-### Installation and recovery
+### Compatibility and recovery
 
-- Fixed Apache preflight for the two supported client-certificate header removals with `early` and for unrelated literal `ProxyPassReverse` paths. Failures now identify each affected path and give a reason.
-- Install the optional page only for Dedicated or Both. The installer verifies the page digest and restores the previous page and Apache route together on rollback.
-- Preserve unrelated Asterisk cron schedules during install, repair and removal. Record the exact installer manifest and recover interrupted commands without reusing partial results.
-- Doctor uses the configured local HTTPS origin and gives the signed inventory check up to 30 seconds. The installer reports Debian package lock timeouts even when APT omits the process ID.
-- Require Framework 17.0.35 and Core 17.0.19 or newer in the supported series. The Dashboard widget has [additional version requirements](INSTALL.md#administration-in-the-023-beta-candidate). Updated the bundled enterprise sign-in and passkey libraries.
+- Fixed Apache preflight on virtual hosts that remove `X-Client-Verify` and `X-Client-S-DN` with `early` or use unrelated literal `ProxyPassReverse` mappings. Failures identify affected paths and give reasons.
+- Preserved unrelated Asterisk cron schedules during install, repair and removal. Interrupted commands recover without reusing partial results. Rollback restores the previous dedicated page and its Apache route together.
+- Doctor uses the configured local HTTPS origin and allows up to 30 seconds for signed inventory verification. The installer reports Debian package lock timeouts even when APT omits the process ID.
+
+### Security and release verification
+
+- The dedicated page uses FreePBX sign-in, existing permissions and SLL roles. The signed installer verifies the optional page before activation. FreePBX-only installations skip the page download.
+- Updated the bundled enterprise sign-in and passkey dependencies. The installer now requires Framework 17.0.35 and Core 17.0.19 or later in the supported series. Check the [Dashboard version requirements](INSTALL.md#administration-modes) before upgrading.
+- Bound the installed release record to the exact publisher manifest. [Release verification](docs/FIRST_INSTALL_VERIFICATION.md)
 
 ## 0.2.2-beta
 

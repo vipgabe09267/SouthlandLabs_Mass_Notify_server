@@ -325,10 +325,17 @@ trait SlsIncidents
             'message'=>$message, 'title'=>$title, 'actor'=>$actor];
         $this->incidentSubmissionContext = $validatedContext;
         $this->incidentSpeechSubmissionVoice = $speech['external_path'] ?? null;
+        // Earlier incident editors saved explicit tones alongside "Speech only".
+        // Resolve that combination for this job without rewriting the frozen
+        // template, changing a silent route or inheriting the paging defaults.
+        $audioMode = $delivery['audio_mode'];
+        if ($audioMode === 'tts' && ($delivery['opening_tone'] !== '' || $delivery['closing_tone'] !== '')) {
+            $audioMode = 'tones_tts';
+        }
         try { return $this->sendSipNotifyAnnouncement($delivery['extensions'], $message, true,
-            in_array($delivery['audio_mode'], ['tts', 'tones_tts'], true), [], [
+            in_array($audioMode, ['tts', 'tones_tts'], true), [], [
                 'desktop_clients' => $delivery['desktop_clients'], 'voice_recipient_ids' => $delivery['voice_recipient_ids'],
-                'email_recipient_ids' => $delivery['email_recipient_ids'], 'sms_recipient_ids' => $delivery['sms_recipient_ids'], 'webhook_ids' => $delivery['webhook_ids'], 'audio_mode' => $delivery['audio_mode'],
+                'email_recipient_ids' => $delivery['email_recipient_ids'], 'sms_recipient_ids' => $delivery['sms_recipient_ids'], 'webhook_ids' => $delivery['webhook_ids'], 'audio_mode' => $audioMode,
                 'browser_recipient_ids'=>$delivery['browser_recipient_ids'], 'connector_ids'=>$delivery['connector_ids'],
                 'opening_tone' => $delivery['opening_tone'], 'closing_tone' => $delivery['closing_tone'],
                 'piper_voice' => $speech['path'] ?? '',

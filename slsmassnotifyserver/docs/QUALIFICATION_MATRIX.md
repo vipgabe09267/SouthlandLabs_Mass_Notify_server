@@ -1,8 +1,30 @@
 # Qualification boundaries
 
-## 0.2.3-beta (unpublished)
+## 0.2.4-beta (unpublished)
 
-Qualification covers the Apache proxy and header forms, both admin interfaces, a signed upgrade, failed activation and preservation of PBX data. Results for previously published releases follow.
+A loopback PJSIP call in an isolated Asterisk instance reproduced the disconnect on the old route. With the corrected route, the caller reached the confirmation prompt through the FreePBX internal includes. Pressing 2 queued nothing. Pressing 1 queued one event in a private journal. The fixture did not run a delivery worker. Physical handset and signed upgrade checks remain open.
+
+The incident editor test checks the saved audio mode and both tone fields. A private Asterisk registration checks the actual SIP NOTIFY body for one title and one message. Audio assembly checks the length of a single opening tone followed by one speech segment. The SIP capture cannot establish how a physical phone displays the message.
+
+## 0.2.3-beta (published)
+
+[Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.3-beta) · [Installation requirements](../INSTALL.md#administration-modes)
+
+- A disposable Debian 12.15 PBX with FreePBX Framework 17.0.35, Dashboard 17.0.5, Backup 17.0.13, Apache 2.4.72, PHP 8.2 and Asterisk 20.7.0 completed a signed upgrade from 0.2.0-beta. Checks covered Apache routes before and after activation, served PHP, desktop streaming and the phone collector.
+- The proxy fixture included a host alias, both early header removals, unrelated reverse mappings and the operator portal. Seven required paths qualified in FreePBX mode and eight in Dedicated and Both.
+- A forced activation failure restored the old installation, settings, phone history and scheduled jobs. FreePBX kept its Apply Config reminder. Review pending changes before applying them.
+- FreePBX single-module backups from both builds restored successfully. The documented repair step completed, the local page pause survived and Control API access remained disabled for administrator review.
+- Browser checks covered 13 sections at six widths from 320 to 1440 pixels. The acceptance PBX passed all 16 Doctor checks and matched all 2,643 files in the signed module archive.
+- The isolated build passed 486 suites. Supplemental runs covered optional speech and API schema fixtures. The optional restricted-script test skipped because the test kernel denied nested user namespaces. Verify delivery with the devices and providers at each site.
+
+| Release file | SHA-256 |
+| --- | --- |
+| install_bootstrap.sh | `6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d10837bba930114` |
+| install_release.sh | `f7a8d8485e8a41452ef7e4f37897ce312b3602b10550c4e7fcdcbbb156c7af07` |
+| slsmassnotifyserver-0.2.3-beta.tgz | `a574a0d631682ba64513cd74753de45e2e5c48eb6aa85bf794837cd6ef83fba9` |
+| sll-admin.html | `22feaa7b87a67f758f4858eca6e781a88f3dd869f173ab3ddb87d83f25e505b4` |
+| release-manifest.json | `a36d1887440967b82312e0a71dc5e4a90a6876cf3efac1614052f6a234ae490b` |
+| release-manifest.sig | `72b4930c8ff92f4cc90a1295e2d25223a20df28f4733b4dd4e81444915b67e78` |
 
 ## 0.2.2-beta (published)
 

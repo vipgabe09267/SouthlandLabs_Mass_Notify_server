@@ -143,7 +143,10 @@ trait SlsAutomations
         }
         foreach ($valid as $rule) {
             $number = $rule['dial_extension'];
-            $ext->add('sls-trigger-panic',(string)$number,'',new \ext_setvar('AGISIGHUP','no'));
+            // An Asterisk include finds this extension but leaves the caller in
+            // from-internal. Enter the exact route before the AGI checks its context.
+            $ext->add('sls-trigger-panic',(string)$number,'',new \ext_goto('confirm',(string)$number,'sls-trigger-panic'));
+            $ext->add('sls-trigger-panic',(string)$number,'confirm',new \ext_setvar('AGISIGHUP','no'));
             $ext->add('sls-trigger-panic',(string)$number,'',new \extension('AGI('.self::RUNTIME_DIR.'/sls_mass_notify_panic.php)'));
             $ext->add('sls-trigger-panic',(string)$number,'',new \ext_hangup());
         }

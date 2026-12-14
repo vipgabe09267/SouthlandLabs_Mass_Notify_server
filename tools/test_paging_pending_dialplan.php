@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require dirname(__DIR__).'/slsmassnotifyserver/Paging.php';
 class extension { public $arguments; public function __construct(...$arguments){$this->arguments=$arguments;} }
+class ext_goto extends extension {}
 class ext_setvar extends extension {} class ext_hangup extends extension {} class ext_gosub extends extension {} class ext_return extends extension {}
 class PagingGeneration {
     use \FreePBX\modules\SlsLivePaging;

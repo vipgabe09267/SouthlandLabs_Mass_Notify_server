@@ -281,6 +281,7 @@ import argparse, json, os
 parser = argparse.ArgumentParser()
 parser.add_argument('--announcement', required=True)
 parser.add_argument('--announcement-timeout-seconds', type=int)
+parser.add_argument('--announcement-title')
 parser.add_argument('--targets')
 parser.add_argument('--no-api', action='store_true')
 parser.add_argument('--api-only', action='store_true')
@@ -292,13 +293,15 @@ PY
     $message = "--no-api '$(touch " . $directory . "/unexpected)'; echo wrong\n& literal";
     $sender = "Fixture ' $(echo unsafe)";
     $commandFixture = new VisualCommandFixture();
-    $command = $commandFixture->command($message, ['managed_deadline' => true, 'sender' => $sender]);
+    $title = "--West Hall's status (DEMO)";
+    $command = $commandFixture->command($message, ['managed_deadline' => true, 'sender' => $sender, 'title' => $title]);
     checkVisual(strpos($command, ' --foreground ') !== false, 'Managed child timeout starts an escaping process group.');
     $fixture->limits = ['concurrency' => 1, 'child_seconds' => 2, 'phase_seconds' => 3];
     $results = [];
     $fixture->batch(['argv' => $command], static function ($target, $result) use (&$results) { $results[$target] = $result; });
     $captured = json_decode((string)@file_get_contents($directory . '/captured.json'), true);
     checkVisual($results['argv']['success'] && ($captured['args']['announcement'] ?? null) === $message
+        && ($captured['args']['announcement_title'] ?? null) === $title
         && ($captured['args']['targets'] ?? null) === '1001' && ($captured['args']['no_api'] ?? false)
         && ($captured['args']['announcement_timeout_seconds'] ?? null) === 17 && ($captured['sender'] ?? null) === $sender
         && !file_exists($directory . '/unexpected'), 'Production builder changed literal message, sender, targets or display timeout: ' . json_encode([$results, $captured]));

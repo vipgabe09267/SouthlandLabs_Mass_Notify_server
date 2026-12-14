@@ -1,5 +1,11 @@
 # Qualification boundaries
 
+## 0.2.4-beta (unpublished)
+
+A loopback PJSIP call in an isolated Asterisk instance reproduced the disconnect on the old route. With the corrected route, the caller reached the confirmation prompt through the FreePBX internal includes. Pressing 2 queued nothing. Pressing 1 queued one event in a private journal. The fixture did not run a delivery worker. Physical handset and signed upgrade checks remain open.
+
+The incident editor test checks the saved audio mode and both tone fields. A private Asterisk registration checks the actual SIP NOTIFY body for one title and one message. Audio assembly checks the length of a single opening tone followed by one speech segment. The SIP capture cannot establish how a physical phone displays the message.
+
 ## 0.2.3-beta (published)
 
 [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.3-beta) · [Installation requirements](../INSTALL.md#administration-modes)

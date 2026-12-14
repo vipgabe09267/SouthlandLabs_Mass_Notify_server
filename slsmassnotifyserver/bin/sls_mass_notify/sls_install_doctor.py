@@ -68,7 +68,7 @@ JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
 PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
-PROBE_DIGEST = 'de3bcc912cc61376e8490648bbd568e2d934a62c3943e41ee4e8af7483e840ea'
+PROBE_DIGEST = '32b2631ad4cad46a3bf4fb3e7a4d64690040348583e754bad79466274257a295'
 ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
                   'apache_no_qualified_route','apache_rewrite_unqualified'}
 

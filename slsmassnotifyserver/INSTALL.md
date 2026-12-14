@@ -1,8 +1,8 @@
 # Installation Notes
 
-The published release is **0.2.2-beta**. Choose the fresh installation or upgrade command for your PBX. [Installation commands](README.md#install-or-update).
+Use the [0.2.3-beta installation or upgrade command](README.md#install-or-update) for your PBX. Back up an existing system before upgrading.
 
-## Administration in the 0.2.3-beta candidate
+## Administration modes
 
 Choose an interface during installation or upgrade. For an unattended install, put the option after any deployment profile. Unattended upgrades keep the previous selection, including dedicated-only installations. Older installations with no selection use FreePBX.
 
@@ -25,7 +25,7 @@ Open **Mass Notify → General Settings → Administration** in any mode to see 
 1. Choose **Check page** to verify the page or its paused state through the current HTTPS site. Then choose **Open /sll-admin**. Use **Manage page** to return to Administration. **Sign out** calls the FreePBX logout control for this browser. On a phone, use the exit icon. If you use an additional sign-in service, follow its sign-out procedure as well.
 2. A full FreePBX administrator can select a start page and change **Page access**. Select **Save page settings**. Other General Settings stay unchanged. Direct section links still open the requested section with the usual permissions.
 3. **Pause access** stops new visits, including bookmarked section links. Existing FreePBX sessions stay signed in. Use the direct FreePBX link above to select **Allow FreePBX sign-in** and save. To revoke a person's access, change their FreePBX permissions and SLL role.
-4. Expand **Change installation mode** to preview the upgrade command and its effect. Only running the signed installer as root changes Apache or the Dashboard integration. Use a verified bootstrap for the selected published version. The development build requires a private signed installer until publication.
+4. Expand **Change installation mode** to preview the upgrade command and its effect. Only running the signed installer as root changes Apache or the Dashboard integration. Use the [checksum-verified bootstrap](README.md#install-or-update) with the selected option.
 
 The default archive excludes the optional HTML page. With Dedicated or Both, the installer reuses the exact matching installed page or downloads `sll-admin.html` from the same release. Offline, keep that file beside the TGZ or point `SLS_MASS_NOTIFY_ADMIN_UI_ASSET` at the matching file. The publisher-signed installer and module pin its hash. A missing or mismatched view stops installation before activation. FreePBX-only installs skip this download. A switch back to FreePBX removes the managed route and verified page. Page preferences are retained for a later reinstall.
 
@@ -78,7 +78,7 @@ The profile and integration descriptions below document the released design. Sta
 
 The updater resolves a release tag to its commit, verifies the publisher’s Ed25519 signature on `release-manifest.json`, checks both the installer and TGZ hashes, and hands the already verified local archive to the installer. Each release must publish `release-manifest.json` and `release-manifest.sig` alongside the TGZ. A fresh download still requires trusting the initial installer and its embedded public key. FreePBX’s locally generated module signatures serve a separate purpose.
 
-For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.2-beta.tgz` to `v0.2.2-beta`. Use the matching manifest and signature from the release.
+For this release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.3-beta.tgz` to `v0.2.3-beta`. Use the matching manifest and signature from the release.
 
 Unsupported nonstandard FreePBX runtime layouts fail early with the required path/capability instead of being rewritten speculatively. A custom-built Asterisk that already provides a required capability is accepted; a missing unmanaged provider requires administrator repair. The installer does not replace custom Asterisk binaries, alter SIP peers, disable device security, or upgrade unrelated installed FreePBX modules.
 
@@ -124,9 +124,7 @@ The module install hook prepares the local PBX integration by applying managed c
 
 ## First-Run Setup
 
-After installing the module:
-
-1. Open the FreePBX Dashboard or any page under **Mass Notify**. New installs show the setup wizard as a modal overlay.
+1. Open **Mass Notify** in FreePBX or visit `/sll-admin` if you chose Dedicated or Both. New installs show the setup wizard as a modal overlay.
 2. Read the beta/non-production warning and accept the at-your-own-risk acknowledgement.
 3. Review and accept the AGPL-3.0-or-later license notice.
 4. Read and accept the EULA.
@@ -235,9 +233,9 @@ For speech, an executable file alone is insufficient: the managed environment's 
 
 Repairs are followed by the same required postconditions as a new install, including API access under the web account, AMI capability checks after FreePBX reload, collector readiness, runtime parity, and local signatures. A failed upgrade attempts restoration and verifies the restored state. Incomplete restoration retains its recovery locations and fault notice. Hardware shortages, unrelated configuration faults, and unavailable external services cannot be fixed by skipping verification.
 
-### Why is there no terminal wizard?
+### Where do I finish setup?
 
-FreePBX module install hooks are expected to run non-interactively. The setup wizard is shown as a first-run modal when the Dashboard announcement widget or a Mass Notifications page is opened.
+The installer asks which interface to install. FreePBX runs the module installation hooks without further prompts. The setup wizard is shown as a first-run modal when the Dashboard announcement widget or a Mass Notifications page is opened.
 
 ### What is the central config file?
 
@@ -342,4 +340,4 @@ The supported adapter remains Debian 12, FreePBX 17 and the documented runtime p
 
 ### Version transitions
 
-Use the signed 0.2.2-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
+Use the signed 0.2.3-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).

@@ -15,6 +15,7 @@ import os
 import pwd
 import re
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import threading
@@ -24,6 +25,7 @@ import tempfile
 import time
 import wave
 from urllib.parse import urlsplit
+from unittest import mock
 from xml.etree import ElementTree
 
 from fixtures.paging_caller_audio import FRAME_BYTES, classify, receive_cue
@@ -126,7 +128,12 @@ file_put_contents($argv[2],json_encode($settings));
 echo json_encode(\\SLS\\MassNotify\\LivePagingConfig::promptFiles($settings));
 ''')
     prompts = json.loads(subprocess.check_output(['php',str(bootstrap),str(library),str(root/'settings.json')]))
-    for sound in set(prompts.values()):
+    panic_script = root/'agi/sls_mass_notify_panic.php'
+    shutil.copyfile(repo/'tools/fixtures/panic_shortcut.php', panic_script)
+    panic_script.chmod(0o755)
+    (root/'agi/module').symlink_to(repo/'slsmassnotifyserver', target_is_directory=True)
+    panic = json.loads(subprocess.check_output(['php', str(panic_script), '--dialplan']))
+    for sound in set(prompts.values()) | set(panic['prompts'].values()):
         path = root/'data/sounds'/(sound+'.wav'); path.parent.mkdir(parents=True,exist_ok=True)
         with wave.open(str(path),'wb') as handle:
             handle.setnchannels(1); handle.setsampwidth(2); handle.setframerate(8000); handle.writeframes(b'\0\0'*800)
@@ -262,7 +269,15 @@ file_put_contents('''+json.dumps(str(root/'speech-start.json'))+''',json_encode(
     pjsip_base = '[global]\ntype=global\ndefault_outbound_endpoint=1001\n[transport]\ntype=transport\nprotocol=udp\nbind=127.0.0.1:5068\n[1001]\ntype=endpoint\ncontext=fixture-receiver\ndisallow=all\nallow=ulaw\naors=1001\nidentify_by=username\n[1001]\ntype=aor\nmax_contacts=1\nremove_existing=yes\nminimum_expiration=1\ndefault_expiration=300\nmaximum_expiration=600\n'
     # A real REGISTER gives both Page and PJSIPShowContacts the same handset
     # identity. Static AOR contacts are not a substitute for this AMI inventory.
-    (root/'etc/pjsip.conf').write_text(pjsip_base)
+    (root/'etc/pjsip.conf').write_text(pjsip_base + '''
+[1000]
+type=endpoint
+context=from-internal
+from_user=1000
+disallow=all
+allow=ulaw
+identify_by=username
+''')
     (root/'etc/extensions.conf').write_text('''[general]
 static=yes
 writeprotect=yes
@@ -309,7 +324,12 @@ exten => s,1,AGI(/usr/local/bin/sls_mass_notify/sls_mass_notify_phone_agi.py,end
 [ivr-1]
 exten => s,1,NoOp(SLS_RETURNED_TO_IVR_${SLS_FIXTURE_CASE})
  same => n,Hangup()
-''')
+[fixture-shortcut-caller]
+exten => _[12],1,Wait(1)
+ same => n,SendDTMF(${EXTEN})
+ same => n,Wait(4)
+ same => n,Hangup()
+''' + panic['plan'])
     runtime_worker = Path('/usr/local/bin/sls_mass_notify/sls_live_paging_visual.py')
     worker_source = repo/'slsmassnotifyserver/bin/sls_mass_notify/sls_live_paging_visual.py'
     runtime_worker.write_text("""#!/usr/bin/python3
@@ -456,6 +476,24 @@ raise SystemExit(module.main())
             else:raise RuntimeError('Private PJSIP endpoint did not initialize: '+endpoint)
             t85w = 'Yealink SIP-T85W 185.87.0.35'
             register_contact(300, t85w)
+            # Calling through the includes is essential: originating directly into
+            # the final context would hide a mismatch in the AGI environment.
+            for digit, state, events in [('2', 'not_confirmed', 0), ('1', 'queued', 1)]:
+                call = root/'panic.call'
+                call.write_text('Channel: PJSIP/1000/sip:8998@127.0.0.1:5068\nMaxRetries: 0\nWaitTime: 8\n'
+                                f'Context: fixture-shortcut-caller\nExtension: {digit}\nPriority: 1\n')
+                call.rename(root/f'spool/outgoing/fixture-panic-{digit}.call')
+                result = root/'panic.json'
+                for _ in range(100):
+                    if result.is_file():
+                        break
+                    time.sleep(.1)
+                else:
+                    raise RuntimeError('Private shortcut did not finish: '+(root/'log/evidence').read_text()[-2200:])
+                shortcut = json.loads(result.read_text())
+                result.unlink()
+                assert shortcut == {'context':'sls-trigger-panic', 'state':state, 'events':events}, shortcut
+            print('Private PJSIP shortcut cancelled on 2 and queued once on 1. No worker started.', flush=True)
             # Exercise the native AMI Variable parser and the actual SIP body.
             spec = importlib.util.spec_from_file_location('fixture_notify', repo/'slsmassnotifyserver/bin/sls_mass_notify/sls_notify.py')
             notify = importlib.util.module_from_spec(spec)
@@ -481,6 +519,40 @@ raise SystemExit(module.main())
                 with notify.AmiClient('127.0.0.1', 5038, 'fixture', 'fixture-isolated-only') as ami:
                     device = notify.get_registered_endpoint_info(ami, ['1001'])['1001']
                     assert device['user_agent'] == t85w and device['formats'] == ['yealink'], device
+                # Exercise the PHP worker's arguments through Python's real CLI
+                # parser and Asterisk, including punctuation and a multiline footer.
+                title = "FACILITY NOTICE (DEMO)"
+                message = "A manual test button was pressed, please follow the posted instructions for the demonstration."
+                body = message + "\nSent by: Test button"
+                php = r'''
+                    interface BMO {}
+                    require $argv[1];
+                    $module = new ReflectionClass(\FreePBX\modules\Slsmassnotifyserver::class);
+                    echo $module->getMethod('buildAnnouncementVisualPushCommand')->invoke(
+                        $module->newInstanceWithoutConstructor(), $argv[2], ['1001'], 0,
+                        ['mode'=>'phone_only','image'=>false,'title'=>$argv[3],'managed_deadline'=>true]);
+                '''
+                command = subprocess.check_output(['php', '-r', php, str(repo/'slsmassnotifyserver/Slsmassnotifyserver.class.php'),
+                                                   body, title],text=True)
+                args = shlex.split(command)
+                sender['logging'] = {'log_file': str(root/'log/fixture-notify.log')}
+                start = len(sip_evidence)
+                with mock.patch.object(notify, 'load_config', return_value=sender), \
+                     mock.patch.object(notify, 'setup_logging'), \
+                     mock.patch.object(notify.sys, 'argv', args[args.index('-I')+1:]):
+                    assert notify.main() == 0
+                for _ in range(40):
+                    if any(row['method']=='NOTIFY' for row in sip_evidence[start:]):
+                        break
+                    time.sleep(.05)
+                time.sleep(.55)
+                received = [row for row in sip_evidence[start:] if row['method']=='NOTIFY']
+                assert len(received) == 1, received
+                screen = ElementTree.fromstring(received[0]['body'])
+                assert screen.tag == 'YealinkIPPhoneTextScreen'
+                assert [e.text for e in screen.findall('Title')] == [title]
+                assert [e.text for e in screen.findall('Text')] == [body]
+                print('Plain incident delivered one NOTIFY, one configured title and one complete message.', flush=True)
                 start = len(sip_evidence)
                 submitted = notify.push_announcement(sender, 'Gate A, report in.', ['1001'], image=True,
                     title='Status', api_publish=False, print_results=False)

@@ -1261,7 +1261,7 @@ def build_text_xml(alert):
     )
 
 
-def build_announcement_xml(message, timeout_seconds=0, title='Announcement'):
+def build_announcement_xml(message, timeout_seconds=0, title='Announcement', *, native_wrap=False):
     message = message if isinstance(message, str) else ""
     cleaned = "\n".join(line.strip() for line in message.splitlines()).strip()
     if not cleaned:
@@ -1269,7 +1269,10 @@ def build_announcement_xml(message, timeout_seconds=0, title='Announcement'):
     wrapped = []
     for paragraph in cleaned.splitlines():
         wrapped.extend(textwrap.wrap(paragraph, width=32, break_long_words=False, break_on_hyphens=False) or [""])
-    escaped_text = "&#10;".join(html.escape(line) for line in wrapped[:10])
+    # Leave a short message in one text block on handsets that lay out
+    # paragraphs themselves. Preserve the author's breaks and the screen bound.
+    lines = cleaned.splitlines() if native_wrap and len(wrapped) <= 10 else wrapped[:10]
+    escaped_text = "&#10;".join(html.escape(line) for line in lines)
     timeout_seconds = normalize_announcement_timeout_seconds(timeout_seconds)
     return (
         "<?xml version='1.0' encoding='UTF-8'?>"
@@ -3170,6 +3173,15 @@ def push_announcement(config, message, targets, print_results=True, api_publish=
             requested = ", ".join(requested_extensions)
             raise RuntimeError(f"No requested phone endpoints are registered/reachable for SIP NOTIFY: {requested}")
         missing_extensions = sorted(set(requested_extensions) - set(extensions))
+        # The worker targets one phone per request. Avoid layering 32-column
+        # layout over the T85W text browser. Keep mixed registrations, explicit
+        # format overrides, live pages and image delivery on their usual paths.
+        if not image and not api_publish and not visual_owner and not clear_visual_owner and len(extensions) == 1:
+            device = endpoint_info[extensions[0]]
+            contacts = device.get('contacts') or []
+            if (not device.get('override') and len(contacts) == 1
+                    and re.search(r'\bYealink\s+(?:SIP-)?T85W\b', device.get('user_agent') or '', re.I)):
+                xml_payload = build_announcement_xml(message, timeout_seconds, title, native_wrap=True)
         def payload_builder(fmt):
             payload = xml_payload if fmt == 'yealink' else build_phone_xml_for_format(config, fmt, 'announcement', message=message, image=image, title=title, background_color=background_color, background_image=background_image, timeout_seconds=timeout_seconds)
             return payload.replace("Beep='yes'", "Beep='no'") if clear_visual_owner else payload
