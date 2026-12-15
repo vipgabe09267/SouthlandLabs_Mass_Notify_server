@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.2.4-beta (unpublished)
+## 0.2.4-beta
+
+### Phone activation and playback
 
 - Fixed internal panic shortcuts that disconnected before confirmation or missed an early keypress. Authorized callers can press **1** during or after the prompt. Hang up before pressing 1 to cancel.
 - The shortcut releases the calling phone before dispatch so it can receive its own page. A disconnect during the queued acknowledgment leaves one accepted event.
@@ -9,10 +11,13 @@
 - Plain-text phone and desktop alerts now use the incident title. A single automatically detected T85W receives the original paragraph breaks and handles its own line wrapping.
 - Selecting an incident tone now updates the phone audio mode. Older speech templates with a selected opening or closing tone play it with the message. An empty closing tone stays silent.
 - Tones-only templates require a tone. Distinct audio sequences no longer share a recording when their names have a common prefix. Missing segments stop audio submission and produce a delivery error.
+
+### Triggers, incidents and drills
+
 - Triggers show their location, template, phone shortcut and actions. Switching source types replaces the old enrollment. Changing a script path or execution mode requires fresh approval.
 - Fixed CAP messages with multiple paragraphs or long Unicode text that could make trigger history unreadable. A poll processes updates and cancellations before releasing pending work. Idle polls and repeat events skip unchanged history writes.
 - A brief journal lock held by a simultaneous request could interrupt an action sequence or leave a drill result unrecorded. Workers now wait for the lock without repeating an action.
-- Incidents and Drills previews the message and scheduled time. The editor and worker check the length of the final text, including drill labels and reviewed translations.
+- The Incidents and Drills page previews the message and scheduled time. The editor and worker check the length of the final text, including drill labels and reviewed translations.
 - Trigger history and Enterprise Labs drill reports distinguish queued jobs, pending approvals, failed submissions and uncertain outcomes. Editing a drill preserves its deadline to the second and flags missing owners.
 - Fixed CAP export downloads in Enterprise Labs. Editing a draft clears the previous download and signed envelope.
 
