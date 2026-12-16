@@ -24,6 +24,8 @@ MAX_FILE = 16 * 1024 * 1024
 MAX_LARGE_FILE = 64 * 1024 * 1024
 MAX_SOURCE_BYTES = 256 * 1024 * 1024
 MAX_FILES = 25000
+MAX_SCANNED_ENTRIES = 100000
+REPORTS = "incidents/archive/reports.sqlite"
 MAX_ARCHIVES = 5
 FORMAT = 'sls-operational-recovery-v2'
 LEGACY_FORMAT = 'sls-operational-recovery-v1'
@@ -274,10 +276,12 @@ def allowed(name):
 
 
 def source_bound(name):
+    if name == REPORTS:
+        return MAX_SOURCE_BYTES
     return MAX_LARGE_FILE if name in ('sipnotify/sipnotify_events.jsonl', 'control-api-audit.jsonl', 'security-audit.jsonl') else MAX_FILE
 
 
-def record_bytes(row):
+def record_bytes(row, *, sink=None):
     """Decode one bounded evidence record, preserving v1 archive compatibility."""
     base = {'path', 'captured_at', 'bytes', 'sha256', 'base64'}
     if not isinstance(row, dict) or set(row) not in (base, base | {'codec', 'stored_bytes'}):
@@ -293,18 +297,33 @@ def record_bytes(row):
     if len(encoded) != stored or base64.b64encode(encoded).decode('ascii') != row['base64']:
         raise ValueError('invalid base64')
     codec = row.get('codec', 'raw')
+    digest = hashlib.sha256()
+    count = 0
+    parts = []
+    def consume(block):
+        nonlocal count
+        count += len(block)
+        if count > row['bytes']:
+            raise ValueError('invalid decoded size')
+        digest.update(block)
+        if sink is None:
+            parts.append(block)
+        elif sink(block) != len(block):
+            raise RecoveryError('Short write while restoring evidence')
     if codec == 'zlib':
         decoder = zlib.decompressobj()
-        decoded = decoder.decompress(encoded, row['bytes'] + 1)
-        if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        while encoded:
+            consume(decoder.decompress(encoded, min(1024 * 1024, row['bytes'] - count + 1)))
+            encoded = decoder.unconsumed_tail
+        if not decoder.eof or decoder.unused_data:
             raise ValueError('invalid compressed evidence')
     elif codec == 'raw':
-        decoded = encoded
+        consume(encoded)
     else:
         raise ValueError('unsupported evidence codec')
-    if len(decoded) != row['bytes'] or hashlib.sha256(decoded).hexdigest() != row['sha256']:
+    if count != row['bytes'] or digest.hexdigest() != row['sha256']:
         raise ValueError('changed record')
-    return decoded
+    return b''.join(parts)
 
 
 def directory(path):
@@ -329,7 +348,8 @@ def identity(meta):
     return meta.st_dev, meta.st_ino, meta.st_nlink, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
 
 
-def read(path, maximum):
+@contextmanager
+def source_stream(path, maximum):
     parent = descriptor = -1
     try:
         parent = directory(Path(path).parent)
@@ -340,14 +360,38 @@ def read(path, maximum):
             raise RecoveryError('Operational state is linked, special, writable by another account, or oversized: ' + Path(path).name)
         fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         with os.fdopen(descriptor, 'rb', closefd=False) as stream:
-            body = stream.read(maximum + 1)
-        if (len(body) > maximum or identity(meta) != identity(os.fstat(descriptor))
+            yield stream, meta.st_size
+            if stream.tell() != meta.st_size:
+                raise RecoveryError('Operational state changed during capture.')
+        if (identity(meta) != identity(os.fstat(descriptor))
                 or identity(meta) != identity(os.stat(Path(path).name, dir_fd=parent, follow_symlinks=False))):
             raise RecoveryError('Operational state changed during backup; retry after current work settles: ' + Path(path).name)
-        return body
     finally:
         if descriptor >= 0: os.close(descriptor)
         if parent >= 0: os.close(parent)
+
+
+def read(path, maximum):
+    with source_stream(path, maximum) as (stream, size):
+        return stream.read(size + 1)
+
+
+def compressed_reports(path, remaining, output_remaining):
+    # Keep the v2 record format. Read SQLite once under the incident locks,
+    # without allocating a second database-sized buffer in the backup worker.
+    digest = hashlib.sha256()
+    codec = zlib.compressobj(1)
+    encoded = bytearray()
+    with source_stream(path, remaining) as (stream, size):
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+            encoded.extend(codec.compress(block))
+            if len(encoded) * 4 > output_remaining * 3:
+                raise RecoveryError('Compressed incident history exceeds the backup limit. Export history and review retention.')
+        encoded.extend(codec.flush())
+    if len(encoded) > size or len(encoded) * 4 > output_remaining * 3:
+        raise RecoveryError('Incident history exceeds the bounded archive. Export history and review retention.')
+    return size, digest.hexdigest(), encoded
 
 
 def write_new(path, body):
@@ -388,13 +432,16 @@ def inventory(data):
             with os.scandir(parent) as entries:
                 for entry in entries:
                     examined += 1
-                    if examined > MAX_FILES or time.monotonic() > deadline:
+                    if examined > MAX_SCANNED_ENTRIES or time.monotonic() > deadline:
                         raise RecoveryError('Operational inventory exceeds its file/time bound. Review retention and retry; no partial snapshot was accepted.')
                     relative = folder + '/' + entry.name if folder else entry.name
                     if (entry.name == 'initialization.pending' or entry.name.endswith('.initializing')
                             or entry.name in ('.mail-admission-initializing', '.incident-replay-initializing.json')):
                         raise RecoveryError('A journal has unfinished first initialization. Complete its checked recovery before backup; initialization evidence was preserved.')
-                    if allowed(relative): selected.append(relative)
+                    if allowed(relative):
+                        if len(selected) >= MAX_FILES:
+                            raise RecoveryError('Operational backup exceeds its file limit. Review retention before retrying.')
+                        selected.append(relative)
         finally: os.close(parent)
     return sorted(selected)
 
@@ -484,8 +531,10 @@ def snapshot_plan(data, names):
             estimated += 4 * ((meta.st_size + 2) // 3) + 256 + len(name.encode('utf-8')) * 6
         finally:
             os.close(parent)
-    if total > MAX_SOURCE_BYTES or estimated > MAX_ARCHIVE:
-        raise RecoveryError('Operational backup requires about %.1f MiB including encoding, above its bounded workspace. Export retained evidence and review retention before retrying. Nothing was omitted or deleted.' % (estimated / 1048576))
+    # The base64 estimate precedes compression. The writer enforces the
+    # actual encoded limit before each write and removes incomplete output.
+    if total > MAX_SOURCE_BYTES:
+        raise RecoveryError('Operational evidence exceeds its 256 MiB source limit. Export retained evidence and review retention. No data was removed.')
     return {'files': len(names), 'source_bytes': total, 'estimated_archive_bytes': estimated, 'maximum_archive_bytes': MAX_ARCHIVE}
 
 
@@ -510,16 +559,25 @@ def captured_snapshot(data, output):
                     raise RecoveryError('Operational backup write failed. Check available space; source evidence was preserved.')
             append(line({'format': FORMAT, 'started_at': start, 'policy': 'evidence_only_no_replay'}))
             for name in names:
-                raw = compact_enterprise_payload(name, read(Path(data) / name, source_bound(name)), start)
-                if total + len(raw) > MAX_SOURCE_BYTES:
-                    raise RecoveryError('Operational evidence grew beyond its source-byte bound during capture; no partial archive was accepted.')
-                encoded = zlib.compress(raw, 1) if len(raw) > 65536 else raw
-                codec = 'zlib' if len(encoded) < len(raw) else 'raw'
-                if codec == 'raw': encoded = raw
-                append(line({'path': name, 'captured_at': int(time.time()), 'bytes': len(raw),
-                             'sha256': hashlib.sha256(raw).hexdigest(), 'codec': codec, 'stored_bytes': len(encoded),
+                path = Path(data) / name
+                if name == REPORTS and path.lstat().st_size > MAX_FILE:
+                    size, digest, encoded = compressed_reports(path, MAX_SOURCE_BYTES - total, MAX_ARCHIVE - written)
+                    codec = 'zlib'
+                else:
+                    raw = compact_enterprise_payload(name, read(path, min(MAX_FILE if name == REPORTS else source_bound(name), MAX_SOURCE_BYTES - total)), start)
+                    size = len(raw)
+                    digest = hashlib.sha256(raw).hexdigest()
+                    encoded = zlib.compress(raw, 1) if size > 65536 else raw
+                    codec = 'zlib' if len(encoded) < size else 'raw'
+                    if codec == 'raw':
+                        encoded = raw
+                if total + size > MAX_SOURCE_BYTES:
+                    raise RecoveryError('Operational evidence grew beyond its source-byte bound during capture. No partial archive was accepted.')
+                append(line({'path': name, 'captured_at': int(time.time()), 'bytes': size,
+                             'sha256': digest, 'codec': codec, 'stored_bytes': len(encoded),
                              'base64': base64.b64encode(encoded).decode('ascii')}))
-                total += len(raw)
+                total += size
+                del encoded
             append(line({'complete': True, 'files': len(names), 'source_bytes': total, 'finished_at': int(time.time())}))
             stream.flush()
             os.fsync(descriptor)
@@ -571,7 +629,7 @@ def inspect(body):
                     or not header['started_at'] <= row['captured_at'] <= trailer['finished_at']
                     or total + row['bytes'] > MAX_SOURCE_BYTES):
                 raise ValueError('invalid record')
-            decoded = record_bytes(row)
+            decoded = record_bytes(row, sink=len if row['path'] == REPORTS else None)
             if row['path'].startswith('enterprise-floorplans/'):
                 image = Path(row['path']).name
                 if image != 'img_' + row['sha256']:
@@ -586,7 +644,7 @@ def inspect(body):
                         or any(not isinstance(marker[key], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}', marker[key]) for key in ('cluster_id', 'node_id'))
                         or not isinstance(marker['witness_epoch'], str) or not re.fullmatch(r'[a-f0-9]{64}', marker['witness_epoch'])):
                     raise ValueError('invalid cluster replay fence')
-            seen.add(row['path']); total += len(decoded)
+            seen.add(row['path']); total += row['bytes']
         if total != trailer['source_bytes']: raise ValueError('invalid total')
     except (ValueError, TypeError, KeyError, OverflowError, zlib.error) as error:
         raise RecoveryError('Operational evidence failed its format, path, completeness or content checks; no operational files were restored.') from error
@@ -628,7 +686,10 @@ def incident_replay_ids(body):
             # Only this bounded, private backup is opened, read-only. No live
             # database, queues or desktop journal is opened or imported.
             with tempfile.TemporaryDirectory(prefix='sls-incident-replay-') as temporary:
-                path = Path(temporary) / 'archive.sqlite'; path.write_bytes(record_bytes(row)); path.chmod(0o600)
+                path = Path(temporary) / 'archive.sqlite'
+                with path.open('xb') as archive_file:
+                    os.fchmod(archive_file.fileno(), 0o600)
+                    record_bytes(row, sink=archive_file.write)
                 db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.25)
                 try:
                     deadline = time.monotonic() + 2

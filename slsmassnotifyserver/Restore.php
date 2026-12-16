@@ -26,5 +26,12 @@ class Restore extends Base\RestoreBase
 			$this->tmpdir,
 			$this->transactionId
 		);
+		// FreePBX 17 Single::process skips postRestoreHook. Only its two-key
+		// master manifest signifies that no other modules remain to be restored.
+		$master = $this->data['backupInfo'] ?? null;
+		if (is_array($master) && count($master) === 2 && is_array($master['moddata'] ?? null)
+			&& ($master['module']['rawname'] ?? null) === 'slsmassnotifyserver') {
+			$this->FreePBX->Slsmassnotifyserver->postRestoreHook($this->transactionId);
+		}
 	}
 }

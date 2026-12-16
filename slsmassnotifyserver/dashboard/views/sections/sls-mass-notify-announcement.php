@@ -39,7 +39,7 @@ foreach ($desktopClients as $desktopClient) {
 #dashboard-sls-mass-notify-announcement .sls-destination-panel { max-width: 100%; min-width: 0; box-sizing: border-box; }
 #dashboard-sls-mass-notify-announcement .sls-widget-intro {
 	margin: 0 0 10px;
-	color: #777;
+	color: #595f65;
 	font-size: inherit;
 }
 #dashboard-sls-mass-notify-announcement .sls-step-card {
@@ -72,7 +72,7 @@ foreach ($desktopClients as $desktopClient) {
 }
 #dashboard-sls-mass-notify-announcement .sls-step-subtitle {
 	margin: -4px 0 10px 31px;
-	color: #777;
+	color: #595f65;
 	font-size: 12px;
 }
 #dashboard-sls-mass-notify-announcement .sls-groups-toolbar {
@@ -162,7 +162,7 @@ foreach ($desktopClients as $desktopClient) {
 	font-weight: 700;
 }
 #dashboard-sls-mass-notify-announcement .sls-destination-chevron {
-	color: #777;
+	color: #595f65;
 	transition: transform .16s ease;
 }
 #dashboard-sls-mass-notify-announcement .sls-destination-panel[open] .sls-destination-chevron { transform: rotate(180deg); }
@@ -198,8 +198,8 @@ foreach ($desktopClients as $desktopClient) {
 #dashboard-sls-mass-notify-announcement .sls-status-success { color: #166534; background: #f0fdf4; border-color: #bbf7d0; }
 #dashboard-sls-mass-notify-announcement .sls-status-warning,
 #dashboard-sls-mass-notify-announcement .sls-status-danger { color: #92400e; background: #fffbeb; border-color: #fde68a; }
-#dashboard-sls-mass-notify-announcement .sls-announcement-cooldown { margin: 0; font-size: 12px; color: #777; }
-#dashboard-sls-mass-notify-announcement .sls-delivery-details { margin-top: 9px; font-size: 12px; color: #777; }
+#dashboard-sls-mass-notify-announcement .sls-announcement-cooldown { margin: 0; font-size: 12px; color: #595f65; }
+#dashboard-sls-mass-notify-announcement .sls-delivery-details { margin-top: 9px; font-size: 12px; color: #595f65; }
 #dashboard-sls-mass-notify-announcement .sls-delivery-details summary { cursor: pointer; padding: 4px 0; }
 #dashboard-sls-mass-notify-announcement .sls-delivery-details ul { max-height: 180px; overflow-y: auto; padding-left: 20px; margin: 8px 0; }
 #dashboard-sls-mass-notify-announcement .sls-delivery-details li { padding: 3px 0; overflow-wrap: anywhere; }
@@ -236,7 +236,7 @@ foreach ($desktopClients as $desktopClient) {
 	display: block;
 	margin-top: 3px;
 	text-align: right;
-	color: #777;
+	color: #595f65;
 	font-size: 11px;
 }
 #dashboard-sls-mass-notify-announcement .sls-target-list {

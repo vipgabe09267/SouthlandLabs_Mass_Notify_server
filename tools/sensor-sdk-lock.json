@@ -36,6 +36,17 @@
       "id": "FlashStorage@1.0.0",
       "name": "FlashStorage",
       "version": "1.0.0"
+    },
+    {
+      "artifact": {
+        "archive": "ArduinoECCX08-1.4.1.zip",
+        "sha256": "c1f9067fd0ef154534fc15471db7787753f9f87d6ff24e574a90ce66d41b03a8",
+        "size": 48012,
+        "url": "https://downloads.arduino.cc/libraries/github.com/arduino-libraries/ArduinoECCX08-1.4.1.zip"
+      },
+      "id": "ArduinoECCX08@1.4.1",
+      "name": "ArduinoECCX08",
+      "version": "1.4.1"
     }
   ],
   "platforms": [

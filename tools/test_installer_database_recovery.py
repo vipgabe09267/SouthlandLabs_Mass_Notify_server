@@ -136,8 +136,9 @@ class DatabaseRecoveryTests(unittest.TestCase):
   self.assertEqual(next(x for x in restored['modules'] if x['modulename']=='slsmassnotifyserver')['version'],'old')
   expected=self.original['recordings']+[row for row in current['recordings'] if row['id']=='10']
   self.assertEqual(sorted(restored['recordings'],key=lambda r:int(r['id'])),sorted(expected,key=lambda r:int(r['id'])))
-  self.assertEqual(restored['backup']['modules_job1'],{'core':True,'new-module':True})
-  self.assertEqual(restored['backup']['modules_job2']['slsmassnotifyserver'],'0')
+  self.assertEqual(snapshot['backup_enrollment'],[])
+  self.assertEqual(restored['backup']['modules_job1'],{'core':True,'new-module':True,'slsmassnotifyserver':True})
+  self.assertTrue(restored['backup']['modules_job2']['slsmassnotifyserver'])
   self.assertTrue(restored['backup']['modules_new-job']['slsmassnotifyserver'])
   self.assertEqual(restored['receipts'],['keep-new-receipt','receipt-during-install'])
  def test_independent_existing_recording_edit_refuses_transaction(self):
@@ -179,6 +180,45 @@ class DatabaseRecoveryTests(unittest.TestCase):
   after=json.loads(self.state.read_text());self.assertEqual(after['manager'],before['manager'])
   self.assertEqual(after['receipts'],current['receipts'])
   self.assertEqual(after['manager_written_files'],['manager_additional.conf'])
+
+ def test_fresh_rollback_refreshes_native_hooks_in_a_new_process(self):
+  module = self.root/'modules/slsmassnotifyserver'
+  assets = self.root/'assets'
+  assets.mkdir()
+  link = assets/'slsmassnotifyserver'
+  link.symlink_to(module/'assets')
+  self.harness.write_text('''<?php
+class FreePBX {
+ static function Create(){return (object)["Modulelist"=>new self,"Hooks"=>new self,"Modules"=>new self];}
+ function invalidate(){file_put_contents(getenv("TRACE"),getmypid());}
+ function getActiveModules($cache){return ["core"=>[]];}
+ function updateBMOHooks(){
+  if ((int)file_get_contents(getenv("TRACE")) === getmypid()) {throw new Exception("stale process");}
+  file_put_contents(getenv("TRACE"), "refreshed");
+  return [getenv("STALE") ? "Slsmassnotifyserver" : "core"=>["unrelated"]];
+ }
+}
+''')
+  caller=self.root/'installer.sh'
+  caller.write_text(SOURCE.replace('/etc/freepbx.conf',str(self.harness)).replace('/var/www/html/admin/',str(self.root)+'/'))
+  def refresh(present=False,stale=False):
+   marker=self.root/'module-registration.json'
+   marker.write_text(json.dumps({'row':None,'asset_present':present}))
+   return subprocess.run(['bash','-c','''source "$1"
+RECOVERY_DIR="$2"; LOG_FILE="$2/restore.log"
+php() { /usr/bin/php "$@"; }
+refresh_fresh_module_hooks
+''','fixture',str(caller),str(self.root)],env={**os.environ,'TRACE':str(self.root/'trace'),'STALE':str(int(stale))},capture_output=True,timeout=10)
+  self.assertEqual(refresh(True).returncode,0)
+  self.assertTrue(link.is_symlink())
+  self.assertEqual(refresh().returncode,0)
+  self.assertEqual((self.root/'trace').read_text(),'refreshed')
+  self.assertFalse(link.is_symlink())
+  self.assertEqual(refresh().returncode,0)
+  self.assertNotEqual(refresh(stale=True).returncode,0)
+  link.symlink_to(self.root/'other')
+  self.assertNotEqual(refresh().returncode,0)
+  self.assertTrue(link.is_symlink())
 
  def test_empty_backup_enrollment_still_refreshes_the_restored_dashboard_hooks(self):
   before=json.loads(self.state.read_text());before['backup']['backupList']={};self.state.write_text(json.dumps(before))

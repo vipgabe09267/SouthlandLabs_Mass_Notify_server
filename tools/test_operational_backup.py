@@ -160,7 +160,12 @@ class OperationalBackupTests(unittest.TestCase):
             path=self.data/('xweather-lightning-state-'+str(index)+'.json')
             with path.open('wb') as stream:stream.truncate(12*1024*1024)
             path.chmod(0o600)
-        with self.assertRaisesRegex(backup.RecoveryError,'including encoding'):
+        backup.snapshot(self.data, self.file)
+        body, report = backup.verified(self.file)
+        self.assertLess(len(body), 2*1024*1024)
+        self.assertGreater(report['source_bytes'], 108*1024*1024)
+        self.file.unlink()
+        with mock.patch.object(backup, 'MAX_SOURCE_BYTES', 100*1024*1024), self.assertRaisesRegex(backup.RecoveryError, 'source limit'):
             backup.snapshot(self.data,self.file)
         self.assertFalse(self.file.exists())
 
@@ -283,6 +288,30 @@ class OperationalBackupTests(unittest.TestCase):
         with self.assertRaises(backup.RecoveryError): backup.snapshot(self.data, self.file)
         self.assertFalse(self.file.exists())
         self.assertEqual(victim.read_bytes(), b'unrelated private bytes')
+
+    def test_large_compressible_archive_fits_with_lock_files_and_retains_identities(self):
+        folder = self.data/'incidents/archive'
+        folder.mkdir(mode=0o700)
+        for path in (self.data/'incidents/.archive-required', folder/'initialized'):
+            path.write_bytes(b'SLS_INCIDENT_ARCHIVE_V1\n')
+            path.chmod(0o600)
+        for path in (self.data/'incidents/admission.lock', folder/'storage.lock'):
+            path.touch(mode=0o600)
+        path = folder/'reports.sqlite'
+        identity = 'inc_'+'f'*32
+        with sqlite3.connect(path) as db:
+            db.execute('PRAGMA user_version=1')
+            db.execute('CREATE TABLE reports (id TEXT PRIMARY KEY, payload BLOB)')
+            db.execute('INSERT INTO reports VALUES (?,zeroblob(?))', (identity, 97*1024*1024))
+        db.close()
+        path.chmod(0o600)
+        with mock.patch.object(backup, 'MAX_FILES', len(self.records)+3):
+            backup.snapshot(self.data, self.file)
+            body, report = backup.verified(self.file)
+        self.assertGreater(report['source_bytes'], 97*1024*1024)
+        self.assertIn(identity, backup.incident_replay_ids(body))
+        self.assertLess(len(body), 2*1024*1024)
+        self.assertTrue(path.exists())
 
     def test_incident_archive_capture_uses_permanent_locks_and_preserves_evidence(self):
         folder=self.data/'incidents/archive';folder.mkdir(mode=0o700)

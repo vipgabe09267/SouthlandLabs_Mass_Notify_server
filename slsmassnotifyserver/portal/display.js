@@ -71,7 +71,63 @@ if (typeof document !== 'undefined') (() => {
     let serverBase = Date.now(), monotonicBase = performance.now();
     const now = () => serverBase + performance.now() - monotonicBase;
     const dispose = value => { value.controller?.abort(); if(value.imageUrl) URL.revokeObjectURL(value.imageUrl); value.card.remove(); };
-    const clearAlerts = () => { for(const value of active.values())dispose(value); active.clear(); alerts.replaceChildren(); };
+    // The API records software receipt. Keep unexpired overflow available to the viewer.
+    const live = new Map(), pageSize = 10, maxCards = 1000;
+    let page = 0, evictedUntil = 0, changedAt = 0, paused = false;
+    const controls = document.createElement('div'), summary = document.createElement('span');
+    controls.className = 'portal-actions'; controls.hidden = true;
+    const button = (text, fn) => {
+        const el = document.createElement('button');
+        el.type = 'button'; el.textContent = text; el.addEventListener('click', fn);
+        controls.append(el); return el;
+    };
+    const advance = step => { page = (page + step + pageCount()) % pageCount(); changedAt = performance.now(); render(); };
+    const pageCount = () => Math.max(1, Math.ceil(live.size / pageSize));
+    const prior = button('Previous group', () => advance(-1));
+    const next = button('Next group', () => advance(1));
+    const rotate = button('Pause rotation', () => {
+        paused = !paused; changedAt = performance.now();
+        rotate.textContent = paused ? 'Resume rotation' : 'Pause rotation';
+    });
+    summary.setAttribute('role','status'); controls.prepend(summary); alerts.before(controls);
+    function render() {
+        const pages = pageCount();
+        if (page >= pages) page = 0;
+        if (pages === 1) { paused = false; rotate.textContent = 'Pause rotation'; }
+        const overflow = evictedUntil > now();
+        controls.hidden = pages === 1 && !overflow;
+        prior.hidden = next.hidden = rotate.hidden = pages === 1;
+        const label = live.size + ' current announcements · group ' + (page + 1) + ' of ' + pages
+            + (overflow ? ' · Display capacity reached. Some older announcements are unavailable.' : '');
+        if (!controls.hidden && summary.textContent !== label) summary.textContent = label;
+        const rows = [...live.values()].reverse().slice(page * pageSize, (page + 1) * pageSize);
+        const keep = new Set(rows.map(e => e.id));
+        for (const [id, value] of active) {
+            if (!keep.has(id)) { dispose(value); active.delete(id); }
+        }
+        let before = null;
+        for (const event of rows.reverse()) {
+            if (!active.has(event.id)) draw(event);
+            const card = active.get(event.id)?.card;
+            if (card && card.nextSibling !== before) alerts.insertBefore(card, before);
+            if (card) before = card;
+        }
+    }
+    function refresh() {
+        let dirty = false;
+        for (const [id, event] of live) {
+            if (event.expires <= now()) { live.delete(id); dirty = true; }
+        }
+        if (evictedUntil && evictedUntil <= now()) { evictedUntil = 0; dirty = true; }
+        if (live.size > pageSize && !paused && performance.now() - changedAt >= Math.min(8000, 300000 / pageCount())) advance(1);
+        else if (dirty) render();
+    }
+    const clearAlerts = () => {
+        for (const value of active.values()) dispose(value);
+        live.clear(); active.clear(); alerts.replaceChildren(); controls.hidden = true;
+        evictedUntil = page = changedAt = 0; paused = false;
+        rotate.textContent = 'Pause rotation'; summary.textContent = '';
+    };
     const cancelRequests = () => { for (const controller of requests) controller.abort(); requests.clear(); };
     function stop(message = 'Disconnected') {
         authorization = ''; generation++; cancelRequests(); clearTimeout(timer); feed = new SlsDisplayFeed(); receipts.clear(); clearAlerts();
@@ -132,14 +188,22 @@ if (typeof document !== 'undefined') (() => {
         }catch(_){value.controller?.abort(); /* Plain text remains visible when an image cannot be loaded. */}
         finally{clearTimeout(timer);}
     }
-    function show(event) {
+    function draw(event) {
         if (active.has(event.id) || event.expires <= now()) return;
         const card = document.createElement('article'), heading = document.createElement('h2'), body = document.createElement('p'), meta = document.createElement('p');
         heading.textContent = (event.isTest ? 'TEST · ' : '') + event.title;
         body.textContent = event.message; meta.className = 'display-meta'; meta.textContent = 'Expires ' + new Date(event.expires).toLocaleTimeString();
         card.append(heading, body, meta); alerts.prepend(card); const value={card, expires:event.expires};active.set(event.id,value);
         if(event.image)loadImage(event,value,generation);
-        while (active.size > 10) { const [id, value] = active.entries().next().value; dispose(value); active.delete(id); }
+    }
+    function show(event) {
+        if (live.has(event.id) || event.expires <= now()) return;
+        if (live.size >= maxCards) {
+            const [id, removed] = live.entries().next().value;
+            evictedUntil = Math.max(evictedUntil, removed.expires); live.delete(id);
+        }
+        live.set(event.id, event);
+        if (receipts.size >= maxCards) receipts.delete(receipts.keys().next().value);
         receipts.set(event.id, {expires: event.expires, attempts: 0, next: 0});
     }
     async function receiptBatch(current) {
@@ -170,7 +234,14 @@ if (typeof document !== 'undefined') (() => {
                 serverBase = response.serverTime; monotonicBase = performance.now(); return response;
             });
             if (current !== generation) return;
-            events.forEach(show); status.textContent = 'Connected · listening for new announcements';
+            if (events.length) {
+                const wasSingle = live.size <= pageSize;
+                events.forEach(show);
+                // Continuing arrivals must not restart the rotation clock.
+                if (wasSingle) { page = 0; changedAt = performance.now(); }
+                render();
+            }
+            status.textContent = 'Connected · listening for new announcements';
             await receiptBatch(current);
         } catch (error) {
             if (current === generation && authorization) { clearAlerts(); status.textContent = 'Reconnecting · missed announcements will be skipped. ' + error.message; }
@@ -187,6 +258,6 @@ if (typeof document !== 'undefined') (() => {
     disconnect.addEventListener('click', () => stop());
     fullscreen.addEventListener('click', () => root.requestFullscreen?.().catch(() => { status.textContent = 'Full screen was not permitted by this browser.'; }));
     document.addEventListener('visibilitychange', () => { generation++; cancelRequests(); clearTimeout(timer); feed = new SlsDisplayFeed(); clearAlerts(); if (!document.hidden && authorization) tick(generation); });
-    setInterval(() => { for (const [id, event] of active) if (event.expires <= now()) { dispose(event); active.delete(id); } }, 500);
+    setInterval(refresh, 500);
     window.addEventListener('pagehide', () => stop());
 })();

@@ -36,7 +36,7 @@ if (($_GET['sls_installer_runtime'] ?? '') === '1'
     header('Cache-Control: no-store');
     header('X-Content-Type-Options: nosniff');
     echo json_encode(['probe' => 'sls_served_php_v1', 'ok' => !$missing, 'missing' => $missing,
-        'module_version'=>'0.2.4-beta',
+        'module_version'=>'0.2.5-beta',
         'php_version'=>PHP_VERSION, 'php_sapi'=>PHP_SAPI, 'runtime_account_ok'=>$runtimeAccountOk,
         'extensions'=>$extensions, 'functions'=>$functions]);
     exit;
@@ -864,7 +864,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     if ($resource === 'recordings') {
         require_permission('config', 'get_recordings', true);
         $search=$_GET['query']??''; $offset=$_GET['offset']??'0'; $limit=$_GET['limit']??'100';
-        if (!is_string($search)||strlen($search)>200||!is_string($offset)||!preg_match('/^[0-9]{1,4}$/D',$offset)||!is_string($limit)||!preg_match('/^[0-9]{1,3}$/D',$limit)) {
+        if (!is_string($search)||strlen($search)>800||!is_string($offset)||!preg_match('/^[0-9]{1,4}$/D',$offset)||!is_string($limit)||!preg_match('/^[0-9]{1,3}$/D',$limit)) {
             respond(400,['ok'=>false,'error'=>'invalid_recording_pagination']);
         }
         try { $page=freepbx_module()->getSystemRecordingCatalogue($search,(int)$offset,(int)$limit); }

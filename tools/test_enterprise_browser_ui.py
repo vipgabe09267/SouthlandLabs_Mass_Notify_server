@@ -1094,20 +1094,22 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             speaker.get_by_label('Brand',exact=True).select_option('axis')
             speaker=page.locator('#sls-integration-speakers .sls-integration-row').last
             self.assertTrue(speaker.evaluate('(n)=>n.open'),'Changing a brand collapsed the editor')
-            model=speaker.get_by_label('Speaker model',exact=False)
+            model=speaker.get_by_role('combobox',name='Speaker model',exact=True)
             self.assertEqual(model.evaluate('(n)=>n.tagName'),'SELECT')
             self.assertIn('C1410 Mk II',model.locator('option').all_text_contents())
             tip = speaker.locator('.sls-field-help').first
+            self.assertEqual(speaker.get_by_role('button', name='Help for Speaker model', exact=True).count(), 1)
+            self.assertEqual(speaker.locator(':scope > summary button').count(), 0)
             tip.hover()
             self.assertEqual(page.locator('#sls-labs-field-tooltip').inner_text(), tip.get_attribute('data-help'))
             page.locator('[data-provider-kind="radios"] > summary').click()
             page.locator('[data-add="radio"]').click()
             radio=page.locator('#sls-integration-radios .sls-integration-row').last
-            choices=radio.get_by_label('Gateway model / SIP profile',exact=False)
+            choices=radio.get_by_role('combobox',name='Gateway model / SIP profile',exact=True)
             self.assertEqual(choices.evaluate('(n)=>n.tagName'),'SELECT')
             self.assertIn('Omnitronics IPR110+',choices.locator('option').all_text_contents())
-            radio.get_by_role('button',name='Remove',exact=True).click()
-            page.locator('#sls-integration-speakers .sls-integration-row').last.get_by_role('button',name='Remove',exact=True).click()
+            radio.get_by_role('button',name='Remove New radio gateway',exact=True).click()
+            page.locator('#sls-integration-speakers .sls-integration-row').last.get_by_role('button',name='Remove Fixture speaker',exact=True).click()
             for provider in ['zoom','google_meet','webex']:
                 account=page.locator('.sls-meeting-account').filter(has=page.locator('[data-meeting-account-status="'+provider+'"]'))
                 account.locator(':scope > summary').click()
@@ -1814,6 +1816,52 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             self.assertEqual(actions.read_bytes() if actions.exists() else b'',action_before,'Cancelled door action reached the server')
         finally:
             page.close();path.write_bytes(before)
+
+    def test_browser_display_rotates_overflow_and_clears_on_disconnect(self):
+        import datetime, email.utils
+        page = self.context.new_page()
+        original = (self.root/'settings.json').read_bytes()
+        received = set()
+        polls = 0
+        def route(request):
+            nonlocal polls
+            if '/ack' in request.request.url:
+                event_id = request.request.post_data_json['event_id']
+                received.add(event_id)
+                result = {'ok': True, 'event_id': event_id}
+            else:
+                polls += 1
+                created = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                events = [dict(id=f'card-{i}', title=f'Card {i}', message='Synthetic', is_test=True,
+                               created_at=created, display_timeout_seconds=90) for i in range(25)] if polls == 2 else []
+                result = dict(ok=True, events=events, last_event_id='baseline' if polls == 1 else 'card-24',
+                              has_more=False, cursor_gap=False)
+            request.fulfill(status=200, content_type='application/json', headers={'Date':email.utils.formatdate(usegmt=True)}, body=json.dumps(result))
+        try:
+            self.fixture.write_settings({**self.fixture.original,'enterprise_labs':{'enabled':True},'enterprise_integrations':{'enabled':'1','browser_display':{'enabled':'1'}}})
+            page.route('**/api/sipnotify/**',route)
+            page.goto(self.browser_url+'/mass-notify/display.php')
+            page.bring_to_front()
+            page.locator('[name=username]').fill('fixture')
+            page.locator('[name=password]').fill('fixture-password')
+            page.get_by_role('button',name='Connect display',exact=True).click()
+            page.get_by_role('button',name='Pause rotation').click(timeout=12000)
+            seen = set()
+            cards = page.locator('#display-alerts article h2')
+            for size in (10,10,5):
+                self.assertEqual(cards.count(), size)
+                seen.update(cards.all_text_contents())
+                page.get_by_role('button',name='Next group').click()
+            self.assertEqual(seen, {f'TEST · Card {i}' for i in range(25)})
+            page.get_by_role('button',name='Resume rotation').click()
+            page.get_by_text('TEST · Card 14', exact=True).wait_for(state='visible', timeout=12000)
+            self.assertEqual(len(received), 25)
+            page.get_by_role('button',name='Disconnect',exact=True).click()
+            self.assertEqual(cards.count(),0)
+            self.assertEqual(page.get_by_role('button',name='Next group').count(),0)
+        finally:
+            (self.root/'settings.json').write_bytes(original)
+            page.close()
 
     def test_browser_display_images_keep_credentials_on_exact_origin_and_route(self):
         page=self.context.new_page()

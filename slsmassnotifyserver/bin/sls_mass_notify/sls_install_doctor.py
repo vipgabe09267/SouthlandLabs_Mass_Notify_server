@@ -68,7 +68,7 @@ JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
 PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
-PROBE_DIGEST = '32b2631ad4cad46a3bf4fb3e7a4d64690040348583e754bad79466274257a295'
+PROBE_DIGEST = '5c23b3490b4146b690ef46e5911314d84328a576e47978e90e08b9b1f3b244d9'
 ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
                   'apache_no_qualified_route','apache_rewrite_unqualified'}
 
@@ -441,7 +441,10 @@ def installation_state():
         else:failure['superseded_by_commit']=False
     except FileNotFoundError:pass
     except (OSError,ValueError,TypeError,KeyError):failure={'unavailable':True}
-    return {'ok':not unfinished and not unsafe,'unfinished':unfinished,'unsafe_evidence':unsafe,'root_required':root_required,'latest_transaction':latest,'last_failure':failure}
+    repair = None
+    if os.path.lexists(DATA / 'freepbx-restore-pending.json'):
+        repair = 'queued' if os.path.lexists(DATA / 'repair.request') else 'pending'
+    return {'ok':not unfinished and not unsafe and not repair,'restore_repair':repair,'unfinished':unfinished,'unsafe_evidence':unsafe,'root_required':root_required,'latest_transaction':latest,'last_failure':failure}
 
 
 def module_version(path, rawname):
@@ -555,11 +558,17 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick', public_host=
     add('release_trust',release_identity.get('ok') is True,release_identity,trust_remedy,
         'warning' if release_identity.get('root_required') else 'error')
     state=installation_state()
-    add('unfinished_installation',state['ok'],{key:state[key] for key in ('unfinished','unsafe_evidence','latest_transaction','last_failure')},
+    installation_ok = state['ok'] or (bool(state.get('restore_repair')) and not state['unfinished'] and not state['unsafe_evidence'])
+    add('unfinished_installation',installation_ok,{key:state[key] for key in ('unfinished','unsafe_evidence','latest_transaction','last_failure')},
         'Preserve the transaction directory. Run the publisher-authenticated installer with --recover and that exact directory before a new upgrade.')
     if state['root_required']:
         checks[-1].update(ok=False,severity='warning',observed='Protected recovery evidence requires root inspection',
             remedy='Run sudo slsconsole doctor --json. The web process is not granted access to root recovery snapshots.')
+    if state.get('restore_repair'):
+        add('native_restore_incomplete', False, state['restore_repair'],
+            'Wait for the queued integration repair. Recheck after maintenance finishes.'
+            if state['restore_repair']=='queued' else
+            'After FreePBX restore finishes, run Repair Installation and check SLL Doctor again. Keep the recovery evidence.')
     resource=observations['resource']
     add('resource_capacity',resource.get('ok') is True,resource,
         'Reduce the requested workload or provide the reported CPU/RAM/filesystem headroom. Restore a missing/unsafe protected helper through the authenticated installer; no web-owned helper is executed.',

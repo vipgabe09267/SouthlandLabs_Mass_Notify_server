@@ -532,6 +532,22 @@ echo json_encode([$available->invoke($site), $site->getInstallationProfile()['su
         result = subprocess.check_output(['php', '-r', php, str(MODULE / 'Slsmassnotifyserver.class.php')])
         self.assertEqual(json.loads(result), [False, False])
 
+    def test_verified_auth_type_finishes_explicitly(self):
+        from pathlib import Path
+        # A successful FreePBX bootstrap can leave a nonzero implicit CLI exit.
+        text = (Path(__file__).resolve().parents[1] / 'tools/install_release.sh').read_text()
+        probe, = [line.split("php -r '", 1)[1].split("'", 1)[0] for line in text.splitlines() if 'if ! auth_mode=' in line]
+        self.assertIn('require "/etc/freepbx.conf";', probe)
+        fixture = 'class FreePBX { static function Config(){return new self;} function get($key){return $key==="AUTHTYPE"?$GLOBALS["argv"][1]:"";}}'
+        body = probe.replace('require "/etc/freepbx.conf";', fixture) + ' exit(151);'
+        for value in ('database', 'usermanager', 'webserver', 'none', ''):
+            r = subprocess.run(['php', '-r', body, '--', value], text=True, capture_output=True)
+            if value in ('database', 'usermanager'):
+                self.assertEqual((r.returncode, r.stdout), (0, 'sll-auth-' + value))
+            else:
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(r.stdout, '')
+
     def test_upgrade_retains_mode_and_requires_an_explicitly_qualified_native_pair(self):
         harness = r'''
 source "$1"

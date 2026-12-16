@@ -177,13 +177,13 @@ if [ -n "${SLS_MASS_NOTIFY_MODULE:-}" ] \
     "SLS_MASS_NOTIFY_MODULE is fixed to the FreePBX raw module name '$MODULE'; refusing an alternate value." >&2
   exit 2
 fi
-INSTALLER_RELEASE_VERSION="0.2.4-beta"
+INSTALLER_RELEASE_VERSION="0.2.5-beta"
 TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz}"
 URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="d861bfe991b939ba3a1c039b29b18a304636af93e001c5acc0951db3261feccd"
+EXPECTED_TGZ_SHA256="ac7fd4f6cf54da882bb8df924166def2d2372b722c2fdc7075cc77a9af026e31"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -2543,7 +2543,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '32b2631ad4cad46a3bf4fb3e7a4d64690040348583e754bad79466274257a295'):
+                        or hashlib.sha256(source).hexdigest() != '5c23b3490b4146b690ef46e5911314d84328a576e47978e90e08b9b1f3b244d9'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -2961,18 +2961,10 @@ $recordings = [];
 $exists = \FreePBX::Database()->prepare("SHOW TABLES LIKE ?"); $exists->execute(["recordings"]);
 $lookup = $exists->fetchColumn() !== false ? \FreePBX::Database()->prepare("SELECT * FROM recordings WHERE filename = ? ORDER BY id") : null;
 foreach ($filenames as $filename) { $recordings[$filename] = []; if ($lookup) { $lookup->execute([$filename]); $recordings[$filename] = $lookup->fetchAll(\PDO::FETCH_ASSOC); } if (count($recordings[$filename]) > 100) { throw new \RuntimeException("Too many rows use a reserved SLL recording name"); } }
-$backupStatus = \FreePBX::Database()->prepare("SELECT enabled FROM modules WHERE modulename = ?"); $backupStatus->execute(["backup"]);
-$backup = $backupStatus->fetchColumn() ? \FreePBX::Create()->Backup : null;
+// Current installs never edit job selections. Keep the field for historical rollback.
 $enrollment = [];
-$enabled = static function ($value) { return in_array(strtolower(trim((string)$value)), ["1", "true", "yes", "on"], true); };
-foreach (array_keys($backup ? (array)$backup->getAll("backupList") : []) as $job) {
-    $job = (string)$job;
-    if ($job === "" || strlen($job) > 128 || preg_match("/[\x00-\x1f\x7f]/", $job)) { continue; }
-    $selected = (array)$backup->getAll("modules_" . $job);
-    if (!array_filter($selected, $enabled) || $enabled($selected["slsmassnotifyserver"] ?? false)) { continue; }
-    $enrollment[] = ["job" => $job, "present" => array_key_exists("slsmassnotifyserver", $selected), "value" => $selected["slsmassnotifyserver"] ?? null];
-}
-$encoded = json_encode(["schema" => 3, "row" => $row ?: null, "recordings" => $recordings, "backup_enrollment" => $enrollment,
+$asset = "/var/www/html/admin/assets/slsmassnotifyserver";
+$encoded = json_encode(["schema" => 3, "row" => $row ?: null, "asset_present" => is_link($asset) || file_exists($asset), "recordings" => $recordings, "backup_enrollment" => $enrollment,
     "ami_names" => $amiNames, "ami_rows" => $amiRows, "ami_table_present" => $amiTablePresent], JSON_THROW_ON_ERROR);
 if (strlen($encoded) > 1044480) { throw new \RuntimeException("Scoped installation recovery metadata exceeds its bounded private snapshot; no integration was changed"); }
 echo $encoded;
@@ -3341,6 +3333,46 @@ exit(0);
 ' < <(registration_recovery_input) >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
 }
 
+# The module list can outlive the removed module. Rebuild native hooks in a
+# new PHP process after invalidation so in-process caches are empty too.
+refresh_fresh_module_hooks() {
+  php -r '
+$failed = true;
+register_shutdown_function(static function () use (&$failed) { if ($failed) { exit(1); } });
+require "/etc/freepbx.conf";
+\FreePBX::Create()->Modulelist->invalidate();
+$failed = false;
+exit(0);
+' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return 1
+  php -r '
+$failed = true;
+register_shutdown_function(static function () use (&$failed) { if ($failed) { exit(1); } });
+require "/etc/freepbx.conf";
+$prior = json_decode(stream_get_contents(STDIN, 1048577), true, 32, JSON_THROW_ON_ERROR);
+$module = "/var/www/html/admin/modules/slsmassnotifyserver";
+$asset = "/var/www/html/admin/assets/slsmassnotifyserver";
+$pbx = \FreePBX::Create();
+$enabled = $pbx->Modules->getActiveModules(false);
+if (!is_array($enabled) || !$enabled || isset($enabled["slsmassnotifyserver"]) ||
+    !array_key_exists("row", $prior) || $prior["row"] !== null || file_exists($module) || is_link($module)) {
+    throw new RuntimeException("Fresh installation removal is incomplete");
+}
+$hooks = $pbx->Hooks->updateBMOHooks();
+if (!is_array($hooks) || !$hooks || stripos(json_encode($hooks, JSON_THROW_ON_ERROR), "slsmassnotifyserver") !== false) {
+    throw new RuntimeException("FreePBX module hooks still need recovery");
+}
+// Only remove the new exact dangling module link.
+if (($prior["asset_present"] ?? true) === false && (is_link($asset) || file_exists($asset))) {
+    if (realpath(dirname($asset)) !== dirname($asset) || !is_link($asset) || file_exists($asset)
+        || readlink($asset) !== $module . "/assets" || !unlink($asset)) {
+        throw new RuntimeException("Review the unexpected SLL asset entry");
+    }
+}
+$failed = false;
+exit(0);
+' <"$RECOVERY_DIR/module-registration.json" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+}
+
 restore_previous_module_tree() {
   /usr/bin/python3 -I "${RECOVERY_PROGRAM_DIR:-$INSTALL_BOOTSTRAP_DIR}/sls_upgrade_trust.py" \
     --workspace "$UPGRADE_TRUST_DIR" --restore-previous-module \
@@ -3398,7 +3430,11 @@ rollback_module_install() {
   /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" "${restore_options[@]}" restore >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
     || rollback_failure "the static integration snapshot could not be fully restored"
   [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during static recovery'; return 1; }
-  restore_module_registration || rollback_failure "the original module/AMI registration and Dashboard hook index could not be restored"
+  if ! restore_module_registration; then
+    rollback_failure "the original module/AMI registration and Dashboard hook index could not be restored"
+  elif [ "$HAD_EXISTING_MODULE" -eq 0 ] && [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    refresh_fresh_module_hooks || rollback_failure "the FreePBX module list, hook index or asset link needs recovery"
+  fi
   [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during native registration recovery'; return 1; }
   asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || rollback_failure "restored Asterisk manager configuration did not reload"
   asterisk -rx "dialplan reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || rollback_failure "restored Asterisk dialplan did not reload"
@@ -10660,7 +10696,7 @@ choose_admin_ui() {
   if [[ "$choice" = dedicated || "$choice" = both ]]; then
     if [ -e /var/www/html/sll-admin ] || [ -L /var/www/html/sll-admin ]; then log 'An existing site owns /var/www/html/sll-admin. Resolve that path before selecting dedicated administration.'; return 1; fi
     local auth_mode
-    if ! auth_mode="$(php -r '$bootstrap_settings=["freepbx_auth"=>false,"skip_astman"=>true]; require "/etc/freepbx.conf"; $mode=strtolower((string)\FreePBX::Config()->get("AUTHTYPE")); if (in_array($mode,["database","usermanager"],true)) { echo "sll-auth-".$mode; }')" \
+    if ! auth_mode="$(php -r '$bootstrap_settings=["freepbx_auth"=>false,"skip_astman"=>true]; require "/etc/freepbx.conf"; $mode=strtolower((string)\FreePBX::Config()->get("AUTHTYPE")); if (in_array($mode,["database","usermanager"],true)) { echo "sll-auth-".$mode; exit(0); } exit(1);')" \
       || [[ "$auth_mode" != sll-auth-database && "$auth_mode" != sll-auth-usermanager ]]; then
       log 'Dedicated administration requires native database or User Manager authentication. Review Authentication Type in FreePBX Advanced Settings.'; return 1
     fi
@@ -12184,11 +12220,14 @@ if (!is_array($available) || !isset($available["slsmassnotifyserver"])) {
 $health = $freepbx->Slsmassnotifyserver->getFreePbxBackupHealth();
 $jobs = $health["jobs"] ?? null;
 $enrolled = $health["enrolled"] ?? null;
-if (!is_int($jobs) || $jobs < 0 || $jobs !== $enrolled || ($health["state"] ?? "") !== "ok") {
+if (!is_int($jobs) || $jobs < 0 || !is_int($enrolled) || $enrolled < 0 || $enrolled > $jobs
+    || !(($health["state"] ?? "") === "ok" || (($health["state"] ?? "") === "warning" && ($health["selection_verified"] ?? false) === true))) {
     fwrite(STDERR, "Mass Notify backup enrollment verification failed.\n");
     exit($sllStatus = 3);
 }
-if ($jobs === 0) {
+if (($health["state"] ?? "") === "warning") {
+    echo "Native FreePBX backup adapter verified. Review SLL selection and storage in Backup & Restore. Existing jobs were preserved.\n";
+} elseif ($jobs === 0) {
     echo "Native FreePBX backup adapter verified; this PBX has no administrator-defined module backup jobs yet.\n";
 } else {
     echo "Native FreePBX backup adapter verified and enrolled in {$enrolled} module backup job(s).\n";

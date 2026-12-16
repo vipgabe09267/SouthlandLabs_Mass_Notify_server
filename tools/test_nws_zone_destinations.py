@@ -465,6 +465,26 @@ def test_weather_worker_overrides():
         if emitted.get("NWS_ZONE_EMAIL_RECIPIENT") != ["zone@example.com"]:
             fail(f"Central config loader did not emit primary-zone email recipients: {emitted!r}")
 
+        if emitted.get("NWS_OPTIONAL_EVENT"):
+            fail("Existing settings must not opt in to additional weather products.")
+        products = ['Blizzard Warning', 'Dust Advisory', 'Extreme Cold Warning', 'Extreme Wind Warning',
+                    'Fire Warning', 'Freeze Warning', 'Snow Squall Warning', 'Storm Surge Watch', 'Tsunami Watch']
+        notify = load_notify_module()
+        for choice in [products, products[:1], [], ['Unknown Warning'], [products[0], products[0]]]:
+            config['nws_optional_events'] = choice
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(CONFIG_LOADER), str(config_path)], capture_output=True, timeout=10)
+            parts = result.stdout.split(b'\0')
+            selected = [v.decode() for k,v in zip(parts[0::2],parts[1::2]) if k == b'NWS_OPTIONAL_EVENT']
+            if choice in (products, products[:1], []):
+                if result.returncode or selected != choice:
+                    fail("Selected weather products did not reach the worker.")
+            elif selected:
+                fail("Unknown or duplicate weather product accepted.")
+        config.pop('nws_optional_events')
+        for event in products:
+            if event not in notify.ALERT_MAP or notify.alert_priority({'event':event}) == 'critical':
+                fail("Optional weather label or quiet-hours policy missing.")
         config["mail_to"] = "Legacy@Example.net legacy@example.net"
         config_path.write_text(json.dumps(config), encoding="utf-8")
         legacy_result = subprocess.run(

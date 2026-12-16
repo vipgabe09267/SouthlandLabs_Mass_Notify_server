@@ -15,6 +15,9 @@
     if (!target || !root.contains(target) || !target.dataset.help) return;
     hideHelp(); helpTarget = target; help.textContent = target.dataset.help;
     target.setAttribute('aria-describedby', help.id); help.hidden = false;
+    positionHelp(target);
+  }
+  function positionHelp(target) {
     const anchor = target.getBoundingClientRect(), box = help.getBoundingClientRect();
     help.style.left = `${Math.max(8, Math.min(anchor.left, window.innerWidth - box.width - 8))}px`;
     help.style.top = `${Math.max(8, anchor.bottom + box.height + 16 <= window.innerHeight ? anchor.bottom + 8 : anchor.top - box.height - 8)}px`;
@@ -30,7 +33,15 @@
     if (target) { event.preventDefault(); showHelp(target); } else hideHelp();
   });
   root.addEventListener('keydown', event => { if (event.key === 'Escape') hideHelp(); });
-  window.addEventListener('resize', hideHelp); window.addEventListener('scroll', hideHelp, true);
+  function positionActiveHelp() {
+    if (!helpTarget) return;
+    if (!helpTarget.isConnected || !helpTarget.contains(document.activeElement)) { hideHelp(); return; }
+    const anchor = helpTarget.getBoundingClientRect();
+    if (anchor.bottom <= 0 || anchor.top >= window.innerHeight || anchor.width === 0) { hideHelp(); return; }
+    positionHelp(helpTarget);
+  }
+  window.addEventListener('resize', positionActiveHelp);
+  window.addEventListener('scroll', positionActiveHelp, true);
   const features = data.feature_settings || {};
   let manager = data.feature_manager;
   let labsEnabled = manager?.config?.enabled === true;

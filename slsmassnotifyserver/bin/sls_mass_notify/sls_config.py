@@ -340,6 +340,19 @@ def main():
         emit("NWS_DESKTOP_CLIENT", username)
     for recipient in zone_email_recipients:
         emit("NWS_ZONE_EMAIL_RECIPIENT", recipient)
+    # Missing settings retain the historical product set, even on upgrade.
+    allowed_events = {
+        'Blizzard Warning', 'Dust Advisory', 'Extreme Cold Warning', 'Extreme Wind Warning',
+        'Fire Warning', 'Freeze Warning', 'Snow Squall Warning', 'Storm Surge Watch', 'Tsunami Watch',
+    }
+    events = data.get("nws_optional_events", [])
+    if (not isinstance(events, list) or len(events) > len(allowed_events)
+            or any(not isinstance(event, str) or event not in allowed_events for event in events)
+            or len(set(events)) != len(events)):
+        print("Invalid optional NWS event selection.", file=sys.stderr)
+        return 1
+    for event in events:
+        emit("NWS_OPTIONAL_EVENT", event)
     for event in data.get("quiet_critical_events") or []:
         event = text(event)
         if event:

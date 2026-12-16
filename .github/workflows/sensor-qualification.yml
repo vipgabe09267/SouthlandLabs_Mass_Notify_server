@@ -5,11 +5,17 @@ on:
     paths:
       - 'slsmassnotifyserver/examples/sensors/**'
       - 'tools/qualify_sensor_examples.py'
+      - 'tools/sensor-sdk-lock.json'
+      - 'tools/verify_sensor_sdk_lock.py'
+      - 'tools/test_sensor_sdk_lock.py'
       - '.github/workflows/sensor-qualification.yml'
   pull_request:
     paths:
       - 'slsmassnotifyserver/examples/sensors/**'
       - 'tools/qualify_sensor_examples.py'
+      - 'tools/sensor-sdk-lock.json'
+      - 'tools/verify_sensor_sdk_lock.py'
+      - 'tools/test_sensor_sdk_lock.py'
       - '.github/workflows/sensor-qualification.yml'
 permissions:
   contents: read
@@ -44,7 +50,7 @@ jobs:
             --package-index "$SLS_SENSOR_SDK/data/package_index.json" \
             --library-index "$SLS_SENSOR_SDK/data/library_index.json"
           "$SLS_SENSOR_SDK/arduino-cli" --config-file "$SLS_SENSOR_SDK/arduino.yaml" core install arduino:samd@1.8.14 esp32:esp32@3.3.12
-          "$SLS_SENSOR_SDK/arduino-cli" --config-file "$SLS_SENSOR_SDK/arduino.yaml" lib install WiFiNINA@1.9.1 ArduinoBearSSL@1.7.5 FlashStorage@1.0.0
+          "$SLS_SENSOR_SDK/arduino-cli" --config-file "$SLS_SENSOR_SDK/arduino.yaml" lib install --no-deps ArduinoECCX08@1.4.1 WiFiNINA@1.9.1 ArduinoBearSSL@1.7.5 FlashStorage@1.0.0
           python3 -I tools/verify_sensor_sdk_lock.py --lock tools/sensor-sdk-lock.json \
             --package-index "$SLS_SENSOR_SDK/data/package_index.json" \
             --library-index "$SLS_SENSOR_SDK/data/library_index.json"

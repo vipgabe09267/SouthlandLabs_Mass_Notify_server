@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.5-beta (unpublished)
+
+### Installation and recovery
+
+- Fixed a FreePBX User Manager check that could reject Dedicated or Both during installation. A failed new install now refreshes the FreePBX module list and hooks before returning control to the Dashboard.
+- Installs and repairs leave backup selections alone. SLL warns when no job includes it, a selected job has no storage or its latest snapshot failed. A new [archive check](docs/RECOVERY.md#verify-a-retained-backup) catches missing and changed SLL files.
+- Fixed backups after an Operator Access change, restored the full encrypted configuration size allowance and queued integration repair after a single-module restore. Doctor reports unfinished repairs.
+- Incident history can use the operational backup budget. File locks no longer count as retained records. Importing a new System Recording now checks the backup limits first.
+
+### Messages and administration
+
+- Wall displays rotate groups of ten and offer previous, next and pause controls. System Recording searches retain the chosen item and explain incomplete results or expired sessions.
+- Switching schedule types retains draft dates. Calendar import accepts translated holiday names and checks for one calendar version.
+- Added nine optional weather events. All start off. Existing zones and quiet hours still control delivery.
+- Improved setup labels, mobile file uploads, integration controls and trigger validation. Updated the offline sensor build dependencies.
+
 ## 0.2.4-beta
 
 ### Phone activation and playback

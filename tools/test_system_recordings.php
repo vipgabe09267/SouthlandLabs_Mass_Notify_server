@@ -28,6 +28,12 @@ try {
     recordingCheck(!$next['has_more'] && $next['items'][0]['value']!==$page['items'][0]['value'], 'Recording second page repeated a result');
     $search = Recordings::cataloguePage($root.'/sounds', [], 'Spanish', 0, 50, $cache);
     recordingCheck($search['total']===1 && str_contains($search['items'][0]['value'], 'Spanish'), 'Cached recording search lost a matching item');
+    $partial = Recordings::cataloguePage($root.'/sounds', [], str_repeat('é', 200));
+    recordingCheck($partial['warning'] !== '' && $partial['skipped'] === 1, 'Skipped recording has no explanation');
+    try {
+        Recordings::cataloguePage($root.'/sounds', [], str_repeat('é', 201));
+        throw new RuntimeException('Oversized Unicode search was accepted');
+    } catch (InvalidArgumentException $expected) {}
     $absent = Recordings::cataloguePage($root.'/missing');
     recordingCheck(!$absent['scan_complete'] && $absent['warning']!=='', 'Unavailable catalogue silently returned an empty list');
     mkdir($root.'/case/custom',0700,true);
@@ -63,6 +69,17 @@ try {
     recordingCheck($blocked,'New recording conversion bypassed generated-media admission');
     $new=importRecording('system:custom/uploads/Fire drill.wav',$root.'/sounds',$root.'/tones');
     recordingCheck($new!==$tone && hash_file('sha256',$root.'/tones/'.$tone.'.wav')===$hash,'New upload changed a queued recording');
+    $limited = $root.'/limited';
+    mkdir($limited,0700);
+    foreach (range(1,99) as $number) file_put_contents("$limited/tone_$number.wav", $wave);
+    file_put_contents("$limited/opening_Paging_Tone_Opening.wav", $wave);
+    $last=importRecording('system:custom/uploads/Fire drill.wav',$root.'/sounds',$limited);
+    recordingCheck(importRecording('system:custom/uploads/Fire drill.wav',$root.'/sounds',$limited)===$last, 'Reuse at limit failed');
+    try {
+        importRecording('system:es/custom/Spanish alert.wav',$root.'/sounds',$limited);
+        throw new RuntimeException('Accepted the 101st custom tone');
+    } catch (InvalidArgumentException $expected) { recordingCheck(str_contains($expected->getMessage(),'backup'), 'Missing capacity guidance'); }
+    recordingCheck(count(glob($limited.'/*.wav'))===101 && !glob($limited.'/.import-*'),'Capacity failure changed recordings');
     $formats=['wav49'=>'-t wav -e gsm-full-rate','gsm'=>'-t gsm','ulaw'=>'-t ul','alaw'=>'-t al',
         'sln'=>'-t raw -e signed-integer -b 16 -L','sln16'=>'-t raw -e signed-integer -b 16 -L'];
     foreach($formats as $format=>$arguments){

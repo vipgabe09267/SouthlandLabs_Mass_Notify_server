@@ -378,6 +378,7 @@ class AutomationAccessFixture {
     public string $role='viewer'; public int $reads=0;
     public function currentOperator():array{return ['operator_role'=>$this->role];}
     public function getActiveSettings():array{$this->reads++;return ['enabled'=>'1'];}
+    public function isSetupComplete(array $settings):bool{return false;}
     public function getPendingSettings():?array{$this->reads++;return null;}
     protected function automationStoreDirectory():string{return self::PLUGIN_DATA_DIR;}
 }
@@ -390,6 +391,7 @@ foreach(['viewer','sender','scheduler','warden']as$role){
 }
 check($adminFixture->reads===0,'Denied role performed configuration discovery before authorization.');
 $adminFixture->role='administrator';
+check($adminFixture->getAutomationState()['setup_complete']===false, 'Incomplete setup must prevent new drafts.');
 check($adminFixture->getAutomationState()['config']===['schema'=>1,'rules'=>[],'actions'=>[]],'Administrator could not review trigger configuration.');
 class AutomationEditorFixture extends AutomationAccessFixture {
     public array $settings;

@@ -6,6 +6,14 @@ $heroImage = is_string($hero_image ?? null) ? $hero_image : '';
 <style>
 /* FreePBX's table layout otherwise grows to a child table's minimum width. */
 #page_body { display:block; }
+/* Keep native FreePBX heading overrides legible on SLL cards. */
+#page_body .sls-setup-section > h3, #page_body .sls-inc-card > h2,
+#page_body .sls-inc-heading > h2, #page_body .sls-settings-heading,
+#page_body .sls-manager-card > h4, #page_body .sls-schedule-panel-head h3,
+#page_body .sls-card-header h3 { color:#34495e; }
+#page_body .sls-paging-enable .text-muted { color:#515e69; }
+#page_body #sls-test-submit { color:#fff; background:#175b48; border-color:#175b48; }
+#page_body #sls-test-submit:focus-visible { outline:3px solid #17699c; outline-offset:3px; }
 .sll-workspace .sls-hero { display:none; }
 .sll-workspace #page_body { padding-top:12px; }
 .sll-workspace #page_body h1 { color:#183e39; font-size:25px; line-height:1.3; }

@@ -14,7 +14,7 @@ final class AutomationConfig
     }
     private static function integer($value, int $min, int $max, string $label): int
     {
-        if (!is_int($value) || $value < $min || $value > $max) { throw new \InvalidArgumentException("$label must be $min–$max whole numbers."); }
+        if (!is_int($value) || $value < $min || $value > $max) { throw new \InvalidArgumentException("$label must be {$min}–{$max} whole numbers."); }
         return $value;
     }
     public static function action($value): array

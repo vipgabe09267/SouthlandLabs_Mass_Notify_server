@@ -39,16 +39,21 @@ class DesktopStreamingTests(DesktopApiDeliveryTests):
             process.kill()
         process.communicate(timeout=3)
 
-    def read_until(self, process, selector, marker, timeout):
+    def read_until(self, process, selector, marker, timeout, *, complete_batch=False):
         result = b''
         deadline = time.monotonic() + timeout
-        while marker not in result and time.monotonic() < deadline:
+        padding = b':' + b' ' * 8192 + b'\n\n'
+        while time.monotonic() < deadline:
+            if marker in result and (not complete_batch or padding in result.split(marker, 1)[1]):
+                break
             for key, _ in selector.select(max(0, deadline - time.monotonic())):
                 data = os.read(key.fileobj.fileno(), 65536)
                 if not data:
                     self.fail('Stream ended before expected frame: ' + repr(result[-500:]))
                 result += data
         self.assertIn(marker, result)
+        if complete_batch:
+            self.assertIn(padding, result.split(marker, 1)[1])
         return result
 
     def event(self, event_id, recipient='alice'):
@@ -68,12 +73,12 @@ class DesktopStreamingTests(DesktopApiDeliveryTests):
     def test_live_baseline_burst_projection_and_normal_slot_cleanup(self):
         old = self.event('before-connection')
         process, selector = self.run_stream(3, [old])
-        first = self.read_until(process, selector, b': keepalive ', 2)
+        first = self.read_until(process, selector, b': keepalive ', 2, complete_batch=True)
         self.assertNotIn(b'event: notification', first)
         self.assertIn(b'"protocol_version":2', first)
         self.assertIn(b':' + b' ' * 8192 + b'\n\n', first)
         self.replace_events([old, self.event('first'), self.event('private', 'bob'), self.event('second')])
-        batch = self.read_until(process, selector, b'"id":"second"', 2)
+        batch = self.read_until(process, selector, b'"id":"second"', 2, complete_batch=True)
         self.assertIn(b'id: first\nevent: notification', batch)
         self.assertIn(b'id: second\nevent: notification', batch)
         self.assertNotIn(b'"id":"private"', batch)

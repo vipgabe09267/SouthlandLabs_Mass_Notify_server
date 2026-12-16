@@ -1,5 +1,9 @@
 # Qualification boundaries
 
+## 0.2.5-beta (unpublished)
+
+The local candidate adds checks for interrupted fresh installs, retained backup files, single-module restore, recording limits, calendar imports, desktop streams and display overflow. The release and hardware results below apply to the versions named in each section. A software receipt records delivery to the display client. It cannot establish that an operator saw the message.
+
 ## 0.2.4-beta (published)
 
 [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.4-beta) · [Installation requirements](../INSTALL.md#administration-modes)
@@ -59,7 +63,7 @@ Two deterministic builds reproduced the package below. All 2,624 packaged files 
 
 ## 0.2.1-beta
 
-The published package passed its upgrade from 0.2.0-beta and all 16 installation health checks on the acceptance PBX. Disposable FreePBX 17 systems covered fresh installation, custom admin ports, offline recovery after a power cut, and uninstall. The isolated build ran 485 suites. The [installer audit](INSTALLER_0.2.1_AUDIT.md) records conditional skips, hardware coverage and site limitations.
+The published package passed its upgrade from 0.2.0-beta and all 16 installation health checks on the acceptance PBX. Disposable FreePBX 17 systems covered fresh installation, custom admin ports, offline recovery after a power cut, and uninstall. The isolated build ran 485 suites. The [installer audit](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/blob/f9c430a6d1915053f8b576fb676dad5ec190e150/docs/INSTALLER_0.2.1_AUDIT.md) records conditional skips, hardware coverage and site limitations.
 
 | Release file | SHA-256 |
 | --- | --- |

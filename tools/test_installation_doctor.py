@@ -741,6 +741,17 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(DOCTOR.release_probe()['failure_code'],'release_trust_or_inventory_invalid')
                 installed.write_bytes(body);(generation/'release-manifest.sig').write_bytes(b'0'*64)
                 self.assertEqual(DOCTOR.release_probe()['failure_code'],'release_trust_or_inventory_invalid')
+    def test_restore_health_stays_incomplete_until_verified_repair(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DOCTOR, 'DATA', Path(tmp)), patch.object(DOCTOR, 'JOURNAL', Path(tmp)/'journal'):
+            marker = Path(tmp)/'freepbx-restore-pending.json'
+            marker.write_text('{}')
+            self.assertFalse(DOCTOR.installation_state()['ok'])
+            self.assertEqual(DOCTOR.installation_state()['restore_repair'], 'pending')
+            (Path(tmp)/'repair.request').touch()
+            self.assertEqual(DOCTOR.installation_state()['restore_repair'], 'queued')
+            marker.unlink()
+            self.assertTrue(DOCTOR.installation_state()['ok'])
+
     def test_journal_stage_is_redacted_and_old_failure_remains_historical(self):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name);journal=root/'journal';journal.mkdir();data=root/'data';data.mkdir()

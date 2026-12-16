@@ -192,7 +192,7 @@ trait SlsAutomations
                 catch (\Throwable $error) { if ($enabledSources) { $sourceHealth[]=['ok'=>false,'detail'=>'Source health journal is unavailable. Check protected storage.']; } }
             }
         }
-        return ['config'=>$config,'revision'=>$revision,'templates'=>array_map(static fn($row)=>array_intersect_key($row,array_flip(['id','name','fields'])), $settings['incident_workflows']['templates'] ?? []),
+        return ['setup_complete'=>$this->isSetupComplete($settings),'config'=>$config,'revision'=>$revision,'templates'=>array_map(static fn($row)=>array_intersect_key($row,array_flip(['id','name','fields'])), $settings['incident_workflows']['templates'] ?? []),
             'restricted_runtime'=>is_executable('/usr/bin/bwrap'),
             'locations'=>array_map(static fn($row)=>['id'=>$row['id'],'name'=>$row['name']],\SLS\MassNotify\LocationDirectory::effective($settings['location_directory'] ?? [])['nodes']),
             'source_health'=>$sourceHealth,'history'=>$history,'storage_error'=>$storageError,'pending'=>$this->getPendingSettings()!==null];

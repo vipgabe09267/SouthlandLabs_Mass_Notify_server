@@ -288,6 +288,19 @@ $placeholderHelp = "{{event}}, {{severity}}, {{message_type}}, {{audio}}, {{page
 					</div>
 				</div>
 
+				<?php if (!empty($optional_events)): ?>
+				<details class="well well-sm">
+					<summary><?php echo _('Additional NWS events'); ?> (<?php echo count((array)($settings['nws_optional_events'] ?? [])); ?>)</summary>
+					<p><?php echo _('Enable these events for all matching zones. Each uses the existing recipients and quiet hours for its zone. Review routing before applying changes.'); ?></p>
+					<input type="hidden" name="nws_optional_events_present" value="1">
+					<div class="row">
+					<?php foreach ($optional_events as $event): ?>
+						<div class="col-sm-4"><label><input type="checkbox" name="nws_optional_events[]" value="<?php echo htmlspecialchars($event); ?>" <?php echo in_array($event, (array)($settings['nws_optional_events'] ?? []), true) ? 'checked' : ''; ?>> <?php echo htmlspecialchars($event); ?></label></div>
+					<?php endforeach; ?>
+					</div>
+				</details>
+				<?php endif; ?>
+
 				<div class="panel panel-default sls-settings-card">
 					<div class="panel-heading clearfix">
 						<div class="pull-left"><strong><i class="fa fa-map-marker text-danger" aria-hidden="true"></i> <?php echo _('NWS Zone Groups'); ?></strong><div class="text-muted"><small><?php echo _('Up to five zones, each with its own phone, desktop, email, Discord/webhook routes, and quiet-hours policy. Webhook secrets remain centralized in General Settings.'); ?></small></div></div>

@@ -1814,7 +1814,7 @@
       ],
       "name": "slsmassnotifyserver",
       "type": "application",
-      "version": "0.2.4-beta"
+      "version": "0.2.5-beta"
     },
     "properties": [
       {
@@ -1839,7 +1839,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:1c2768d0-2023-563f-96f7-3a81fb70db98",
+  "serialNumber": "urn:uuid:6f3a8660-ffc2-5f81-bb6a-066dd19fbc59",
   "specVersion": "1.6",
   "version": 1
 }

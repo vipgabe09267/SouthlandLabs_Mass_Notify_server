@@ -83,6 +83,8 @@ calendar_check(\SLS\MassNotify\SchedulePresentation::textErrors(['message'=>str_
 
 $ics="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:fixture-1\r\nDTSTART;VALUE=DATE:20271224\r\nDTEND;VALUE=DATE:20271227\r\nSUMMARY:Winter\\, break\r\n and staff day\r\nURL:https://example.invalid/no-fetch\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20280101\r\nSUMMARY:New year\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 $import=Calendar::import($ics,'ics');
+$spanish=Calendar::import(str_replace('SUMMARY:New year', 'SUMMARY;LANGUAGE=es-MX:Año nuevo', $ics), 'ics');
+calendar_check($spanish[1]['reason']==='Año nuevo','A language-tagged summary was lost.');
 calendar_check(Calendar::import(str_replace('VERSION:2.0',"VERSION:2.0\nMETHOD:PUBLISH",$ics),'ics')===$import,'Published holiday calendar rejected.');
 calendar_check($import === [['start'=>'2027-12-24','end'=>'2027-12-26','reason'=>'Winter, breakand staff day'],['start'=>'2028-01-01','end'=>'2028-01-01','reason'=>'New year']], 'iCalendar exclusive end/default day/unfolding/escaped text changed.');
 calendar_check(Calendar::import("start,end,reason\n2027-12-24,2027-12-26,\"Winter, break\"\n",'csv')[0]['reason']==='Winter, break', 'Quoted CSV failed.');
@@ -90,6 +92,8 @@ foreach (['', str_repeat('a',262145), str_replace('DTSTART;VALUE=DATE:20271224',
     str_replace('UID:fixture-1','RRULE:FREQ=YEARLY',$ics), str_replace('UID:fixture-1','RECURRENCE-ID;VALUE=DATE:20271224',$ics),
     str_replace('UID:fixture-1','STATUS:CANCELLED',$ics), str_replace('DTEND;VALUE=DATE:20271227','DTEND;VALUE=DATE:20271224',$ics),
     str_replace('DTSTART;VALUE=DATE:20271224','DTSTART;VALUE=DATE:20270230',$ics),
+    str_replace('VERSION:2.0','',$ics), str_replace('VERSION:2.0',"VERSION:2.0\nVERSION:2.0",$ics),
+    str_replace('SUMMARY:New year',"SUMMARY:New year\nSUMMARY;LANGUAGE=es:Año nuevo",$ics),
     str_replace('END:VCALENDAR','',$ics), str_replace('UID:fixture-1',"BEGIN:VALARM\nEND:VALARM",$ics),
     str_replace('UID:fixture-1','DTSTART;VALUE=DATE:20271224',$ics),"BEGIN:VCALENDAR\nEND:VCALENDAR",$ics.$ics] as $bad) {
     calendar_reject(static fn()=>Calendar::import($bad,'ics'), 'Unsafe/unsupported calendar import accepted.');

@@ -155,7 +155,7 @@ final class ScheduleCalendar
         } elseif ($format === 'ics') {
             $raw = str_replace(["\r\n", "\r"], "\n", $raw);
             $raw = preg_replace('/\n[ \t]/', '', $raw); // RFC 5545 line unfolding.
-            $lines = explode("\n", trim($raw)); $stack = []; $event = null; $calendarCount = 0;
+            $lines = explode("\n", trim($raw)); $stack = []; $event = null; $calendarCount = 0; $versionSeen = false;
             foreach ($lines as $line) {
                 if ($line === '') { continue; }
                 if (strlen($line) > 8192 || strpos($line, ':') === false) { throw new \DomainException('The iCalendar file has a malformed or oversized line.'); }
@@ -183,19 +183,27 @@ final class ScheduleCalendar
                 }
                 if (!$stack) { throw new \DomainException('The file contains data outside its calendar.'); }
                 $name = explode(';', $property, 2)[0];
-                if ($name === 'VERSION' && $value !== '2.0') { throw new \DomainException('Import an iCalendar 2.0 calendar.'); }
+                if ($name === 'VERSION') {
+                    if ($property !== 'VERSION' || $value !== '2.0' || $stack !== ['VCALENDAR'] || $versionSeen) {
+                        throw new \DomainException('Use one VERSION:2.0 line in the calendar header.');
+                    }
+                    $versionSeen = true;
+                }
                 if (in_array($name, ['RRULE', 'RDATE', 'EXDATE', 'RECURRENCE-ID', 'DURATION'], true)
                     || ($name === 'METHOD' && strtoupper($value) !== 'PUBLISH')) {
                     throw new \DomainException('Recurring events, invitations and duration-based events require explicit all-day dates before import.');
                 }
                 if ($event !== null && in_array($name, ['DTSTART', 'DTEND', 'SUMMARY', 'STATUS'], true)) {
                     $expected = in_array($name, ['DTSTART', 'DTEND'], true) ? $name . ';VALUE=DATE' : $name;
+                    if ($name === 'SUMMARY' && preg_match('/^SUMMARY;LANGUAGE=[A-Z]{1,8}(?:-[A-Z0-9]{1,8}){0,5}$/D', $property)) {
+                        $property = 'SUMMARY';
+                    }
                     if ($property !== $expected || isset($event[$property])) { throw new \DomainException('An imported event uses unsupported date parameters or duplicate fields.'); }
                     $event[$property] = $value;
                 }
                 // Descriptions, attachments and URLs are intentionally not fetched or retained.
             }
-            if ($stack || $calendarCount !== 1) { throw new \DomainException('The iCalendar file is incomplete.'); }
+            if ($stack || $calendarCount !== 1 || !$versionSeen) { throw new \DomainException('The iCalendar file is incomplete.'); }
         } else { throw new \DomainException('Choose an .ics or .csv holiday calendar.'); }
         if (!$rows) { throw new \DomainException('The file contains no holiday dates.'); }
         return self::validate(['until'=>'2199-12-31', 'weekdays'=>[1], 'exclusions'=>$rows])['exclusions'];

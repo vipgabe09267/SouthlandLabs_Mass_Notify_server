@@ -5,7 +5,7 @@ namespace FreePBX\modules;
 final class SlsLocalWebProbe
 {
 	private const CURRENT_DESKTOP_INDEX_SHA256 = '0a05d9849532131312df40ac5cfb42ca7669b79e04a64303915acfa068b1a750';
-	private const CURRENT_CONTROL_INDEX_SHA256 = '1df0408ce7b1ab557f3e497eb527e76478bbe2d0e8fca3f8a6fdf1c2ca7a9e8e';
+	private const CURRENT_CONTROL_INDEX_SHA256 = 'cbc49d0bdd4c2b7b809482b045271e4daeee1e9fd26490e9c7ba52ae8ed4c3cc';
 
 	public static function mediaAccess(array $settings, ?iterable $observations = null): array
 	{
@@ -123,7 +123,8 @@ final class SlsLocalWebProbe
 			$wrapper = "<?php\n// Southland Servers Mass Notifications Server by the Southland Servers Group\n"
 				. "require __DIR__ . '/sls-mass-notify/index.php';\n";
 			// Current API dispatcher and signed predecessor indexes needed for recovery.
-			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, '4ef412395756d3a62f3104447963c9f75182770ed97e6d2ddaa88f51f6c4cd43',
+			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, '1df0408ce7b1ab557f3e497eb527e76478bbe2d0e8fca3f8a6fdf1c2ca7a9e8e',
+				'4ef412395756d3a62f3104447963c9f75182770ed97e6d2ddaa88f51f6c4cd43',
 				'63af6e843a9064f8f441f0a5b72c60d1c7ffde863a7d53066532ffeb887c1e09', 'b732725aa85db432f332d2a54c20681d3d402826ffc58e4965b1c1aeb00757ff', 'a49dfb656228bedeea8c36529419c96394214b0d68a8cdab84a1d9f06b4eb512',
 				'96f18216454c27c22650b6f8d187ee9a0e97e9b133ea126eb3520d83918b7cde',
 				'41fedcb511ae952bf26d414a38244771c6309486b68e4df72512a1ef6f4bd809',

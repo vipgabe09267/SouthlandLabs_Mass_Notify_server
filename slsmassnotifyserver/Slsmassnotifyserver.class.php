@@ -100,7 +100,7 @@ class Slsmassnotifyserver implements \BMO
 	use SlsEnterpriseCluster;
 	use SlsEnterpriseLabs;
 	use SlsEnterpriseIntegrations;
-	const MODULE_VERSION = '0.2.4-beta';
+	const MODULE_VERSION = '0.2.5-beta';
 	const INCIDENT_JOB_CONTRACT = 1;
 	const EVENTS_LOG = '/var/log/sls_mass_notify_events.jsonl';
 	const LEGACY_EVENTS_LOG = '/var/log/nws_weather_alert_events.jsonl';
@@ -163,9 +163,9 @@ class Slsmassnotifyserver implements \BMO
 	const NATIVE_BACKUP_SCHEMA_VERSION = 1;
 	const NATIVE_BACKUP_MAX_CONFIG_BYTES = 2 * 1024 * 1024;
 	const NATIVE_BACKUP_MAX_LEDGER_BYTES = 10 * 1024 * 1024;
-	const NATIVE_BACKUP_MAX_TONES = 100;
-	const NATIVE_BACKUP_MAX_TONE_BYTES = 20 * 1024 * 1024;
-	const NATIVE_BACKUP_MAX_TONES_BYTES = 200 * 1024 * 1024;
+	const NATIVE_BACKUP_MAX_TONES = \SLS\MassNotify\SystemRecordings::MAX_CUSTOM_TONES;
+	const NATIVE_BACKUP_MAX_TONE_BYTES = \SLS\MassNotify\SystemRecordings::MAX_TONE_BYTES;
+	const NATIVE_BACKUP_MAX_TONES_BYTES = \SLS\MassNotify\SystemRecordings::MAX_TOTAL_BYTES;
 	const PIPER_VOICE_MAX_BYTES = 100000000;
 	const PIPER_VOICE_METADATA_MAX_BYTES = 1024 * 1024;
 	const MAX_ANNOUNCEMENT_TIMEOUT_SECONDS = 86400;
@@ -524,12 +524,7 @@ class Slsmassnotifyserver implements \BMO
 			$files[] = ['type' => 'slsmassnotify-operational', 'filename' => 'operational-evidence.jsonl', 'path' => $snapshotDir];
 			$manifestFiles['operational'] = $this->nativeBackupFileManifest('slsmassnotify-operational', 'operational-evidence.jsonl', 'operational-evidence.jsonl', $operationalSnapshot);
 
-			$bundledTones = array_fill_keys([
-				self::DEFAULT_ANNOUNCEMENT_OPENING_TONE,
-				self::DEFAULT_ANNOUNCEMENT_CLOSING_TONE,
-				self::DEFAULT_NWS_OPENING_TONE,
-				self::DEFAULT_LIGHTNING_OPENING_TONE,
-			], true);
+			$bundledTones = array_fill_keys(\SLS\MassNotify\SystemRecordings::BUNDLED, true);
 			$totalToneBytes = 0;
 			foreach (glob(self::TONES_DIR . '/*.wav') ?: [] as $tonePath) {
 				$toneName = basename($tonePath, '.wav');
@@ -703,7 +698,7 @@ class Slsmassnotifyserver implements \BMO
 		);
 		$this->updateStatusData([
 			'last_native_restore_at' => gmdate('c'),
-			'last_native_restore_status' => empty($restoreWarnings) ? 'ok' : 'warning',
+			'last_native_restore_status' => 'warning',
 			'last_native_restore_message' => empty($restoreWarnings)
 				? _('FreePBX restored the protected Mass Notifications data. Integration repair is pending.')
 				: implode(' ', $restoreWarnings),
@@ -794,56 +789,21 @@ class Slsmassnotifyserver implements \BMO
 		return true;
 	}
 
-	/**
-	 * Add this module to existing module-based FreePBX backup jobs without
-	 * replacing any job option, custom-file list, or administrator hook.
-	 */
+	/** Retain the integration API without modifying administrator-owned jobs. */
 	public function ensureFreePbxBackupEnrollment()
 	{
-		$result = [
-			'success' => true,
-			'available' => false,
-			'jobs' => 0,
-			'enrolled' => 0,
+		$health = $this->getFreePbxBackupHealth();
+		return [
+			'success' => $health['selection_verified'],
+			'available' => $health['backup_module'],
+			'jobs' => $health['jobs'],
+			'enrolled' => $health['enrolled'],
 			'changed' => 0,
-			'error' => '',
+			'error' => $health['selection_verified'] ? '' : $health['message'],
 		];
-		try {
-			if (!$this->FreePBX->Modules->checkStatus('backup')) {
-				return $result;
-			}
-			$backup = $this->FreePBX->Backup;
-			$result['available'] = true;
-			foreach (array_keys((array)$backup->getAll('backupList')) as $jobId) {
-				$jobId = (string)$jobId;
-				if ($jobId === '' || strlen($jobId) > 128 || preg_match('/[\x00-\x1f\x7f]/', $jobId)) {
-					continue;
-				}
-				$selected = $backup->getAll('modules_' . $jobId);
-				// A custom-files-only job is intentionally left unchanged.
-				if (!$this->freePbxBackupJobHasEnabledModules($selected)) {
-					continue;
-				}
-				$result['jobs']++;
-				if (!$this->freePbxBackupJobIncludesThisModule($selected)) {
-					$backup->setConfig('slsmassnotifyserver', true, 'modules_' . $jobId);
-					$result['changed']++;
-				}
-				$verifiedSelection = $backup->getAll('modules_' . $jobId);
-				if (!$this->freePbxBackupJobIncludesThisModule($verifiedSelection)) {
-					throw new \RuntimeException(_('FreePBX did not retain the Mass Notifications backup-job enrollment.'));
-				}
-				$result['enrolled']++;
-			}
-		} catch (\Throwable $e) {
-			$result['success'] = false;
-			$result['error'] = $this->sanitizeScheduleText($e->getMessage(), 240, true);
-		}
-		return $result;
 	}
 
-
-	/** Undo only enrollment written by this installer; retain independent job edits. */
+	/** Historical rollback only. Preserve independent job edits. */
 	public function restoreFreePbxBackupEnrollment(array $snapshot)
 	{
 		$this->requireRuntimeAccount();
@@ -938,10 +898,13 @@ class Slsmassnotifyserver implements \BMO
 			'jobs' => 0,
 			'enrolled' => 0,
 			'automatic_reinstall' => false,
+			'with_storage' => 0,
+			'selection_verified' => false,
 			'message' => _('Install the Mass Notifications module before restoring a FreePBX backup on a replacement PBX.'),
 		];
 		try {
 			if (!$this->FreePBX->Modules->checkStatus('backup')) {
+				$health['selection_verified'] = true;
 				$health['message'] = _('The FreePBX Backup module is not enabled.');
 				return $health;
 			}
@@ -955,20 +918,22 @@ class Slsmassnotifyserver implements \BMO
 				$health['jobs']++;
 				if ($this->freePbxBackupJobIncludesThisModule($selected)) {
 					$health['enrolled']++;
+					$storage = $backup->getStorageById((string)$jobId);
+					if (is_array($storage) && array_filter($storage, static fn($id) => is_string($id) && trim($id) !== '')) {
+						$health['with_storage']++;
+					}
 				}
 			}
-			if ($health['native_adapter'] && $health['jobs'] > 0 && $health['jobs'] === $health['enrolled']) {
+			$health['selection_verified'] = true;
+			if (!$health['native_adapter']) {
+				$health['message'] = _('Repair the SLL backup adapter before running a FreePBX backup.');
+			} elseif (!$health['enrolled']) {
+				$health['message'] = _('In Backup & Restore, select Mass Notifications in a backup job, choose storage and verify a saved archive.');
+			} elseif ($health['enrolled'] !== $health['with_storage']) {
+				$health['message'] = _('A backup job that includes Mass Notifications has no storage selected. Choose a destination in Backup & Restore and verify the saved archive.');
+			} else {
 				$health['state'] = 'ok';
-				$health['message'] = _('Native FreePBX backup is configured. A replacement PBX still requires this custom module to be installed before restore.');
-			} elseif ($health['native_adapter'] && $health['jobs'] === 0) {
-				// A new FreePBX system may legitimately have no backup jobs yet. The
-				// adapter is discoverable and new module-based jobs select available
-				// module adapters by default, so absence of an administrator-defined
-				// schedule/storage policy is not a Mass Notifications fault.
-				$health['state'] = 'ok';
-				$health['message'] = _('Native FreePBX backup is ready. No module-based backup job exists yet; create one in Backup & Restore when you are ready to choose its schedule and storage.');
-			} elseif ($health['native_adapter']) {
-				$health['message'] = _('One or more FreePBX backup jobs do not include Mass Notifications.');
+				$health['message'] = _('Mass Notifications and storage are selected. Verify a retained archive before relying on it for recovery.');
 			}
 		} catch (\Throwable $e) {
 			$health['message'] = _('FreePBX backup enrollment could not be inspected.');
@@ -1092,6 +1057,7 @@ class Slsmassnotifyserver implements \BMO
 					'active_settings' => $activeSettings,
 					'has_pending_changes' => $pendingSettings !== null,
 					'events_map' => $this->getSupportedNwsEvents(),
+					'optional_events' => self::OPTIONAL_NWS_EVENTS,
 					'save_result' => $params['save_result'] ?? null,
 					'apply_result' => $params['apply_result'] ?? null,
 					'test_result' => $params['test_result'] ?? null,
@@ -1113,6 +1079,7 @@ class Slsmassnotifyserver implements \BMO
 					'active_settings' => $activeSettings,
 					'has_pending_changes' => $pendingSettings !== null,
 					'events_map' => $this->getSupportedNwsEvents(),
+					'optional_events' => self::OPTIONAL_NWS_EVENTS,
 					'save_result' => $params['save_result'] ?? null,
 					'apply_result' => $params['apply_result'] ?? null,
 					'test_result' => $params['test_result'] ?? null,
@@ -1646,6 +1613,11 @@ class Slsmassnotifyserver implements \BMO
 			}
 		}
 		$enabled = empty($input['enabled']) ? '0' : '1';
+		$optionalEvents = ($input['nws_optional_events_present'] ?? null) === '1'
+			? ($input['nws_optional_events'] ?? []) : ($currentSettings['nws_optional_events'] ?? []);
+		if (!$this->validOptionalNwsEvents($optionalEvents)) {
+			$errors[] = _('Select each optional weather event once from the available list.');
+		}
 		$zoneInputErrors = $this->validateNwsZoneGroupsInput($input['nws_zones'] ?? []);
 		$errors = array_merge($errors, $zoneInputErrors);
 		if (!empty($zoneInputErrors)) {
@@ -1760,6 +1732,7 @@ class Slsmassnotifyserver implements \BMO
 		$settings['nws_api_base_url'] = $nwsApiBaseUrl;
 		$settings['nws_zone'] = $nwsZone;
 		$settings['nws_zones'] = $nwsZones;
+		$settings['nws_optional_events'] = $optionalEvents;
 		$settings['alert_email_subject'] = $alertEmailSubject;
 		$settings['alert_email_body'] = $alertEmailBody;
 		$settings['test_email_subject'] = $testEmailSubject;
@@ -2506,6 +2479,9 @@ class Slsmassnotifyserver implements \BMO
 		$settings = $this->migrateConfigCompatibility($settings);
 		$errors = $this->validateConfigValueTypes($settings);
 		$known = array_merge(array_keys($this->getDefaultSettings()), ['sound_map', 'test_sound_pool', 'automations', 'operator_access']);
+		if (array_key_exists('nws_optional_events', $settings) && !$this->validOptionalNwsEvents($settings['nws_optional_events'])) {
+			$errors[] = _('Unknown or duplicate optional weather event.');
+		}
 		$knownLookup = array_fill_keys($known, true);
 		$recognized = 0;
 		foreach (array_keys($settings) as $key) {
@@ -2528,7 +2504,7 @@ class Slsmassnotifyserver implements \BMO
 				$errors[] = sprintf(_('%s must be an object.'), $key);
 			}
 		}
-		foreach (['alert_recipients', 'nws_zones', 'quiet_critical_events', 'announcement_groups', 'desktop_clients', 'scheduled_announcements', 'discord_webhooks', 'generic_webhooks', 'announcement_webhooks'] as $key) {
+		foreach (['alert_recipients', 'nws_zones', 'nws_optional_events', 'quiet_critical_events', 'announcement_groups', 'desktop_clients', 'scheduled_announcements', 'discord_webhooks', 'generic_webhooks', 'announcement_webhooks'] as $key) {
 			if (isset($settings[$key]) && !is_array($settings[$key])) {
 				$errors[] = sprintf(_('%s must be an array.'), $key);
 			}
@@ -2658,7 +2634,7 @@ class Slsmassnotifyserver implements \BMO
 		catch (\DomainException $error) { $profile = 'standard'; $errors[] = $error->getMessage(); }
 		try {
 			$revisions = \SLS\MassNotify\ImmediateSettings::revisions($settings['immediate_config_revisions'] ?? []);
-			if (array_diff(array_keys($revisions), array_merge(array_keys($this->getDefaultSettings()), ['sound_map', 'test_sound_pool']))) {
+			if (array_diff(array_keys($revisions), array_merge(array_keys($this->getDefaultSettings()), ['sound_map', 'test_sound_pool', 'automations', 'operator_access']))) {
 				$errors[] = _('Immediate configuration revisions contain an unknown section.');
 			}
 		} catch (\DomainException $error) {
@@ -2753,7 +2729,7 @@ class Slsmassnotifyserver implements \BMO
 			'announcement_timeout_seconds', 'log_retention_days', 'generated_media_cache_mib', 'speech_synthesis_limit', 'speech_queue_limit', 'speech_queue_wait_seconds', 'generated_media_min_free_mib', 'paging_answer_timeout', 'desktop_client_limit', 'phone_device_limit',
 		];
 		$listFields = [
-			'alert_recipients', 'nws_zones', 'quiet_critical_events', 'announcement_groups', 'desktop_clients',
+			'alert_recipients', 'nws_zones', 'nws_optional_events', 'quiet_critical_events', 'announcement_groups', 'desktop_clients',
 			'scheduled_announcements', 'discord_webhooks', 'generic_webhooks', 'announcement_webhooks', 'test_profiles',
 		];
 		$objectFields = ['operator_access', 'device_acceptance', 'automations', 'control_api', 'updates', 'setup', 'sipnotify', 'ami', 'xweather', 'live_paging', 'outbound_voice', 'announcement_email', 'announcement_sms', 'beta_notice', 'labs_safety', 'enterprise_labs', 'enterprise_operations', 'enterprise_cluster', 'enterprise_identity', 'directory_sync', 'subscriber_browser', 'enterprise_integrations'];
@@ -5945,6 +5921,14 @@ class Slsmassnotifyserver implements \BMO
 		if (is_readable(self::PENDING_SETTINGS_JSON)) {
 			$warnings[] = _('Mass Notifications has saved changes waiting to be applied');
 		}
+		if (file_exists(self::FREEPBX_RESTORE_MARKER) || is_link(self::FREEPBX_RESTORE_MARKER)) {
+			$warnings[] = is_file(self::REPAIR_REQUEST_FILE)
+				? _('FreePBX restore is awaiting integration repair. Check SLL Doctor after maintenance runs.')
+				: _('Restore verification is incomplete. After FreePBX restore finishes, run Repair Installation and check SLL Doctor.');
+		}
+		if (($statusData['last_native_backup_status'] ?? '') === 'fault') {
+			$warnings[] = _('The last SLL backup failed. Review the backup log and verify a new retained archive before relying on it.');
+		}
 		$backupHealth = $this->getFreePbxBackupHealth();
 		if (($backupHealth['state'] ?? 'warning') !== 'ok' && trim((string)($backupHealth['message'] ?? '')) !== '') {
 			$warnings[] = trim((string)$backupHealth['message']);
@@ -8187,6 +8171,7 @@ class Slsmassnotifyserver implements \BMO
 			'quiet_hours_enabled' => '1',
 			'quiet_hours_start' => '21:00',
 			'quiet_hours_end' => '06:00',
+			'nws_optional_events' => [],
 			'quiet_critical_events' => $this->getDefaultQuietCriticalEvents(),
 			'mail_from_name' => 'SLL Mass Notify Server',
 			'mail_from_local_part' => $defaultMailFromLocalPart,
@@ -8341,6 +8326,26 @@ class Slsmassnotifyserver implements \BMO
 		];
 	}
 
+	private const OPTIONAL_NWS_EVENTS = [
+		'Blizzard Warning', 'Dust Advisory', 'Extreme Cold Warning', 'Extreme Wind Warning',
+		'Fire Warning', 'Freeze Warning', 'Snow Squall Warning', 'Storm Surge Watch', 'Tsunami Watch',
+	];
+
+	private function validOptionalNwsEvents($events): bool
+	{
+		if (!is_array($events) || !array_is_list($events) || count($events) > count(self::OPTIONAL_NWS_EVENTS)) {
+			return false;
+		}
+		$seen = [];
+		foreach ($events as $event) {
+			if (!is_string($event) || !in_array($event, self::OPTIONAL_NWS_EVENTS, true) || isset($seen[$event])) {
+				return false;
+			}
+			$seen[$event] = true;
+		}
+		return true;
+	}
+
 	private function getSupportedNwsEvents()
 	{
 		return [
@@ -8379,6 +8384,7 @@ class Slsmassnotifyserver implements \BMO
 			'Law Enforcement Warning',
 			'Evacuation Warning',
 			'Evacuation Immediate',
+			...self::OPTIONAL_NWS_EVENTS,
 		];
 	}
 
@@ -15266,7 +15272,7 @@ PY;
 				$errors[] = sprintf(_('%s must be an object.'), $key);
 			}
 		}
-		foreach (['alert_recipients', 'nws_zones', 'quiet_critical_events', 'announcement_groups', 'desktop_clients', 'scheduled_announcements', 'discord_webhooks', 'generic_webhooks', 'announcement_webhooks'] as $key) {
+		foreach (['alert_recipients', 'nws_zones', 'nws_optional_events', 'quiet_critical_events', 'announcement_groups', 'desktop_clients', 'scheduled_announcements', 'discord_webhooks', 'generic_webhooks', 'announcement_webhooks'] as $key) {
 			if (isset($settings[$key]) && !is_array($settings[$key])) {
 				$errors[] = sprintf(_('%s must be an array.'), $key);
 			}
@@ -15586,7 +15592,7 @@ PY;
 	{
 		$path = (string)$path;
 		if ($path === self::SETTINGS_JSON || $path === self::PENDING_SETTINGS_JSON) {
-			return self::NATIVE_BACKUP_MAX_CONFIG_BYTES;
+			return \FreePBX\modules\SlsConfigCrypto::MAX_FILE_BYTES;
 		}
 		if ($path === self::SCHEDULE_STATE_JSON) {
 			return self::NATIVE_BACKUP_MAX_LEDGER_BYTES;
@@ -16981,9 +16987,7 @@ PY;
 			}
 		}
 		$backupEnrollment = $this->ensureFreePbxBackupEnrollment();
-		if (empty($backupEnrollment['success'])
-			|| (!empty($backupEnrollment['available'])
-				&& (int)$backupEnrollment['jobs'] !== (int)$backupEnrollment['enrolled'])) {
+		if (empty($backupEnrollment['success'])) {
 			throw new \RuntimeException(_('Post-restore verification could not confirm FreePBX backup-job enrollment.'));
 		}
 		$parityFiles = [

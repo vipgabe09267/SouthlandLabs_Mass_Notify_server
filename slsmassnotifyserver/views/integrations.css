@@ -30,7 +30,9 @@
 #sls-integrations .sls-integration-row { padding: 14px; margin: 12px 0; border: 1px solid var(--integration-line); border-radius: 6px; background: var(--ent-surface, #f4f7f5); }
 #sls-integrations .sls-integration-row-heading { display: flex; align-items: center; justify-content: space-between; }
 #sls-integrations .sls-integration-row-heading strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-#sls-integrations .sls-integration-row-heading button { font-size: 11px; }
+#sls-integrations .sls-integration-row > .btn.text-danger { font-size: 13px; color: var(--sls-danger, #a02b34) !important; }
+#sls-integrations .sls-integration-row > a { text-decoration: underline; color: var(--integration-text); }
+#sls-integrations .sls-integration-field > button.sls-field-help { padding: 2px; min-height: 24px; min-width: 24px; align-items: center; justify-content: center; color: var(--integration-text); border: 1px solid var(--integration-line); border-radius: 50%; background: var(--integration-card); }
 #sls-integrations .sls-integration-row .form-control { margin-top: 6px; }
 #sls-integrations details { margin: 12px 0; }
 #sls-integrations summary { cursor: pointer; color: var(--integration-muted); }

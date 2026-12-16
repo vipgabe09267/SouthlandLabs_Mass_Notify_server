@@ -57,9 +57,10 @@
   const field = (parent, label, value, update, options) => {
     const wrapper = node('div', undefined, 'sls-integration-field');
     const caption = node('label',label);
+    wrapper.append(caption);
     if (options?.help) {
-      const tip = node('span', undefined, 'sls-field-help'); tip.tabIndex = 0; tip.dataset.help = options.help;
-      tip.setAttribute('aria-label', options.help); const icon = node('span', '?'); icon.setAttribute('aria-hidden','true'); tip.append(icon); caption.append(document.createTextNode(' '),tip);
+      const tip = node('button', undefined, 'sls-field-help'); tip.type = 'button'; tip.dataset.help = options.help;
+      tip.setAttribute('aria-label', 'Help for ' + label); const icon = node('span', '?'); icon.setAttribute('aria-hidden','true'); tip.append(icon); wrapper.append(tip);
     }
     const input = options?.choices ? node('select') : options?.multiline ? node('textarea') : node('input');
     input.className = 'form-control';
@@ -87,7 +88,7 @@
     if (options?.placeholder) input.placeholder = options.placeholder;
     if (options?.required) input.required = true;
     input.addEventListener('input', () => update(input.value));
-    wrapper.append(caption,input);
+    wrapper.append(input);
     parent.append(wrapper);
     return input;
   };
@@ -118,8 +119,9 @@
     const button = node('button', 'Remove', 'btn btn-link text-danger');
     button.type = 'button';
     button.addEventListener('click', event => { event.preventDefault(); markSettingsDirty(); remove(); });
-    heading.append(node('strong', label), button);
-    result.append(heading);
+    heading.append(node('strong', label));
+    button.setAttribute('aria-label', 'Remove ' + label);
+    result.append(heading, button);
     parent.append(result);
     return result;
   };

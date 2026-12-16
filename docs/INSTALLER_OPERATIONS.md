@@ -1,5 +1,7 @@
 # Installer diagnostics, recovery and qualification
 
+The public commands in this guide target 0.2.4-beta. The local 0.2.5-beta candidate is unpublished.
+
 ## Administration modes in 0.2.4-beta
 
 Choose `--admin-ui freepbx`, `--admin-ui dedicated` or `--admin-ui both` through the verified installer. The default is FreePBX on a supported fresh install. An unqualified Dashboard pair requires an explicit alternative or a module review. An unattended upgrade preserves its installed mode or stops if it no longer qualifies. See [installation requirements](../INSTALL.md#administration-modes).
@@ -21,7 +23,7 @@ FreePBX Backup 17.0.13 can run a single-module restore as the Asterisk user with
 
 A root-started native backup also preserves group-read access to the operational status file. Before installation, SLL gives a brief enterprise worker up to ten seconds to finish and scans the processes again before taking its baseline. A persistent enterprise worker still blocks installation.
 
-After a single-module restore, check the SLL restore status and run Repair Installation from General Settings to finish integration. Confirm the repair completed and the installed health checks passed. A zero exit from the FreePBX single-module command can accompany an error in a module restore handler. A pending restore marker with a preparing state requires recovery review before repair. Keep any recovery paths named by the module. [FreePBX Backup single-module restore handler](https://github.com/FreePBX/backup/blob/release/17.0/Handlers/Restore/Single.php).
+After a single-module restore on 0.2.4-beta, run Repair Installation from General Settings. In 0.2.5-beta, the FreePBX 17 single-module adapter queues repair automatically. Check SLL Doctor after the next maintenance cycle. If repair stays pending after FreePBX finishes, preserve the restore log and run Repair Installation.
 
 The published release is **0.2.4-beta**. Use the signed installer for tag `v0.2.4-beta`. For recovery, retain the failed transaction and the original authenticated assets. [Release downloads](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.4-beta).
 

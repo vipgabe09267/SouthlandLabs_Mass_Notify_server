@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "published_version": "0.2.4-beta",
-  "candidate_version": "0.2.4-beta",
-  "candidate_status": "published",
-  "purpose": "Public documentation for the signed 0.2.4-beta release."
+  "candidate_version": "0.2.5-beta",
+  "candidate_status": "unpublished",
+  "purpose": "The public installer remains on 0.2.4-beta while 0.2.5-beta is tested locally."
 }

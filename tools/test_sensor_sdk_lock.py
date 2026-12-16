@@ -69,12 +69,23 @@ class SensorSdkLockTests(unittest.TestCase):
         self.assertIn(fragment, str(caught.exception))
 
     def test_exact_lock_and_duplicate_platform_is_rejected(self):
-        self.assertEqual(self.verify(), {"platforms": 2, "tools": 25, "libraries": 3, "reviewed_at": "2026-10-15"})
+        self.assertEqual(self.verify(), {"platforms": 2, "tools": 25, "libraries": 4, "reviewed_at": "2026-10-15"})
         duplicate = copy.deepcopy(self.packages["packages"][0])
         duplicate["tools"] = []
         self.packages["packages"].append(duplicate)
         self.write()
         self.rejected("absent or ambiguous")
+
+    def test_explicit_library_versions_match_compile_recipe(self):
+        expected = {lib["id"] for lib in self.lock["libraries"]}
+        self.assertIn("ArduinoECCX08@1.4.1", expected)
+        workflow = (ROOT / ".github/workflows/sensor-qualification.yml").read_text()
+        install, = [line for line in workflow.splitlines() if " lib install " in line]
+        deps = install.split(" lib install ", 1)[1].split()
+        self.assertEqual(deps[0], "--no-deps")
+        self.assertCountEqual(deps[1:], expected)
+        for path in ("tools/sensor-sdk-lock.json", "tools/verify_sensor_sdk_lock.py", "tools/test_sensor_sdk_lock.py"):
+            self.assertEqual(workflow.count("- '" + path + "'"), 2)
 
     def test_platform_artifact_or_dependency_change_is_rejected(self):
         self.packages["packages"][0]["platforms"][0]["checksum"] = "SHA-256:" + "0" * 64

@@ -87,7 +87,7 @@ format: review an old journal before explicitly initializing a new enrollment.
 Do not reset sequences to replay work. `HTTPS_PORT` defaults to 443 and supports
 a configured forwarded port. The documented qualification toolchain targets are
 Arduino CLI 1.5.1, Arduino SAMD 1.8.14, ESP32 core 3.3.12, WiFiNINA 1.9.1,
-ArduinoBearSSL 1.7.5 and FlashStorage 1.0.0. `tools/qualify_sensor_examples.py`
+ArduinoBearSSL 1.7.5, ArduinoECCX08 1.4.1 and FlashStorage 1.0.0. `tools/qualify_sensor_examples.py`
 can compile against explicitly supplied local SDKs; it downloads nothing and
 uploads no firmware. Source checks do not verify compilation, flash durability,
 TLS clocks or physical inputs.
@@ -100,7 +100,7 @@ Heartbeat JSON contains only `operation:"heartbeat"`, `request_id`, integer `sen
 
 The Pi client requires both config `enabled:true` and `--send`; keep its enrollment config and durable state private. ESP32 requires reviewed Wi-Fi, CA and enrollment values plus `ENABLE_SEND=true`; pending state uses Preferences. Arduino requires the PBX issuer in WiFiNINA's certificate store, a unique reviewed `DEVICE_ID`, explicit one-time `INITIALIZE_NEW_JOURNAL`, then that initialization flag must return false. Corrupt/uninitialized journals fail closed. Heartbeats do not rewrite Arduino flash sequence storage. Inspect pending expired activations against server history; never erase replay evidence to force a retry.
 
-Optional client dependencies are not vendored or installed: gpiozero BSD-3-Clause; Arduino-ESP32 core LGPL-2.1 (framework crypto retains its upstream notices); WiFiNINA LGPL-2.1-or-later; ArduinoBearSSL MIT; FlashStorage LGPL-2.1-or-later. Preserve upstream licenses for any separately built/distributed firmware. [gpiozero license](https://github.com/gpiozero/gpiozero/blob/master/LICENSE.rst), [ESP32 license](https://github.com/espressif/arduino-esp32/blob/master/LICENSE.md), [WiFiNINA notice](https://github.com/arduino-libraries/WiFiNINA/blob/master/src/WiFiSSLClient.h), [ArduinoBearSSL license](https://github.com/arduino-libraries/ArduinoBearSSL/blob/master/LICENSE), [FlashStorage notice](https://github.com/cmaglie/FlashStorage/blob/master/src/FlashStorage.h)
+Optional client dependencies are not vendored or installed: gpiozero BSD-3-Clause; Arduino-ESP32 core LGPL-2.1 (framework crypto retains its upstream notices); WiFiNINA LGPL-2.1-or-later; ArduinoBearSSL MIT, ArduinoECCX08 LGPL-2.1, FlashStorage LGPL-2.1-or-later. Preserve upstream licenses for any separately built/distributed firmware. [gpiozero license](https://github.com/gpiozero/gpiozero/blob/master/LICENSE.rst), [ESP32 license](https://github.com/espressif/arduino-esp32/blob/master/LICENSE.md), [WiFiNINA notice](https://github.com/arduino-libraries/WiFiNINA/blob/master/src/WiFiSSLClient.h), [ArduinoBearSSL license](https://github.com/arduino-libraries/ArduinoBearSSL/blob/master/LICENSE), [FlashStorage notice](https://github.com/cmaglie/FlashStorage/blob/master/src/FlashStorage.h)
 
 ## CAP export and authorized IPAWS bridge
 

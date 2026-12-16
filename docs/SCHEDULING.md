@@ -1,5 +1,7 @@
 # Scheduled delivery and recovery
 
+In 0.2.5-beta, an iCalendar holiday import requires exactly one `VERSION:2.0` at calendar level. An all-day event can include a language-tagged summary such as `SUMMARY;LANGUAGE=es:Año nuevo`.
+
 Choose **Weekdays, holidays and overrides** in the schedule editor to define a
 calendar pattern. The initial date/time supplies the normal local start time;
 select weekdays and an inclusive final date. Add holiday ranges to skip dates,

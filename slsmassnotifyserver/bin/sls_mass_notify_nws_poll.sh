@@ -742,6 +742,7 @@ load_central_config() {
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do
     case "$key" in
       NWS_ALERT_RECIPIENT) NWS_ALERT_RECIPIENTS+=("$value") ;;
+      NWS_OPTIONAL_EVENT) ALERT_SOUNDS["$value"]="supported" ;;
 		NWS_DESKTOP_CLIENT) NWS_DESKTOP_RECIPIENTS+=("$value") ;;
 		NWS_ZONE_EMAIL_RECIPIENT) NWS_ZONE_EMAIL_RECIPIENTS+=("$value") ;;
       QUIET_HOURS_CRITICAL_EVENT) critical_events+=("$value") ;;
@@ -1893,11 +1894,11 @@ printf '%s\n' "$PARSED_ALERTS" | while IFS=$'\t' read -r ALERT_ID EVENT SEVERITY
   if [ -n "${ALERT_SOUNDS[$EVENT]+_}" ]; then
     echo "$(date): Matched supported NWS event — using Piper TTS" >> "$LOG"
   else
-    echo "$(date): Skipping '$EVENT' — unsupported event for Mass Notifications audio (severity: $SEVERITY)" >> "$LOG"
+    echo "$(date): Skipping '$EVENT' — event not enabled for any Mass Notify channel (severity: $SEVERITY)" >> "$LOG"
     update_status "$(printf '{"last_delivery_at":%s,"last_delivery_status":"skipped_unsupported","last_delivery_source":"nws","last_delivery_event":%s,"last_delivery_message":%s,"last_delivery_alert_id":%s}' \
       "$(json_string "$(timestamp_now)")" \
       "$(json_string "$EVENT")" \
-      "$(json_string "Skipped ${EVENT}; event is not enabled in supported NWS event list.")" \
+      "$(json_string "Skipped ${EVENT} on all channels. Review Additional NWS events in Weather Alerts.")" \
       "$(json_string "$ALERT_ID")")"
     continue
   fi

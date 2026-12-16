@@ -8,11 +8,22 @@ Send a page to desk phones, show a message on desktops, and notify people by ema
 
 **[0.2.4-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.4-beta)** · FreePBX 17 · Debian 12 (amd64) · [Changelog](CHANGELOG.md)
 
-**New in 0.2.4-beta** · Confirm a dial-in alert during the prompt, receive the return page on the same phone and preview a drill before sending it. [See all changes](CHANGELOG.md#024-beta)
+**0.2.5-beta is unpublished.** This candidate preserves your FreePBX backup job selections, checks recording capacity before import and keeps overflow alerts available on wall displays. [Review the changes](CHANGELOG.md#025-beta-unpublished). The installation commands below use the published release.
 
 > **Beta software.** Test your phones, desktop clients and delivery providers before use. Do not rely on SLL for emergency or life-safety alerts.
 
 [Install or update](#install-or-update) · [Requirements](#requirements) · [Features](#features) · [Service commands](#service-commands) · [Documentation](#documentation)
+
+## Additional weather alerts in 0.2.5-beta
+
+Under **Weather Alerts → Additional NWS events**, select the products you want and review each zone’s recipients before applying. These choices apply to every matching zone. None are selected on upgrade.
+
+| Optional products | Display priority | Default quiet-hours bypass |
+| --- | --- | --- |
+| Blizzard Warning, Extreme Cold Warning, Extreme Wind Warning, Fire Warning, Freeze Warning, Snow Squall Warning | Urgent | No |
+| Dust Advisory, Storm Surge Watch, Tsunami Watch | Notice | No |
+
+Unselected and unsupported event types are skipped on every channel. Check the event name in Notification Logs. Selecting a product does not add recipients or grant a quiet-hours exception.
 
 ## Choose where to manage announcements
 

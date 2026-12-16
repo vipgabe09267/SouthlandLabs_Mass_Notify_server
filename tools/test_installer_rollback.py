@@ -41,7 +41,7 @@ STATIC_MUTATION_STARTED=1
 HAD_EXISTING_MODULE=1
 MODULE_WAS_ENABLED=1
 INSTALL_NOTIFICATION_SIDE_EFFECTS=0
-[[ "$scenario" != fresh && "$scenario" != fresh-unrecorded-swap ]] || HAD_EXISTING_MODULE=0
+[[ "$scenario" != fresh* ]] || HAD_EXISTING_MODULE=0
 [[ "$scenario" != pre-activation ]] || MODULE_ACTIVATED=0
 [[ "$scenario" != fresh-unrecorded-swap ]] || MODULE_ACTIVATED=0
 log() { printf '%s\n' "$*" >>"$fixture/messages.log"; }
@@ -65,7 +65,16 @@ refresh_module_install() { printf 'FORBIDDEN old install\n' >>"$LOG_FILE"; retur
 sign_touched_modules() { printf 'FORBIDDEN signer\n' >>"$LOG_FILE"; return 99; }
 restore_module_registration() {
   printf 'restore-module-registration\n' >>"$LOG_FILE"
-  [[ "$scenario" != registration-failure ]] || return 8
+  [[ "$scenario" != *registration-failure ]] || return 8
+}
+# The native helper has its own PHP integration fixture. Keep arbitrary PHP,
+# fwconsole and module hooks forbidden throughout this rollback harness.
+refresh_fresh_module_hooks() {
+  if [[ -e "$fixture/admin/modules/slsmassnotifyserver" || -L "$fixture/admin/modules/slsmassnotifyserver" ]]; then
+    printf 'FORBIDDEN hook refresh while module still exists\n' >>"$LOG_FILE"
+    return 99
+  fi
+  printf 'refresh-fresh-hooks\n' >>"$LOG_FILE"
 }
 if [[ "$scenario" == move-failure ]]; then
   restore_previous_module_tree() { return 19; }
@@ -150,6 +159,11 @@ class RollbackTests(unittest.TestCase):
             self.assertEqual((fixture/'download').exists(),scenario=='config-failure')
             log=(fixture/'commands.log').read_text() if (fixture/'commands.log').exists() else ''
             self.assertNotIn('FORBIDDEN',log)
+            if scenario in ('fresh', 'fresh-unrecorded-swap'):
+                self.assertEqual(log.count('refresh-fresh-hooks'), 1)
+                self.assertIn('restore-module-registration\nrefresh-fresh-hooks\nrestored-asterisk-config:', log)
+            else:
+                self.assertNotIn('refresh-fresh-hooks', log)
             if scenario == 'config-failure':
                 self.assertNotIn('static-restore', log)
                 self.assertEqual(config.read_text(),'changed by failed install')
@@ -175,7 +189,7 @@ class RollbackTests(unittest.TestCase):
                 self.assertNotIn('previous module directory could not be restored', (fixture / 'messages.log').read_text())
 
     def test_static_recovery_never_runs_old_module_hooks(self):
-        for scenario in ('normal','fresh','fresh-unrecorded-swap','pre-activation','config-failure','registration-failure','move-failure','repeated-recovery'):
+        for scenario in ('normal','fresh','fresh-unrecorded-swap','fresh-registration-failure','pre-activation','config-failure','registration-failure','move-failure','repeated-recovery'):
             with self.subTest(scenario=scenario): self.run_scenario(scenario)
 
 

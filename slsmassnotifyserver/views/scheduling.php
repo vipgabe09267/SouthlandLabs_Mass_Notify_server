@@ -433,6 +433,7 @@ $defaultOccurrenceLocal = $nextPbxHour->setTime((int)$nextPbxHour->format('H'), 
 	var form = document.getElementById('sls-schedule-form');
 	var createButton = document.getElementById('sls-schedule-create');
 	var occurrenceList = document.getElementById('sls-occurrence-list');
+	var otherDates = document.createDocumentFragment();
 	var occurrenceAdd = document.getElementById('sls-occurrence-add');
 	var recurrence = document.getElementById('sls-schedule-recurrence');
 	var dateHelp = document.getElementById('sls-schedule-date-help');
@@ -472,6 +473,15 @@ $defaultOccurrenceLocal = $nextPbxHour->setTime((int)$nextPbxHour->format('H'), 
 		}
 		return defaults.occurrence;
 	}
+	function labelOccurrences() {
+		occurrenceList.querySelectorAll('.sls-occurrence-row').forEach(function(row, i) {
+			var dateLabel = <?php echo json_encode(_('Date and time')); ?> + ' ' + (i + 1);
+			var input = row.querySelector('input');
+			input.setAttribute('aria-label', dateLabel);
+			input.setAttribute('aria-describedby', 'sls-schedule-date-help');
+			row.querySelector('button').setAttribute('aria-label', <?php echo json_encode(_('Remove')); ?> + ' ' + dateLabel);
+		});
+	}
 	function addOccurrence(value) {
 		var row = document.createElement('div');
 		row.className = 'sls-occurrence-row';
@@ -481,6 +491,7 @@ $defaultOccurrenceLocal = $nextPbxHour->setTime((int)$nextPbxHour->format('H'), 
 		input.name = 'schedule_occurrences[]';
 		input.required = true;
 		input.min = <?php echo json_encode((new \DateTimeImmutable('now', $pbxTimezone))->modify('-1 minute')->format('Y-m-d\TH:i')); ?>;
+		input.dataset.minimum = input.min;
 		input.value = value || localDefaultDateTime();
 		var remove = document.createElement('button');
 		remove.type = 'button';
@@ -489,21 +500,30 @@ $defaultOccurrenceLocal = $nextPbxHour->setTime((int)$nextPbxHour->format('H'), 
 		remove.appendChild(document.createTextNode(<?php echo json_encode(_('Remove')); ?>));
 		remove.addEventListener('click', function() {
 			row.parentNode.removeChild(row);
+			labelOccurrences();
 			if (!occurrenceList.children.length) addOccurrence('');
 		});
 		row.appendChild(input);
 		row.appendChild(remove);
 		occurrenceList.appendChild(row);
+		labelOccurrences();
 	}
 	function renderRecurrenceOptions() {
 		var repeating = recurrence && recurrence.value !== 'none';
 		var calendar = recurrence && recurrence.value === 'calendar';
-		occurrenceList.querySelectorAll('input').forEach(function(input){if(calendar)input.removeAttribute('min');});
+		// Keep additional dates outside the form while only the first date applies.
 		if (repeating) {
 			while (occurrenceList.children.length > 1) {
-				occurrenceList.removeChild(occurrenceList.lastElementChild);
+				otherDates.appendChild(occurrenceList.children[1]);
 			}
+		} else {
+			occurrenceList.appendChild(otherDates);
 		}
+		occurrenceList.querySelectorAll('input').forEach(function(input) {
+			if (calendar) input.removeAttribute('min');
+			else input.min = input.dataset.minimum;
+		});
+		labelOccurrences();
 		if (occurrenceAdd) occurrenceAdd.style.display = repeating ? 'none' : '';
 		Array.prototype.forEach.call(occurrenceList.querySelectorAll('.sls-occurrence-remove'), function(button) {
 			button.style.display = repeating ? 'none' : '';
@@ -543,6 +563,7 @@ $defaultOccurrenceLocal = $nextPbxHour->setTime((int)$nextPbxHour->format('H'), 
 		if (previewMessage && message) previewMessage.textContent = message.value.trim() || 'Announcement text';
 	}
 	function resetEditor() {
+		otherDates = document.createDocumentFragment();
 		form.reset();
 		if(document.getElementById('sls-calendar-panel').slsCalendar)document.getElementById('sls-calendar-panel').slsCalendar.reset();
 		document.getElementById('sls-schedule-email-recipient-ids').slsEmailSelection([]);

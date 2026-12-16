@@ -160,7 +160,19 @@ php_admin_value error_log "{cls.server_root}/php-error.log"
         os.chown(temporary,cls.runtime.pw_uid,cls.runtime.pw_gid);temporary.chmod(0o640);temporary.replace(path)
 
     @classmethod
-    def events(cls,events):cls.write_state('sipnotify/sipnotify_events.jsonl',b''.join(json.dumps(e).encode()+b'\n' for e in events))
+    def events(cls, events):
+        # Match the writer's ordering so active readers never race an
+        # uncoordinated fixture rename during reconnects.
+        name = 'sipnotify/sipnotify_events.jsonl'
+        path = DATA/name
+        lock = path.with_name(path.name+'.lock')
+        with lock.open('a+b') as guard:
+            os.fchown(guard.fileno(), cls.runtime.pw_uid, cls.runtime.pw_gid)
+            os.fchmod(guard.fileno(), 0o640)
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            with path.open('a+b') as journal:
+                fcntl.flock(journal, fcntl.LOCK_EX)
+                cls.write_state(name, b''.join(json.dumps(e).encode()+b'\n' for e in events))
 
     @classmethod
     def event(cls,name,recipients):

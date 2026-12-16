@@ -38,21 +38,28 @@
                 var controller = new AbortController(), timer = setTimeout(function () { controller.abort(); }, 10000);
                 try {
                     var response = await fetch(endpoint, {method: 'POST', credentials: 'same-origin', cache: 'no-store', body: params, signal: controller.signal});
+                    if (response.redirected || !/application\/json/i.test(response.headers.get('content-type') || '')) {
+                        throw new Error('Recording search needs a new session. Reload the page and sign in again.');
+                    }
                     var page = await response.json();
                     if (!response.ok || !page.success || !Array.isArray(page.items)) throw new Error(page.message || 'The recording catalogue is unavailable.');
                     var chosen = select.value, selected = select.selectedOptions[0];
                     var chosenLabel = selected ? selected.textContent : chosen;
                     if (!append) group.replaceChildren();
+                    var known = new Set(Array.from(group.children, function (option) { return option.value; }));
+                    var batch = document.createDocumentFragment();
                     page.items.forEach(function (item) {
                         if (typeof item.value !== 'string' || typeof item.label !== 'string') return;
-                        if ([].some.call(group.children, function (option) { return option.value === item.value; })) return;
-                        var option = document.createElement('option'); option.value = item.value; option.textContent = item.label; group.appendChild(option);
+                        if (known.has(item.value)) return;
+                        known.add(item.value);
+                        var option = document.createElement('option'); option.value = item.value; option.textContent = item.label; batch.appendChild(option);
                     });
-                    if (chosen.indexOf('system:') === 0 && ![].some.call(group.children, function (option) { return option.value === chosen; })) {
+                    group.appendChild(batch);
+                    if (chosen.indexOf('system:') === 0 && !known.has(chosen)) {
                         var pinned = document.createElement('option'); pinned.value = chosen; pinned.textContent = chosenLabel; group.prepend(pinned);
                     }
                     select.value = chosen; currentQuery = query; offset = page.next_offset; notice(page);
-                } catch (error) { status.textContent = error.name === 'AbortError' ? 'Recording search timed out. Try again.' : error.message; }
+                } catch (error) { status.textContent = error.name === 'AbortError' ? 'Recording search timed out. Try again.' : error instanceof SyntaxError ? 'Invalid recording search response. Reload the page and try again.' : error.message; }
                 finally { clearTimeout(timer); busy = false; search.disabled = more.disabled = false; }
             }
             search.addEventListener('click', function () { load(false); }); more.addEventListener('click', function () { load(true); });

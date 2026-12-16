@@ -328,3 +328,8 @@ Malformed/missing information from a trusted proxy is rejected; forwarded hostna
 are never trusted. Credential/proxy management requires the authenticated PBX admin.
 
 Missing or stale worker/storage snapshots must remain unconfirmed for two minutes before a system email is sent. Dashboard diagnostics remain immediate. A brief recovery clears the pending observation; a confirmed disk, audit or delivery failure retains its normal reporting. Lock contention during retention is deferred without generating a failure alert.
+
+
+## Wall displays in 0.2.5-beta
+
+The Labs wall display keeps up to 1,000 unexpired messages in memory, newest first. It shows ten per group, rotates automatically and lets the viewer pause or change groups. Messages still expire when paused. A capacity warning appears if the oldest messages must be dropped early. Disconnecting, leaving the page or losing access clears the cards. A client receipt records software delivery. A short-lived message can expire before its group appears.

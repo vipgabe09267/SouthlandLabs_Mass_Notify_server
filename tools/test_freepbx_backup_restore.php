@@ -64,6 +64,7 @@ namespace FreePBX\modules\Backup {
 		protected $FreePBX;
 		protected $tmpdir;
 		protected $transactionId;
+		public $data = [];
 		private $configs;
 		private $files;
 
@@ -417,6 +418,8 @@ namespace {
 
 	$fakeSnapshotModule = new class {
 		public $restoreArguments = null;
+		public $repairs = [];
+		public function postRestoreHook($id) { $this->repairs[] = $id; }
 		public function createFreePbxBackupSnapshot($transaction)
 		{
 			return [
@@ -447,12 +450,22 @@ namespace {
 	$restoreAdapter->runRestore();
 	slsAssert(($fakeSnapshotModule->restoreArguments[3] ?? '') === 'tx-restore', 'Restore adapter did not forward its transaction ID.');
 
+	slsAssert(!$fakeSnapshotModule->repairs, 'An unknown restore type must await the native hook.');
+	$restoreAdapter->data['backupInfo'] = ['modules' => ['slsmassnotifyserver', 'core']];
+	$restoreAdapter->runRestore();
+	slsAssert(!$fakeSnapshotModule->repairs, 'Multi-module repair ran before other modules completed.');
+	$restoreAdapter->data['backupInfo'] = ['module' => ['rawname' => 'slsmassnotifyserver'], 'moddata' => ['dependencies' => ['recordings']]];
+	$restoreAdapter->runRestore();
+	slsAssert($fakeSnapshotModule->repairs === ['tx-restore'], 'Single-module restore left integration repair pending.');
+
 	$fakeBackupJobs = new class {
 		public $data = [
 			'backupList' => ['module-job' => true, 'files-only-job' => true],
 			'modules_module-job' => ['core' => true, 'recordings' => true],
 			'modules_files-only-job' => [],
 		];
+		public $storage = [];
+		public function getStorageById($id) { return $this->storage[$id] ?? []; }
 		public $changes = [];
 		public function getAll($id)
 		{
@@ -474,13 +487,24 @@ namespace {
 	$fakeEnrollmentFreePbx->Backup = $fakeBackupJobs;
 	$enrollmentModule = new \FreePBX\modules\Slsmassnotifyserver($fakeEnrollmentFreePbx);
 	$enrollment = $enrollmentModule->ensureFreePbxBackupEnrollment();
-	slsAssert(($enrollment['changed'] ?? 0) === 1, 'Module-based FreePBX backup job was not enrolled.');
-	slsAssert(count($fakeBackupJobs->changes) === 1 && $fakeBackupJobs->changes[0][2] === 'modules_module-job', 'Custom-files-only job was unexpectedly modified.');
+	slsAssert($enrollment['success'] && $enrollment['changed'] === 0 && !$fakeBackupJobs->changes,
+		'Installation must preserve module-based and custom-only jobs.');
+	$fakeBackupJobs->data['modules_module-job']['slsmassnotifyserver'] = false;
+	slsAssert($enrollmentModule->ensureFreePbxBackupEnrollment()['enrolled'] === 0 && !$fakeBackupJobs->changes,
+		'Explicit backup exclusions must survive repair.');
+	$fakeBackupJobs->data['modules_module-job']['slsmassnotifyserver'] = true;
+	$health = $enrollmentModule->getFreePbxBackupHealth();
+	slsAssert($health['state'] === 'warning' && $health['enrolled'] === 1 && !$health['with_storage'],
+		'A selected job without a destination cannot provide backup coverage.');
+	$fakeBackupJobs->storage['module-job'] = ['Local_fixture'];
+	$health = $enrollmentModule->getFreePbxBackupHealth();
+	slsAssert($health['state'] === 'ok' && $health['with_storage'] === 1 && !$fakeBackupJobs->changes,
+		'Health must read the existing storage selection without editing the job.');
 	$removeEnrollment = (new \ReflectionClass($enrollmentModule))->getMethod('removeFreePbxBackupEnrollment');
 	$removeEnrollment->setAccessible(true);
 	$removeEnrollment->invoke($enrollmentModule);
-	slsAssert(count($fakeBackupJobs->changes) === 2
-		&& $fakeBackupJobs->changes[1] === ['slsmassnotifyserver', false, 'modules_module-job'],
+	slsAssert(count($fakeBackupJobs->changes) === 1
+		&& $fakeBackupJobs->changes[0] === ['slsmassnotifyserver', false, 'modules_module-job'],
 		'Uninstall did not remove only the stale Mass Notifications module selection.');
 
 	$emptyBackupJobs = new class {
@@ -498,10 +522,10 @@ namespace {
 	};
 	$emptyJobsFreePbx->Backup = $emptyBackupJobs;
 	$emptyJobsHealth = (new \FreePBX\modules\Slsmassnotifyserver($emptyJobsFreePbx))->getFreePbxBackupHealth();
-	slsAssert(($emptyJobsHealth['state'] ?? '') === 'ok'
+	slsAssert(($emptyJobsHealth['state'] ?? '') === 'warning'
 		&& ($emptyJobsHealth['native_adapter'] ?? false) === true
 		&& (int)($emptyJobsHealth['jobs'] ?? -1) === 0,
-		'A fresh PBX with a discoverable native adapter and no administrator-defined backup jobs was incorrectly reported as faulty.');
+		'An available adapter alone does not provide a retained backup.');
 
 	echo "FreePBX native backup/restore tests passed.\n";
 }

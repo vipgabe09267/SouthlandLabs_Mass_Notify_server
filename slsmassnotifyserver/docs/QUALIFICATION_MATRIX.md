@@ -1,6 +1,12 @@
 # Qualification boundaries
 
-## 0.2.4-beta (unpublished)
+## 0.2.5-beta (unpublished)
+
+The local candidate adds checks for interrupted fresh installs, retained backup files, single-module restore, recording limits, calendar imports, desktop streams and display overflow. The release and hardware results below apply to the versions named in each section. A software receipt records delivery to the display client. It cannot establish that an operator saw the message.
+
+## 0.2.4-beta (published)
+
+[Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.4-beta) · [Installation requirements](../INSTALL.md#administration-modes)
 
 The private Asterisk test calls the shortcut through the FreePBX internal includes. It checks that 2 cancels and that 1 during a three-second prompt queues one event. A private worker claims the event and checks the selected extension. The fixture verifies that the caller disconnected before dispatch, then sends audio back to that loopback extension and checks Asterisk playback. It uses no production trunks or handsets.
 
@@ -9,6 +15,17 @@ The incident editor test checks the saved audio mode and both tone fields. A pri
 The trigger fixtures cover signed sensor and panic requests, emergency-call observations and CAP feeds. A private PHP worker submits generated commands to local BrightSign and PATLITE test receivers and runs reviewed scripts. A disposable networkless Debian guest checks restricted Bash and Node.js execution. Physical devices and the site's external providers still require local acceptance.
 
 Chromium checks all four source editors, all three action editors, one-time enrollment, drill previews and coordination settings. The CAP export checks parse downloaded XML and pass alerts, updates and cancellations through the input parser. These checks do not qualify an external warning authority or remove the Enterprise Labs restrictions.
+
+The isolated build passed 486 suites. The restricted-script case ran in a separate guest with bubblewrap, and the host timezone catalogue was checked separately. A private upgrade from an earlier 0.2.4-beta build preserved settings, recordings, history and scheduled jobs. All 2,643 module files and 98 runtime files matched the signed package. Doctor passed 16 checks. Another 20 suites passed against isolated copies of the installed files.
+
+| Release file | SHA-256 |
+| --- | --- |
+| install_bootstrap.sh | `6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d10837bba930114` |
+| install_release.sh | `75101ba7674d76b84b632b3f65153c3ee0913ec4732888e1f723d45b46113600` |
+| slsmassnotifyserver-0.2.4-beta.tgz | `d861bfe991b939ba3a1c039b29b18a304636af93e001c5acc0951db3261feccd` |
+| sll-admin.html | `22feaa7b87a67f758f4858eca6e781a88f3dd869f173ab3ddb87d83f25e505b4` |
+| release-manifest.json | `118ddeaeb7868455778f2932b9548825f1b18b647e71670a8660ce6fa19ca610` |
+| release-manifest.sig | `088ac06a94649f2aa608f4ef5f917b3cf3b6a420ced2925ad0722e2fc31f289d` |
 
 ## 0.2.3-beta (published)
 
@@ -46,7 +63,7 @@ Two deterministic builds reproduced the package below. All 2,624 packaged files 
 
 ## 0.2.1-beta
 
-The published package passed its upgrade from 0.2.0-beta and all 16 installation health checks on the acceptance PBX. Disposable FreePBX 17 systems covered fresh installation, custom admin ports, offline recovery after a power cut, and uninstall. The isolated build ran 485 suites. The [installer audit](INSTALLER_0.2.1_AUDIT.md) records conditional skips, hardware coverage and site limitations.
+The published package passed its upgrade from 0.2.0-beta and all 16 installation health checks on the acceptance PBX. Disposable FreePBX 17 systems covered fresh installation, custom admin ports, offline recovery after a power cut, and uninstall. The isolated build ran 485 suites. The [installer audit](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/blob/f9c430a6d1915053f8b576fb676dad5ec190e150/docs/INSTALLER_0.2.1_AUDIT.md) records conditional skips, hardware coverage and site limitations.
 
 | Release file | SHA-256 |
 | --- | --- |

@@ -6,7 +6,30 @@ namespace SLS\MassNotify;
 final class SystemRecordings
 {
     public const FORMATS = ['wav', 'wav49', 'ulaw', 'alaw', 'gsm', 'sln', 'sln16', 'g722'];
-    private const MAX_DECODED_BYTES = 20 * 1024 * 1024;
+    public const MAX_CUSTOM_TONES = 100;
+    public const MAX_TONE_BYTES = 20 * 1024 * 1024;
+    public const MAX_TOTAL_BYTES = 200 * 1024 * 1024;
+    public const BUNDLED = ['opening_Paging_Tone_Opening', 'closing_Paging_Tone_Closing', 'opening_NWS_alert', 'opening_Lightning_alert'];
+    private const MAX_DECODED_BYTES = self::MAX_TONE_BYTES;
+
+    /** Caller holds the tone directory lock through the final rename. */
+    private static function checkCapacity(string $tones, string $target, int $size): void
+    {
+        $count = 1;
+        $total = $size;
+        foreach (new \FilesystemIterator($tones, \FilesystemIterator::SKIP_DOTS) as $file) {
+            $name = $file->getFilename();
+            if ($name[0] === '.' || !str_ends_with($name, '.wav') || $file->getPathname() === $target
+                || in_array(substr($name, 0, -4), self::BUNDLED, true)) { continue; }
+            if ($file->isLink() || !$file->isFile() || $file->getSize() > self::MAX_TONE_BYTES) {
+                throw new \InvalidArgumentException('Review the custom tone files before importing. A file cannot be backed up.');
+            }
+            $total += $file->getSize();
+            if (++$count > self::MAX_CUSTOM_TONES || $total > self::MAX_TOTAL_BYTES) {
+                throw new \InvalidArgumentException('This import would exceed the native backup limit of 100 custom tones or 200 MiB. Reuse an imported recording or archive unused tones first.');
+            }
+        }
+    }
 
     private static function unlinkSame(string $path, $identity): bool
     {
@@ -31,10 +54,10 @@ final class SystemRecordings
     /** Read a bounded page; truncation is explicit instead of hiding recordings. */
     public static function cataloguePage(string $directory, array $labels = [], string $query = '', int $offset = 0, int $limit = 100, ?string $cacheFile = null): array
     {
-        if ($offset < 0 || $offset > 5000 || $limit < 1 || $limit > 500 || strlen($query) > 200) {
+        if ($offset < 0 || $offset > 5000 || $limit < 1 || $limit > 500 || strlen($query) > 800 || !mb_check_encoding($query, 'UTF-8') || mb_strlen($query, 'UTF-8') > 200) {
             throw new \InvalidArgumentException('Recording search or page limits are invalid.');
         }
-        $identity = hash('sha256', $directory . "\0" . json_encode($labels, JSON_THROW_ON_ERROR));
+        $identity = hash('sha256', 'v2:' . $directory . "\0" . json_encode($labels, JSON_THROW_ON_ERROR));
         $index = self::cachedCatalogue($cacheFile, $identity);
         if ($index === null) {
             $index = self::scanCatalogue($directory, $labels);
@@ -42,7 +65,7 @@ final class SystemRecordings
         }
         $rows = $index['items']; $query = trim($query);
         if ($query !== '') {
-            $rows = array_values(array_filter($rows, static fn($row) => stripos($row['label'], $query) !== false || stripos($row['value'], $query) !== false));
+            $rows = array_values(array_filter($rows, static fn($row) => mb_stripos($row['label'], $query, 0, 'UTF-8') !== false || stripos($row['value'], $query) !== false));
         }
         $total = count($rows); $end = min($total, $offset + $limit);
         return array_merge($index, ['items'=>array_slice($rows, $offset, $limit), 'total'=>$total,
@@ -53,21 +76,21 @@ final class SystemRecordings
     private static function scanCatalogue(string $directory, array $labels): array
     {
         $root = realpath($directory);
-        $result = ['items'=>[], 'scan_complete'=>false, 'truncated'=>false, 'observed_at'=>gmdate('c'), 'warning'=>''];
+        $result = ['items'=>[], 'scan_complete'=>false, 'truncated'=>false, 'skipped'=>0, 'observed_at'=>gmdate('c'), 'warning'=>''];
         if ($root === false) { $result['warning'] = 'The System Recordings directory is unavailable.'; return $result; }
         $root .= '/'; $seen = []; $count = 0; $deadline = microtime(true) + 2; $complete = true;
         $roots = array_merge(glob($root.'custom', GLOB_ONLYDIR) ?: [], glob($root.'*/custom', GLOB_ONLYDIR) ?: []);
         foreach ($roots as $custom) {
-            if (is_link($custom)) { continue; }
+            if (is_link($custom)) { $result['skipped']++; continue; }
             try {
                 $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($custom, \FilesystemIterator::SKIP_DOTS));
                 $iterator->setMaxDepth(4);
                 foreach ($iterator as $file) {
                     if (++$count > 5000 || microtime(true) > $deadline) { $complete = false; break 2; }
                     $relative = substr($file->getPathname(), strlen($root));
-                    if (!self::validPath($relative) || $file->isLink() || !$file->isFile() || !$file->isReadable() || $file->getSize() < 1 || $file->getSize() > 20*1024*1024) { continue; }
+                    if (!self::validPath($relative) || $file->isLink() || !$file->isFile() || !$file->isReadable() || $file->getSize() < 1 || $file->getSize() > self::MAX_TONE_BYTES) { $result['skipped']++; continue; }
                     $resolved = $file->getRealPath(); $format = strtolower($file->getExtension());
-                    if (!$resolved || !str_starts_with($resolved, $root) || ($format === 'g722' && !is_executable('/usr/bin/ffmpeg'))) { continue; }
+                    if (!$resolved || !str_starts_with($resolved, $root) || ($format === 'g722' && !is_executable('/usr/bin/ffmpeg'))) { $result['skipped']++; continue; }
                     $base = preg_replace('/\.[^.]+$/', '', $relative); $key = $base;
                     $rank = array_search($format, self::FORMATS, true);
                     if (isset($seen[$key]) && $seen[$key]['rank'] <= $rank) { continue; }
@@ -84,6 +107,9 @@ final class SystemRecordings
         $result['items'] = array_map(static fn($r) => ['value'=>$r['value'], 'label'=>$r['label']], array_values($seen));
         $result['scan_complete'] = $complete; $result['truncated'] = !$complete;
         if (!$complete) { $result['warning'] = 'The recording scan reached its time or file limit. Some recordings are not listed; refine the recordings directory or retry after checking permissions.'; }
+        if ($result['skipped']) {
+            $result['warning'] = trim($result['warning'].' Skipped '.$result['skipped'].' recording entries. Check names, format, permissions and the 20 MiB limit. Use a WAV copy with a simple filename.');
+        }
         return $result;
     }
 
@@ -170,7 +196,7 @@ final class SystemRecordings
         if ($admission !== null) { $admission($workspace); }
         else { self::reserveGeneratedRecording($workspace); }
         $base = $tones.'/.import-'.bin2hex(random_bytes(16)); $input = $base.'.source.'.$format; $output = $base.'.wav';
-        $inputIdentity = null; $outputIdentity = null;
+        $inputIdentity = null; $outputIdentity = null; $directoryHandle = null;
         try {
             $mask = umask(0077);
             try { $handle = fopen($input, 'x+b'); } finally { umask($mask); }
@@ -204,6 +230,11 @@ final class SystemRecordings
             if ($code !== 0 || !is_array($outputIdentity) || ($outputIdentity['mode'] & 0170000) !== 0100000
                 || $outputIdentity['nlink'] !== 1 || $outputIdentity['size'] < 44 || $outputIdentity['size'] >= self::MAX_DECODED_BYTES
                 || !self::validCache($output)) { throw new \InvalidArgumentException('The System Recording could not be decoded. Upload a valid WAV recording and try again.'); }
+            $directoryHandle = @fopen($tones, 'r');
+            if (!$directoryHandle || !flock($directoryHandle, LOCK_EX | LOCK_NB)) {
+                throw new \RuntimeException('Another recording is being saved. Retry the import.');
+            }
+            self::checkCapacity($tones, $target, $outputIdentity['size']);
             clearstatcache(true, $output); $verifiedOutput = @lstat($output);
             clearstatcache(true, $target); $targetAtCommit = @lstat($target);
             if (!is_array($verifiedOutput) || $verifiedOutput['dev'] !== $outputIdentity['dev'] || $verifiedOutput['ino'] !== $outputIdentity['ino']
@@ -217,11 +248,15 @@ final class SystemRecordings
                 || $committed['nlink'] !== 1 || ($committed['mode'] & 0777) !== 0644) {
                 throw new \RuntimeException('The imported System Recording changed during activation. Preserve the tone directory for review.');
             }
-            $directoryHandle = @fopen($tones, 'r');
-            try { if (!$directoryHandle || (function_exists('fsync') && !fsync($directoryHandle))) { throw new \RuntimeException('The imported System Recording directory could not be synchronized.'); } }
-            finally { if ($directoryHandle) { fclose($directoryHandle); } }
+            if (function_exists('fsync') && !fsync($directoryHandle)) {
+                throw new \RuntimeException('The imported System Recording directory could not be synchronized.');
+            }
             return $name;
-        } finally { self::unlinkSame($input, $inputIdentity); self::unlinkSame($output, $outputIdentity); }
+        } finally {
+            if ($directoryHandle) { fclose($directoryHandle); }
+            self::unlinkSame($input, $inputIdentity);
+            self::unlinkSame($output, $outputIdentity);
+        }
     }
 
     private static function convertBounded(array $command): int

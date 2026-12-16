@@ -316,7 +316,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 							<label for="sls-advertised-host"><?php echo _('Desktop app and API hostname'); ?></label>
 							<div class="input-group"><span class="input-group-addon"><i class="fa fa-globe" aria-hidden="true"></i></span><input id="sls-advertised-host" aria-describedby="sls-host-purpose" name="advertised_pbx_host" class="form-control" maxlength="253" value="<?php echo htmlspecialchars($addressFields['host'], ENT_QUOTES, 'UTF-8'); ?>" disabled></div>
 							<p class="help-block" id="sls-host-purpose"><?php echo _('Use the HTTPS hostname your desktop app connects to. SLL also uses it for API links and phone images. Changing it leaves SIP registration unchanged.'); ?></p>
-							<p><?php echo _('FreePBX administration'); ?> <strong data-admin-origin style="overflow-wrap:anywhere"><?php echo _('Current browser address'); ?></strong> · <a href="#settings-administration"><?php echo _('Manage /sll-admin'); ?></a></p>
+							<p><?php echo _('FreePBX administration'); ?> <strong data-admin-origin style="overflow-wrap:anywhere"><?php echo _('Current browser address'); ?></strong> · <a href="#settings-administration" style="color:#12567b;text-decoration:underline"><?php echo _('Manage /sll-admin'); ?></a></p>
 							<label><input type="checkbox" id="sls-address-change" name="sls_address_change" value="1"> <?php echo _('Edit hostname and ports'); ?></label>
 							<div id="sls-address-editor" hidden>
 								<div class="sls-address-ports">
@@ -615,7 +615,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 				<div class="panel panel-warning" style="border-width: 2px;">
 					<div class="panel-heading"><strong><i class="fa fa-code text-warning" aria-hidden="true"></i> <?php echo _('Control API'); ?></strong><?php include __DIR__ . '/labs.php'; ?></div>
 					<div class="panel-body">
-						<p class="text-warning"><?php echo _('Remote management can send announcements, trigger NWS tests, read status/logs, and update normalized Mass Notifications config. Keep this disabled unless a trusted remote controller needs it.'); ?></p>
+						<p class="alert alert-warning" style="color:#614500;background:#fff5d6"><?php echo _('Remote management can send announcements, trigger NWS tests, read status/logs, and update normalized Mass Notifications config. Keep this disabled unless a trusted remote controller needs it.'); ?></p>
 						<div class="row">
 							<div class="col-md-3">
 								<div class="form-group">
@@ -798,7 +798,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 						<div class="row">
 							<div class="col-sm-6 col-md-3 form-group">
 								<label for="sls-update-pin"><?php echo _('Pinned version'); ?></label>
-								<input id="sls-update-pin" class="form-control" name="updates[pinned_version]" maxlength="19" placeholder="0.2.4-beta" value="<?php echo htmlspecialchars($updates['pinned_version'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" aria-describedby="sls-update-pin-help">
+								<input id="sls-update-pin" class="form-control" name="updates[pinned_version]" maxlength="19" placeholder="0.2.5-beta" value="<?php echo htmlspecialchars($updates['pinned_version'] ?? '', ENT_QUOTES, 'UTF-8'); ?>" aria-describedby="sls-update-pin-help">
 								<p id="sls-update-pin-help" class="help-block"><?php echo _('Optional exact version. Leave blank for the newest eligible release. An older pin holds the current installation; it does not downgrade it.'); ?></p>
 							</div>
 							<div class="col-sm-6 col-md-3 form-group">
@@ -934,7 +934,7 @@ foreach ((array)($settings['sipnotify']['format_overrides'] ?? []) as $extension
 							<form method="post" enctype="multipart/form-data" class="sls-maintenance-form" data-maintenance-action="config" data-confirm="<?php echo htmlspecialchars(_('Replace the Mass Notifications config? This requires Apply Config to become live.'), ENT_QUOTES, 'UTF-8'); ?>">
 								<input type="hidden" name="slsmassnotifyserver_csrf" value="<?php echo htmlspecialchars($csrfToken); ?>">
 								<input type="hidden" name="slsmassnotifyserver_action" value="import_config">
-								<div class="form-group"><label><?php echo _('Upload .config'); ?></label><input type="file" name="config_upload" accept=".config,application/json" required></div>
+								<div class="form-group"><label for="sls-upload-config-file"><?php echo _('Upload .config'); ?></label><input type="file" id="sls-upload-config-file" style="min-width:0;max-width:100%;width:100%;box-sizing:border-box" name="config_upload" accept=".config,application/json" required></div>
 								<div class="form-group"><label for="sls-import-passphrase"><?php echo _('Backup passphrase'); ?></label><input class="form-control" id="sls-import-passphrase" type="password" name="import_passphrase" maxlength="1024" autocomplete="off"><p class="help-block"><?php echo _('Required for an encrypted backup. Leave empty for an older unencrypted export. The file is authenticated and validated before changes are staged.'); ?></p></div>
 								<button type="submit" class="btn btn-danger"><?php echo _('Replace Config'); ?></button>
 							</form>

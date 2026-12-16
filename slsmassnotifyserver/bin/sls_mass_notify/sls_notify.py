@@ -267,6 +267,15 @@ def phone_visual_owner(extension, owner='', expected_owner='', directory=None, c
         os.close(directory_fd)
 
 ALERT_MAP = {
+    "Blizzard Warning": ("⚠ BLIZZARD WARNING", "yes"),
+    "Dust Advisory": ("⚠ DUST ADVISORY", "no"),
+    "Extreme Cold Warning": ("⚠ EXTREME COLD WARNING", "yes"),
+    "Extreme Wind Warning": ("⚠ EXTREME WIND WARNING", "yes"),
+    "Fire Warning": ("⚠ FIRE WARNING", "yes"),
+    "Freeze Warning": ("⚠ FREEZE WARNING", "yes"),
+    "Snow Squall Warning": ("⚠ SNOW SQUALL WARNING", "yes"),
+    "Storm Surge Watch": ("⚠ STORM SURGE WATCH", "no"),
+    "Tsunami Watch": ("⚠ TSUNAMI WATCH", "no"),
     "Tornado Warning": ("⚠ TORNADO WARNING", "yes"),
     "Tornado Watch": ("⚠ TORNADO WATCH", "yes"),
     "Tornado Emergency": ("⚠ TORNADO EMERGENCY", "yes"),
@@ -322,6 +331,12 @@ CRITICAL_EVENTS = {
 }
 
 URGENT_EVENTS = {
+    "Blizzard Warning",
+    "Extreme Cold Warning",
+    "Extreme Wind Warning",
+    "Fire Warning",
+    "Freeze Warning",
+    "Snow Squall Warning",
     "Tornado Watch",
     "Severe Thunderstorm Warning",
     "Red Flag Warning",
