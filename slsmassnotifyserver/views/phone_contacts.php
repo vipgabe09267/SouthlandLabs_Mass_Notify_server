@@ -4,6 +4,7 @@ $contactSeed=['voice'=>$settings['outbound_voice']['recipients']??[], 'sms'=>$se
     'blocked'=>$announcement_sms_usage['blocked_recipients']??[]];
 ?>
 <style>
+.sls-phone-contacts .text-warning { color:var(--contact-text) !important; font-weight:600; }
 .sls-phone-contacts{--contact-surface:var(--sls-surface,#fbfcfe);--contact-raised:var(--sls-raised,#fff);--contact-line:var(--sls-border,#dfe5ec);--contact-text:var(--sls-text,#334155);margin:18px 0;padding:18px;border:1px solid var(--contact-line);border-radius:8px;background:var(--contact-surface);color:var(--contact-text)}
 .sls-phone-contacts h3{margin:0 0 10px}.sls-phone-contacts .contact-row{border:1px solid var(--contact-line);border-radius:7px;background:var(--contact-raised);padding:14px;margin:12px 0}
 .sls-phone-contacts .contact-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}

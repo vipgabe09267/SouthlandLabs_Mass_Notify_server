@@ -23,6 +23,7 @@ foreach ($desktopClients as $desktopClient) {
 }
 ?>
 <style>
+#dashboard-sls-mass-notify-announcement .text-warning { color:#92400e !important; }
 #dashboard-sls-mass-notify-announcement {
 	padding: 5px 15px 10px;
 	color: inherit;

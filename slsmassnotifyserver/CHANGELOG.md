@@ -4,6 +4,7 @@
 
 ### Installation and recovery
 
+- Fixed fresh installation when the PBX has no English sound pack. Asterisk owns a newly created language directory. Existing language directories keep their permissions.
 - Fixed a FreePBX User Manager check that could reject Dedicated or Both during installation. A failed new install now refreshes the FreePBX module list and hooks before returning control to the Dashboard.
 - Installs and repairs leave backup selections alone. SLL warns when no job includes it, a selected job has no storage or its latest snapshot failed. A new [archive check](docs/RECOVERY.md#verify-a-retained-backup) catches missing and changed SLL files.
 - Fixed backups after an Operator Access change, restored the full encrypted configuration size allowance and queued integration repair after a single-module restore. Doctor reports unfinished repairs.
@@ -18,6 +19,7 @@
 
 ### Messages and administration
 
+- Improved warning contrast in the FreePBX paging, desktop readiness, recipient and integration views.
 - Queue lookups no longer scan the entire announcement history on every send. Interrupted writes leave a recoverable record, and a missing queue marker no longer lets an upgrade or cleanup overlook indexed work.
 - The beta and Enterprise Labs warnings explain the risks in plain language. Existing acknowledgments still apply. The Labs countdown pauses when you leave the tab.
 - Wall displays rotate groups of ten and offer previous, next and pause controls. System Recording searches retain the chosen item and explain incomplete results or expired sessions.

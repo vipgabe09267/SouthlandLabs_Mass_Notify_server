@@ -11,6 +11,7 @@ $desktopDiagnostics = array_values((array)($diagnostics['desktop_clients'] ?? []
 $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? []));
 ?>
 <style>
+.sls-help-page .text-warning { color:#92400e !important; }
 .sls-help-page { color:#334155; overflow-wrap:anywhere; }
 .sls-help-page h2 { font-size:29px; font-weight:700; margin:20px 0 12px; }
 .sls-help-section { background:#fff; border:1px solid #dfe5ec; border-radius:8px; margin:14px 0; min-width:0; }

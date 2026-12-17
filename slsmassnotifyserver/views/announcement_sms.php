@@ -10,7 +10,7 @@ try { $smsCallback=\SLS\MassNotify\Sms\Service::callbackUrl($settings); } catch 
 ?>
 <style>
 .sls-sms-editor{padding:18px;border:1px solid var(--sls-border,#dfe5ec);border-radius:8px;background:var(--sls-surface,#fbfcfe);color:var(--sls-text,#334155);margin:18px 0}
-.sls-sms-editor .text-warning{color:var(--sls-yellow,#92400e)}.sls-sms-editor h3{margin-top:0}.sls-sms-editor h4{margin:20px 0 12px;font-size:16px}
+.sls-sms-editor .text-warning{color:var(--sls-yellow,#92400e)!important}.sls-sms-editor h3{margin-top:0}.sls-sms-editor h4{margin:20px 0 12px;font-size:16px}
 .sls-sms-editor .text-muted,.sls-sms-editor .help-block{color:var(--sls-muted,#64748b)}
 .sls-sms-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 18px}
 .sls-sms-grid .form-group{margin-bottom:0}.sls-sms-grid label{display:block}.sls-sms-grid .form-control{width:100%;min-width:0}

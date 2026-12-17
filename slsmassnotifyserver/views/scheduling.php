@@ -224,6 +224,7 @@ $nextPbxHour = (new \DateTimeImmutable('now', $pbxTimezone))->modify('+1 hour');
 $defaultOccurrenceLocal = $nextPbxHour->setTime((int)$nextPbxHour->format('H'), 0)->format('Y-m-d\TH:i');
 ?>
 <style>
+.sls-schedule-modal .text-warning { color:#92400e !important; }
 .sls-schedule-page { color:#1f2937; }
 .sls-schedule-page .input-group > .form-control, .sls-schedule-modal .input-group > .form-control { min-width:0; width:1%; flex:1 1 0; }
 .sls-schedule-page .input-group > .input-group-addon, .sls-schedule-modal .input-group > .input-group-addon { flex:0 0 auto; width:auto; white-space:nowrap; }

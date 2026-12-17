@@ -33,6 +33,7 @@ $help = static function (string $id, string $text) use ($escape): void {
 };
 ?>
 <style>
+#sls-live-paging .text-warning { color:#92400e !important; }
 #sls-live-paging {padding-bottom:24px;color:#1f2937}
 #sls-live-paging [hidden] {display:none!important}
 #sls-live-paging .sls-paging-heading {display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:18px}

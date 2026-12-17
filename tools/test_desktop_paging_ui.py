@@ -103,6 +103,24 @@ class DesktopListenerEditor(unittest.TestCase):
                 page.on('pageerror', lambda exc: errors.append(str(exc)))
                 page.route('**/*', handle)
                 page.goto(url)
+                warning = page.get_by_text('No IVRs are available.', exact=False)
+                expect(warning).to_be_visible()
+                contrast = warning.evaluate("""element => {
+                    const light = value => {
+                        const [r,g,b] = value.match(/[0-9.]+/g).map(Number).map(v => v/255)
+                            .map(v => v <= 0.04045 ? v/12.92 : ((v+0.055)/1.055)**2.4)
+                        return 0.2126*r + 0.7152*g + 0.0722*b
+                    }
+                    const fg = light(getComputedStyle(element).color)
+                    for (let node = element; node; node = node.parentElement) {
+                        const color = getComputedStyle(node).backgroundColor
+                        if (!color.startsWith('rgb(')) continue
+                        const bg = light(color)
+                        return (Math.max(fg,bg)+0.05)/(Math.min(fg,bg)+0.05)
+                    }
+                    return 1.05/(fg+0.05)
+                }""")
+                self.assertGreaterEqual(contrast, 4.5)
 
                 def field(name):
                     return page.locator('#sls-paging-'+name)

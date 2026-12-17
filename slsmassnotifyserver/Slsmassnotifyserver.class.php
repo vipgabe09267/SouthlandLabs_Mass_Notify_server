@@ -8952,7 +8952,12 @@ PY;
 		$this->ensureOwnedDirectory(self::TTS_DIR, 0755);
 		$this->ensureOwnedDirectory(self::PIPER_DATA_DIR, 0750);
 		$this->ensureOwnedDirectory(self::PIPER_VOICE_DIR, 0755);
-		$this->ensureOwnedDirectory('/var/lib/asterisk/sounds/en', 0755);
+		// This directory also belongs to the PBX's sound packs. Preserve an
+		// existing owner and mode. The link helper opens each directory without
+		// following symlinks and checks the installed target.
+		if (@lstat('/var/lib/asterisk/sounds/en') === false) {
+			$this->ensureOwnedDirectory('/var/lib/asterisk/sounds/en', 0755);
+		}
 		$this->ensureAsteriskSoundLink('/var/lib/asterisk/sounds/en/' . self::ASTERISK_SOUND_PREFIX);
 		$this->ensureAsteriskSoundLink('/var/lib/asterisk/sounds/' . self::ASTERISK_SOUND_PREFIX);
 	}

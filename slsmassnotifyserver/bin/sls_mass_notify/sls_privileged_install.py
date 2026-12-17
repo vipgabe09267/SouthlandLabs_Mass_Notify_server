@@ -211,12 +211,15 @@ class Files:
             raise InstallError('noncanonical destination')
         return self.prefix.joinpath(*path.parts[1:])
 
-    def directory(self, path, *, create=False):
+    def directory(self, path, *, create=False, own_new_leaf=False):
         target = self.path(path)
         protected = str(path).startswith(('/usr/', '/etc/'))
+        if own_new_leaf and (protected or not create):
+            raise InstallError('service ownership requires an unprotected creation target')
+        parts = target.parts[1:]
         fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            for part in target.parts[1:]:
+            for depth, part in enumerate(parts, start=1):
                 created = False
                 if create:
                     try:
@@ -234,6 +237,8 @@ class Files:
                     # mkdir applies the caller's private umask. Honor the
                     # declared traversal mode only for ancestors we created;
                     # existing platform/private directories retain their mode.
+                    if own_new_leaf and depth == len(parts):
+                        os.fchown(fd, self.account.pw_uid, self.account.pw_gid)
                     os.fchmod(fd, 0o755)
             result, fd = fd, -1
             return result
@@ -1094,6 +1099,9 @@ class PrivilegedInstall:
             self.files.mkdir(path, 0o750, user=True)
         self.files.mkdir(DATA + '/event-log-recovery', 0o700, user=True)
         self.files.mkdir(DATA + '/sounds/voicemail', 0o700, user=True)
+        # FreePBX can start without a language pack. Create the shared directory
+        # before custom/ so it belongs to Asterisk only when we created it.
+        os.close(self.files.directory('/var/lib/asterisk/sounds/en', create=True, own_new_leaf=True))
         for path in (DATA + '/sounds', DATA + '/sounds/tones', DATA + '/sounds/tts', DATA + '/piper/voices',
                      WEB + '/sls_mass_notify', WEB + '/sls_mass_notify/assets', WEB + '/api/sipnotify', WEB + '/api/sls-mass-notify', WEB + '/mass-notify',
                      '/var/lib/asterisk/sounds/en/custom'):

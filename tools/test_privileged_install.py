@@ -122,6 +122,51 @@ class PrivilegedInstall(unittest.TestCase):
         self.fs.write(INSTALL.CONFIG,json.dumps(config).encode(),0o666,user=True)
         with self.assertRaises(INSTALL.InstallError):self.action.timezone()
         self.assertEqual(self.services.calls,[])
+    def test_missing_english_sound_directory_is_usable_by_module_activation(self):
+        # A newly provisioned PBX can have custom recordings but no English pack.
+        sounds = '/var/lib/asterisk/sounds'
+        self.fs.mkdir(sounds, 0o775, user=True)
+        self.fs.mkdir(sounds + '/custom', 0o775, user=True)
+        self.assertFalse(self.fs.path(sounds + '/en').exists())
+        self.action.prepare()
+        for name in ('/en', '/en/custom'):
+            info = self.fs.path(sounds + name).stat()
+            self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+                             (self.fs.account.pw_uid, self.fs.account.pw_gid, 0o755))
+        # The PHP activation step runs under the Asterisk account and must be
+        # able to set the directory mode without a privileged module hook.
+        self.assertTrue(self.fs.path(sounds + '/en/SLS_Mass_Notifications_Plugin').is_symlink())
+
+    def test_language_creation_changes_only_a_new_leaf(self):
+        for name in ('/usr/local/bin/helper', '/etc/example'):
+            with self.assertRaises(INSTALL.InstallError):
+                self.fs.directory(name, create=True, own_new_leaf=True)
+            self.assertFalse(self.fs.path(name).exists())
+        sounds = '/var/lib/asterisk/sounds'
+        self.fs.mkdir(sounds, 0o755)
+        lang = self.fs.path(sounds + '/en')
+        lang.mkdir(mode=0o755)
+        before = lang.stat()
+        self.action.prepare()
+        after = lang.stat()
+        self.assertEqual((before.st_uid, before.st_gid, before.st_mode, before.st_ino),
+                         (after.st_uid, after.st_gid, after.st_mode, after.st_ino))
+        self.assertEqual(self.fs.path(sounds).stat().st_uid, 0)
+
+    def test_prepare_preserves_existing_language_directory_and_other_recordings(self):
+        sounds = '/var/lib/asterisk/sounds'
+        self.fs.mkdir(sounds, 0o775, user=True)
+        self.fs.mkdir(sounds + '/en', 0o750, user=True)
+        self.fs.write(sounds + '/en/site.wav', b'local recording', 0o640, user=True)
+        paths = [self.fs.path(sounds + tail) for tail in ('', '/en', '/en/site.wav')]
+        def identities():
+            return [(s.st_ino, s.st_mode, s.st_uid, s.st_gid) for s in (p.stat() for p in paths)]
+        before = identities()
+        self.action.prepare()
+        self.action.prepare()
+        self.assertEqual(identities(), before)
+        self.assertEqual(paths[-1].read_bytes(), b'local recording')
+
     def test_prepare_preserves_state_and_uses_only_authenticated_source(self):
         media = INSTALL.WEB + '/sls_mass_notify'
         self.fs.mkdir(media, 0o775, user=True)
