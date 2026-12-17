@@ -1,0 +1,484 @@
+persist_install_transaction() {
+  [ -n "$INSTALL_TRANSACTION_DIR" ] || return 0
+  local phase="$1" field
+  local -a completion_options=()
+  if [ "$phase" = rolled_back ] && { [ "$RECOVERY_REQUEST_MODE" -eq 1 ] \
+      || { [ -n "$RECOVERY_DIR" ] && [ -f "$RECOVERY_DIR/configuration-mfa-recovery.json" ]; }; }; then
+    # Publish terminal state and its forensic-retention binding together. A
+    # crash must never expose a completed manual recovery without its archive.
+    completion_options+=(--preserve-recovery-evidence)
+  fi
+  local -a fields=(RECOVERY_DIR INSTALL_BOOTSTRAP_DIR UPGRADE_TRUST_DIR CONFIG_SNAPSHOT CONFIG_HASH_BEFORE PENDING_CONFIG_STATE PENDING_CONFIG_PATH PENDING_CONFIG_SNAPSHOT PENDING_CONFIG_HASH MODULE_BACKUP_DIR STAGING_DIR HAD_EXISTING_MODULE MODULE_WAS_ENABLED MODULE_ACTIVATED STATIC_MUTATION_STARTED ORIGINAL_SYSTEM_TIMEZONE SYSTEM_TIMEZONE_CHANGED)
+  local -a values=()
+  for field in "${fields[@]}"; do values+=("$field" "${!field}"); done
+  /usr/bin/python3 -I - "${values[@]}" <<'PYJOURNAL' | /usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$INSTALL_TRANSACTION_DIR" --phase "$phase" --stage "$INSTALL_STAGE" "${completion_options[@]}" update
+import json, sys
+print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))
+PYJOURNAL
+}
+
+sync_private_installer_tree() {
+  /usr/bin/timeout 60 /usr/bin/python3 -I - "$@" <<'PYSYNCPRIVATETREE'
+import os, pathlib, stat, sys
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+count = total = 0
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def directory(path):
+    path = pathlib.Path(path)
+    if not path.is_absolute() or any(part in ('.', '..') for part in str(path).split('/')):
+        raise RuntimeError('Invalid private recovery evidence path')
+    fd = os.open('/', flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd); fd = child
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+                raise RuntimeError('Unprotected recovery evidence parent')
+        return fd
+    except BaseException:
+        os.close(fd); raise
+def sync_tree(fd, depth=0):
+    global count, total
+    if depth > 32:
+        raise RuntimeError('Private recovery evidence nesting exceeds its bound')
+    for name in os.listdir(fd):
+        count += 1
+        if count > 100000:
+            raise RuntimeError('Private recovery evidence inventory exceeds its bound')
+        before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if before.st_uid != 0 or before.st_mode & 0o022:
+            raise RuntimeError('Unprotected private recovery evidence entry')
+        if stat.S_ISDIR(before.st_mode):
+            child = os.open(name, flags, dir_fd=fd)
+        elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
+            total += before.st_size
+            if total > 2 * 1024 ** 3:
+                raise RuntimeError('Private recovery evidence size exceeds its bound')
+            child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+        else:
+            raise RuntimeError('Unsupported private recovery evidence entry')
+        try:
+            if identity(os.fstat(child)) != identity(before):
+                raise RuntimeError('Private recovery evidence changed before synchronization')
+            if stat.S_ISDIR(before.st_mode):
+                sync_tree(child, depth + 1)
+            else:
+                os.fsync(child)
+            if (identity(os.fstat(child)) != identity(before)
+                    or identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != identity(before)):
+                raise RuntimeError('Private recovery evidence changed during synchronization')
+        finally:
+            os.close(child)
+    os.fsync(fd)
+for value in sys.argv[1:]:
+    path = pathlib.Path(value)
+    fd = directory(path)
+    try:
+        info = os.fstat(fd)
+        if info.st_mode & 0o027:
+            raise RuntimeError('Recovery evidence must remain private')
+        sync_tree(fd)
+    finally:
+        os.close(fd)
+    parent = directory(path.parent)
+    try: os.fsync(parent)
+    finally: os.close(parent)
+PYSYNCPRIVATETREE
+}
+
+begin_install_transaction() {
+  TRANSACTION_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_install_transaction.py"
+  INSTALL_TRANSACTION_DIR="$(/usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" begin)" || return 1
+  # Retain authenticated executable sources, approvals and settings across a
+  # reboot. Candidate downloads and general extraction workspace remain temporary.
+  copy_private_release_asset "$INSTALLER_SOURCE_PATH" "$INSTALL_TRANSACTION_DIR/installer.sh" 2097152 || return 1
+  copy_private_release_asset "$TGZ" "$INSTALL_TRANSACTION_DIR/package.tgz" 54525952 || return 1
+  copy_private_release_asset "$DOWNLOAD_DIR/release-manifest.json" "$INSTALL_TRANSACTION_DIR/release-manifest.json" 16384 || return 1
+  copy_private_release_asset "$DOWNLOAD_DIR/release-manifest.sig" "$INSTALL_TRANSACTION_DIR/release-manifest.sig" 64 || return 1
+  mv -- "$INSTALL_BOOTSTRAP_DIR" "$INSTALL_TRANSACTION_DIR/bootstrap" || return 1
+  INSTALL_BOOTSTRAP_DIR="$INSTALL_TRANSACTION_DIR/bootstrap"
+  TRANSACTION_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_install_transaction.py"
+  WORKER_GUARD_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_install_guard.py"; IDLE_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_install_idle.py"
+  RECOVERY_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_installer_recovery.py"; TRUST_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_module_trust.py"
+  PRIVILEGED_INSTALL_BOOTSTRAP="$INSTALL_BOOTSTRAP_DIR/sls_privileged_install.py"
+  LEGACY_PERMISSION_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_legacy_permissions.py"
+  mv -- "$UPGRADE_TRUST_DIR" "$INSTALL_TRANSACTION_DIR/approval" || return 1
+  UPGRADE_TRUST_DIR="$INSTALL_TRANSACTION_DIR/approval"
+  retain_configuration_snapshots || return 1
+  sync_private_installer_tree "$INSTALL_TRANSACTION_DIR" || return 1
+  persist_install_transaction prepared || return 1
+  log "Persistent installer recovery evidence: $INSTALL_TRANSACTION_DIR"
+}
+
+retain_configuration_snapshots() {
+  local original_config="$CONFIG_SNAPSHOT" original_pending="$PENDING_CONFIG_SNAPSHOT"
+  if [ -n "$CONFIG_SNAPSHOT" ] && [ "$CONFIG_SNAPSHOT" != "$INSTALL_TRANSACTION_DIR/config.snapshot" ]; then
+    copy_private_release_asset "$CONFIG_SNAPSHOT" "$INSTALL_TRANSACTION_DIR/config.snapshot" 16777216 || return 1
+    CONFIG_SNAPSHOT="$INSTALL_TRANSACTION_DIR/config.snapshot"
+  fi
+  if [ -n "$PENDING_CONFIG_SNAPSHOT" ] && [ "$PENDING_CONFIG_SNAPSHOT" != "$INSTALL_TRANSACTION_DIR/pending.snapshot" ]; then
+    copy_private_release_asset "$PENDING_CONFIG_SNAPSHOT" "$INSTALL_TRANSACTION_DIR/pending.snapshot" 16777216 || return 1
+    PENDING_CONFIG_SNAPSHOT="$INSTALL_TRANSACTION_DIR/pending.snapshot"
+  fi
+  seal_install_recovery_inputs || return 1
+  # Keep the original, already-flushed temporary until both retained contents
+  # and their directory entries have reached durable storage.
+  if [ -n "$original_config" ] && [ "$original_config" != "$CONFIG_SNAPSHOT" ]; then rm -- "$original_config" || return 1; fi
+  if [ -n "$original_pending" ] && [ "$original_pending" != "$PENDING_CONFIG_SNAPSHOT" ]; then rm -- "$original_pending" || return 1; fi
+}
+
+seal_install_recovery_inputs() {
+  /usr/bin/python3 -I - "$TRANSACTION_TOOL" "$INSTALL_TRANSACTION_DIR" "$RECOVERY_DIR" \
+      "$CONFIG_SNAPSHOT" "$PENDING_CONFIG_SNAPSHOT" <<'PYSYNCRECOVERY'
+import pathlib, sys, types
+path = pathlib.Path(sys.argv[1]); journal = types.ModuleType('durable_recovery_inputs'); journal.__file__ = str(path)
+exec(compile(path.read_bytes(), str(path), 'exec'), journal.__dict__)
+journal.sync_recovery_inputs(*sys.argv[2:])
+PYSYNCRECOVERY
+}
+
+admit_recovery_carrier_capacity() {
+  /usr/bin/python3 -I - "$@" <<'PYRECOVERYCARRIERCAPACITY'
+import hashlib, io, json, os, stat, sys, tarfile
+from pathlib import Path, PurePosixPath
+
+BOOTSTRAP = ('sls_module_trust.py', 'sls_release_trust.py', 'sls_privileged_install.py',
+    'sls_installer_recovery.py', 'sls_install_transaction.py', 'sls_install_idle.py',
+    'sls_install_guard.py', 'sls_audio_state.py', 'sls_config_crypto.py', 'sls_upgrade_trust.py',
+    'sls_legacy_permissions.py', 'freepbx-mirror-signing.pub')
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+def stamp(info):
+    return tuple(getattr(info, 'st_' + key) for key in
+                 ('dev', 'ino', 'uid', 'gid', 'mode', 'nlink', 'size', 'mtime_ns', 'ctime_ns'))
+
+def directory(path, private=False):
+    path = Path(path)
+    if not path.is_absolute() or '..' in path.parts or path.resolve() != path:
+        raise ValueError('Recovery carrier requires canonical protected directories')
+    fd = os.open('/', DIR)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, DIR, dir_fd=fd)
+            os.close(fd); fd = child
+            info = os.fstat(fd)
+            if info.st_uid != 0 or info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+                raise ValueError('Recovery carrier directory has an unauthorized writer')
+        if private and stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            raise ValueError('Recovery carrier target and bootstrap must be root-private')
+        return os.dup(fd)
+    finally:
+        os.close(fd)
+
+def read(path, maximum, mode):
+    path = Path(path); parent = directory(path.parent)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_nlink != 1
+                    or stat.S_IMODE(before.st_mode) != mode or not 0 < before.st_size <= maximum):
+                raise ValueError('Recovery carrier input is incomplete or unsafe')
+            chunks = []; count = 0
+            while True:
+                block = os.read(fd, min(65536, maximum + 1 - count))
+                if not block:
+                    break
+                chunks.append(block); count += len(block)
+                if count > maximum:
+                    raise ValueError('Recovery carrier input exceeds its bound')
+            body = b''.join(chunks)
+            if (len(body) != before.st_size or stamp(before) != stamp(os.fstat(fd))
+                    or stamp(before) != stamp(os.stat(path.name, dir_fd=parent, follow_symlinks=False))):
+                raise ValueError('Recovery carrier input changed during measurement')
+            return body, stamp(before)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+def unique(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError('Recovery carrier manifest has duplicate fields')
+        result[key] = value
+    return result
+
+def bootstrap_sources(package):
+    names = set(); found = {}; total = 0
+    prefix = 'slsmassnotifyserver/bin/sls_mass_notify/'
+    with tarfile.open(fileobj=io.BytesIO(package), mode='r:gz') as archive:
+        for member in archive:
+            name = member.name.rstrip('/'); path = PurePosixPath(name)
+            if (len(names) >= 5000 or name in names or str(path) != name or path.is_absolute()
+                    or '..' in path.parts or not path.parts or path.parts[0] != 'slsmassnotifyserver'
+                    or not (member.isdir() or member.isreg())):
+                raise ValueError('Recovery carrier archive shape is unsafe')
+            names.add(name)
+            if member.isreg():
+                total += member.size
+                if member.size < 0 or total > 50 * 1024 ** 2:
+                    raise ValueError('Recovery carrier module exceeds its bound')
+            if name.startswith(prefix) and name[len(prefix):] in BOOTSTRAP:
+                if not member.isreg() or not 0 < member.size <= 2 * 1024 ** 2:
+                    raise ValueError('Recovery bootstrap source is incomplete or unsafe')
+                with archive.extractfile(member) as source:
+                    body = source.read(2 * 1024 ** 2 + 1)
+                if len(body) != member.size:
+                    raise ValueError('Recovery bootstrap source changed')
+                found[name[len(prefix):]] = body
+    if set(found) != set(BOOTSTRAP):
+        raise ValueError('Recovery bootstrap source is incomplete')
+    return found
+
+def measure_recovery_carrier(target, installer, package, manifest, signature, bootstrap):
+    if os.geteuid() != 0:
+        raise ValueError('Recovery carrier admission requires root')
+    target = Path(target); bootstrap = Path(bootstrap)
+    target_fd = directory(target, private=True); bootstrap_fd = None
+    try:
+        original = stamp(os.fstat(target_fd))
+        bootstrap_fd = directory(bootstrap, private=True)
+        if set(os.listdir(bootstrap_fd)) != set(BOOTSTRAP):
+            raise ValueError('Recovery bootstrap membership differs')
+        bodies = {}; identities = {}
+        for path, maximum in ((installer, 2 * 1024 ** 2), (package, 52 * 1024 ** 2),
+                              (manifest, 16384), (signature, 64)):
+            body, identity = read(path, maximum, 0o600)
+            bodies[str(path)] = body; identities[str(path)] = identity
+        value = json.loads(bodies[str(manifest)], object_pairs_hook=unique)
+        digest = lambda body: hashlib.sha256(body).hexdigest()
+        if (not isinstance(value, dict) or type(value.get('schema')) is not int or value['schema'] != 1
+                or value.get('installer_sha256') != digest(bodies[str(installer)])
+                or value.get('package_sha256') != digest(bodies[str(package)])
+                or len(bodies[str(signature)]) != 64):
+            raise ValueError('Recovery inputs differ from the authenticated manifest')
+        expected = bootstrap_sources(bodies[str(package)])
+        for name in BOOTSTRAP:
+            path = bootstrap / name
+            body, identity = read(path, 2 * 1024 ** 2, 0o600 if name.endswith('.pub') else 0o700)
+            if body != expected[name]:
+                raise ValueError('Recovery bootstrap differs from the authenticated package')
+            bodies[str(path)] = body; identities[str(path)] = identity
+        usage = os.fstatvfs(target_fd); unit = max(4096, usage.f_frsize)
+        # Four release files, twelve helpers, two directories and four metadata
+        # slots. Charge the actual corrected carrier, not a future release cap.
+        required_inodes = len(bodies) + 2 + 4
+        required = sum((len(body) + unit - 1) // unit * unit for body in bodies.values()) + required_inodes * unit
+        available = usage.f_bavail * usage.f_frsize
+        inodes = usage.f_favail if usage.f_files > 0 else None
+        if usage.f_flag & os.ST_RDONLY:
+            raise ValueError('Recovery carrier filesystem is read-only; preserve the existing transaction')
+        if available < required:
+            raise ValueError('Recovery carrier needs %d free bytes; %d are available. Preserve the existing transaction.' % (required, available))
+        if inodes is not None and inodes < required_inodes:
+            raise ValueError('Recovery carrier needs %d free inodes; %d are available. Preserve the existing transaction.' % (required_inodes, inodes))
+        if (original != stamp(os.fstat(target_fd)) or original != stamp(target.lstat())
+                or set(os.listdir(bootstrap_fd)) != set(BOOTSTRAP)
+                or any(identity != stamp(Path(path).lstat()) for path, identity in identities.items())):
+            raise ValueError('Recovery carrier inputs or target changed during admission')
+        return {'required_free_bytes': required, 'available_bytes': available,
+                'required_inodes': required_inodes, 'available_inodes': inodes,
+                'scope': 'actual authenticated corrected recovery carrier only'}
+    finally:
+        if bootstrap_fd is not None:
+            os.close(bootstrap_fd)
+        os.close(target_fd)
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(measure_recovery_carrier(*sys.argv[1:]), sort_keys=True))
+    except (OSError, ValueError, tarfile.TarError) as error:
+        print('Corrected recovery carrier admission failed: ' + str(error), file=sys.stderr)
+        raise SystemExit(1)
+PYRECOVERYCARRIERCAPACITY
+}
+
+prepare_recovery_carrier() {
+  local requested="$1" carrier
+  local DOWNLOAD_DIR="" STAGING_DIR="" INSTALL_BOOTSTRAP_DIR="" TGZ="$TGZ"
+  # A corrected signed installer may repair earlier recovery logic. Authenticate its
+  # own package and installer before loading helpers; retain both generations
+  # separately so the original approval evidence never changes authority.
+  download_tgz || return 1
+  verify_tgz || return 1
+  STAGING_DIR="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-recovery-stage.XXXXXX")" || return 1
+  chmod 0700 "$STAGING_DIR" || return 1
+  tar -xzf "$TGZ" -C "$STAGING_DIR" || return 1
+  prepare_installer_bootstrap || return 1
+  # Keep the running installer bytes private and match them to the already
+  # authenticated manifest before measuring or changing the old transaction.
+  copy_private_release_asset "$INSTALLER_SOURCE_PATH" "$DOWNLOAD_DIR/recovery-installer.sh" 2097152 || return 1
+  admit_recovery_carrier_capacity "$requested" "$DOWNLOAD_DIR/recovery-installer.sh" "$TGZ" \
+    "$DOWNLOAD_DIR/release-manifest.json" "$DOWNLOAD_DIR/release-manifest.sig" "$INSTALL_BOOTSTRAP_DIR" || {
+    log 'Corrected recovery inputs could not be admitted on the transaction filesystem. Preserve the original transaction and review the reported space, inode or protected-input check.'
+    return 1
+  }
+  carrier="$(mktemp -d "$requested/recovery-carrier.XXXXXX")" || return 1
+  chmod 0700 "$carrier" || return 1
+  copy_private_release_asset "$DOWNLOAD_DIR/recovery-installer.sh" "$carrier/installer.sh" 2097152 || return 1
+  copy_private_release_asset "$TGZ" "$carrier/package.tgz" 54525952 || return 1
+  copy_private_release_asset "$DOWNLOAD_DIR/release-manifest.json" "$carrier/release-manifest.json" 16384 || return 1
+  copy_private_release_asset "$DOWNLOAD_DIR/release-manifest.sig" "$carrier/release-manifest.sig" 64 || return 1
+  mv -- "$INSTALL_BOOTSTRAP_DIR" "$carrier/bootstrap" || return 1
+  sync_private_installer_tree "$carrier" || return 1
+  RECOVERY_PROGRAM_DIR="$carrier/bootstrap"
+  rm -rf -- "$STAGING_DIR" "$DOWNLOAD_DIR" || return 1
+  log "Authenticated recovery carrier retained: $carrier"
+}
+
+preflight_recovery_history() {
+  # Discover an impossible history comparison before restoring static files
+  # again. A report is evidence, never permission to accept unexplained loss.
+  local report review required
+  local -a inspection=(--data "$DATA_DIR" review-history --baseline "$RECOVERY_DIR/idle-before.json" --repair-collector)
+  local -a journal=(/usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$INSTALL_TRANSACTION_DIR")
+  if [ -n "$RECOVERY_HISTORY_EVIDENCE" ]; then inspection+=(--history-evidence "$RECOVERY_HISTORY_EVIDENCE"); fi
+  report="$(/usr/bin/python3 -I "$IDLE_TOOL" "${inspection[@]}")" || return 1
+  if [ -n "$REQUESTED_HISTORY_LOSS_APPROVAL" ]; then
+    printf '%s\n' "$report" | "${journal[@]}" approve-history-loss \
+      --confirmation "$REQUESTED_HISTORY_LOSS_APPROVAL" --operator "$REQUESTED_HISTORY_LOSS_OPERATOR" \
+      --reason "$REQUESTED_HISTORY_LOSS_REASON" || return 1
+  fi
+  if [ -e "$INSTALL_TRANSACTION_DIR/history-loss-approval.json" ] || [ -L "$INSTALL_TRANSACTION_DIR/history-loss-approval.json" ]; then
+    printf '%s\n' "$report" | "${journal[@]}" history-approval || return 1
+    RECOVERY_HISTORY_LOSS_APPROVAL="$INSTALL_TRANSACTION_DIR/history-loss-approval.json"
+    log 'The exact missing history has an explicit administrator acceptance. It has not been verified expired. Original recovery evidence will be retained.'
+    return 0
+  fi
+  review="$(printf '%s\n' "$report" | "${journal[@]}" history-review)" || return 1
+  printf '%s\n' "$review"
+  required="$(/usr/bin/python3 -I -c 'import json,sys; value=json.load(sys.stdin); required=value.get("review_required"); assert type(required) is bool; print(int(required))' <<<"$review")" || return 1
+  if [ "$required" -eq 1 ]; then
+    log "Recovery requires administrator history review: $INSTALL_TRANSACTION_DIR/history-loss-review.json. Seek matching complete pre-upgrade ledger evidence first; supply it with --history-evidence."
+    log 'If matching evidence cannot be found, a separate --approve-history-loss REVIEW_SHA256 command with --history-loss-operator and --history-loss-reason records acceptance of only the reviewed unknown loss. It cannot waive changed records, known nonexpired loss or voicemail dependencies.'
+    [ "$REQUESTED_HISTORY_REVIEW" -eq 1 ] || return 4
+  fi
+}
+
+recover_interrupted_installation() {
+  local requested="$1" field i
+  acquire_update_coordination || return 1
+  acquire_maintenance_coordination || return 1
+  # Verify saved programs before executing any of them. The durable journal is
+  # a locator, not a new signing authority or a baseline of live installed files.
+  /usr/bin/python3 -I - "$INSTALL_TRANSACTION_ROOT" "$requested" <<'PYRECOVERYAUTH' || return 1
+import hashlib, json, os, pathlib, re, stat, subprocess, sys, tarfile, tempfile, types
+root, path = map(pathlib.Path, sys.argv[1:])
+if path.parent != root or not re.fullmatch(r'transaction-[0-9a-f]{24}', path.name): raise SystemExit('Use the exact protected transaction directory printed in the installer log.')
+def read(item, limit):
+    for parent in reversed(item.parents):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022: raise RuntimeError('Unprotected recovery evidence parent')
+    fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > limit: raise RuntimeError('Unsafe recovery evidence')
+        body = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        if len(body) != info.st_size or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns): raise RuntimeError('Recovery evidence changed')
+        return body
+manifest_body = read(path / 'release-manifest.json', 16384)
+signature = read(path / 'release-manifest.sig', 64)
+verifier = pathlib.Path('/usr/local/bin/sls_mass_notify/sls_release_trust.py')
+if verifier.exists() or verifier.is_symlink():
+    module = types.ModuleType('protected_recovery_publisher'); module.__file__ = str(verifier)
+    exec(compile(read(verifier, 262144), str(verifier), 'exec'), module.__dict__)
+    manifest = module.authenticate_manifest(manifest_body, signature)
+else:
+    if any(item.exists() or item.is_symlink() for item in
+           (pathlib.Path('/var/lib/sls-mass-notify-trust') / name for name in ('publisher-trust.json', 'release-trust.initialized'))):
+        raise RuntimeError('Restore the protected publisher verifier before recovery')
+    with tempfile.TemporaryDirectory(prefix='sls-recovery-signature-') as name:
+        scratch = pathlib.Path(name)
+        (scratch / 'pub').write_bytes(b'-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAFMDOgOaBGcaI8d+v0w/NX4RbwGlBsoktNc2V2F8UkUQ=\n-----END PUBLIC KEY-----\n')
+        (scratch / 'body').write_bytes(manifest_body); (scratch / 'sig').write_bytes(signature)
+        subprocess.run(['/usr/bin/openssl','pkeyutl','-verify','-rawin','-pubin','-inkey',str(scratch / 'pub'),'-in',str(scratch / 'body'),'-sigfile',str(scratch / 'sig')], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    manifest = json.loads(manifest_body)
+for name, field, limit in (('installer.sh','installer_sha256',2097152),('package.tgz','package_sha256',54525952)):
+    if hashlib.sha256(read(path / name, limit)).hexdigest() != manifest.get(field): raise RuntimeError('Recovery bytes do not match the signed release: ' + name)
+with tarfile.open(path / 'package.tgz', 'r:gz') as archive:
+    for helper in (path / 'bootstrap').iterdir():
+        member = archive.getmember('slsmassnotifyserver/bin/sls_mass_notify/' + helper.name)
+        if not member.isfile() or member.size > 2097152: raise RuntimeError('Unsafe authenticated recovery helper')
+        if read(helper,2097152) != archive.extractfile(member).read(2097153): raise RuntimeError('Recovery helper does not match its signed package')
+transaction = json.loads(read(path / 'transaction.json', 65536))
+if (not isinstance(transaction, dict) or transaction.get('schema') != 1
+        or transaction.get('directory') != str(path)
+        or transaction.get('phase') not in ('prepared', 'mutating', 'recovering', 'recovery_failed')):
+    raise RuntimeError('Only an unfinished installation can supply operational recovery settings; completed evidence cannot be recovered again')
+print('Recovery programs authenticated. No live hashes were approved.')
+PYRECOVERYAUTH
+  if ! cmp -s -- "$INSTALLER_SOURCE_PATH" "$requested/installer.sh"; then
+    prepare_recovery_carrier "$requested" || return 1
+  else
+    RECOVERY_PROGRAM_DIR="$requested/bootstrap"
+  fi
+  INSTALL_TRANSACTION_DIR="$requested"
+  RECOVERY_REQUEST_MODE=1
+  TRANSACTION_TOOL="$RECOVERY_PROGRAM_DIR/sls_install_transaction.py"
+  local -a fields=(RECOVERY_DIR INSTALL_BOOTSTRAP_DIR UPGRADE_TRUST_DIR CONFIG_SNAPSHOT CONFIG_HASH_BEFORE PENDING_CONFIG_STATE PENDING_CONFIG_PATH PENDING_CONFIG_SNAPSHOT PENDING_CONFIG_HASH MODULE_BACKUP_DIR STAGING_DIR HAD_EXISTING_MODULE MODULE_WAS_ENABLED MODULE_ACTIVATED STATIC_MUTATION_STARTED ORIGINAL_SYSTEM_TIMEZONE SYSTEM_TIMEZONE_CHANGED)
+  local -a values=()
+  local recovered_values
+  recovered_values="$(/usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$requested" values)" || return 1
+  mapfile -t values <<<"$recovered_values"
+  [ "${#values[@]}" -eq "${#fields[@]}" ] || { log 'The recovery settings are incomplete; evidence remains protected.'; return 1; }
+  for i in "${!fields[@]}"; do printf -v "${fields[$i]}" '%s' "${values[$i]}"; done
+  RECOVERY_TOOL="$RECOVERY_PROGRAM_DIR/sls_installer_recovery.py"; IDLE_TOOL="$RECOVERY_PROGRAM_DIR/sls_install_idle.py"
+  WORKER_GUARD_TOOL="$RECOVERY_PROGRAM_DIR/sls_install_guard.py"
+  LEGACY_PERMISSION_TOOL="$RECOVERY_PROGRAM_DIR/sls_legacy_permissions.py"
+  PRIVILEGED_INSTALL_BOOTSTRAP="$RECOVERY_PROGRAM_DIR/sls_privileged_install.py"
+  TRUST_TOOL="$RECOVERY_PROGRAM_DIR/sls_module_trust.py"
+  INSTALL_LOG_FD=""; open_root_owned_file INSTALL_LOG_FD "$LOG_FILE" log || return 1
+  INSTALL_LOG_OUTPUT="/proc/${BASHPID}/fd/$INSTALL_LOG_FD"
+  # Signed recovery programs and their retained approvals were authenticated
+  # above. Tighten the same recognized legacy metadata before acquiring a
+  # guard that deliberately rejects permissive old modes.
+  if [ "$REQUESTED_HISTORY_REVIEW" -eq 0 ]; then
+    run_logged /usr/bin/python3 -I "$LEGACY_PERMISSION_TOOL" --data "$DATA_DIR" \
+      --approval "$UPGRADE_TRUST_DIR/previous-root-approval.json" repair || return 1
+  fi
+  acquire_worker_coordination || return 1
+  acquire_settings_coordination || { release_worker_coordination; return 1; }
+  if [ -n "$REQUESTED_HISTORY_EVIDENCE" ]; then
+    /usr/bin/python3 -I "$IDLE_TOOL" retain-history-evidence \
+      --baseline "$RECOVERY_DIR/idle-before.json" --history-evidence "$REQUESTED_HISTORY_EVIDENCE" \
+      --retained-history-evidence "$RECOVERY_DIR/history-evidence.json" || { release_worker_coordination; return 1; }
+  fi
+  if [ -e "$RECOVERY_DIR/history-evidence.json" ] || [ -L "$RECOVERY_DIR/history-evidence.json" ]; then
+    RECOVERY_HISTORY_EVIDENCE="$RECOVERY_DIR/history-evidence.json"
+  fi
+  # A preparation interrupted before the operational snapshot has no history
+  # baseline to adjudicate; its bounded metadata-only recovery is unchanged.
+  if [ "$STATIC_MUTATION_STARTED" -eq 1 ]; then
+    # Old collectors do not honor the newer retention lease. Preserve only
+    # current complete rows which still match the original hashes, so their
+    # later legitimate expiry has evidence. Missing rows remain unexplained.
+    /usr/bin/python3 -I "$IDLE_TOOL" --data "$DATA_DIR" retain-current-history-evidence \
+      --baseline "$RECOVERY_DIR/idle-before.json" \
+      --retained-history-evidence "$RECOVERY_DIR/history-evidence.json" || { release_worker_coordination; return 1; }
+    RECOVERY_HISTORY_EVIDENCE="$RECOVERY_DIR/history-evidence.json"
+    local history_status=0
+    preflight_recovery_history || history_status=$?
+    if [ "$history_status" -ne 0 ] || [ "$REQUESTED_HISTORY_REVIEW" -eq 1 ]; then
+      release_worker_coordination
+      return "$history_status"
+    fi
+  elif [ "$REQUESTED_HISTORY_REVIEW" -eq 1 ] || [ -n "$REQUESTED_HISTORY_LOSS_APPROVAL" ]; then
+    log 'This transaction stopped before its operational history snapshot; no history-loss acceptance is applicable. Run ordinary authenticated recovery.'
+    release_worker_coordination
+    return 2
+  fi
+  set_install_stage 'interrupted installation recovery' 'Preserve persistent transaction evidence and correct the specific failed restoration check before retrying recovery.'
+  trap guard_config_on_exit EXIT
+  trap 'handle_install_signal TERM 143' TERM
+  trap 'handle_install_signal INT 130' INT
+  trap 'handle_install_signal HUP 129' HUP
+  # Reuse the original approved restoration, configuration and verification
+  # sequence. An uncommitted static transaction always rolls back on EXIT.
+  exit 1
+}

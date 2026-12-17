@@ -1,0 +1,701 @@
+secure_asterisk_spool() {
+  /usr/bin/python3 -I - <<'PYSPOOL'
+import os, pwd, stat
+account = pwd.getpwnam('asterisk')
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+parent = os.open('/', flags)
+handles = []
+def safe(info, owners, groups, writable_mask):
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid in owners and
+            info.st_gid in groups and not info.st_mode & (0o7000 | writable_mask))
+try:
+    for part in ('var', 'spool', 'asterisk'):
+        child = os.open(part, flags, dir_fd=parent)
+        os.close(parent); parent = child
+        info = os.fstat(parent)
+        allowed = (0, account.pw_uid) if part == 'asterisk' else (0,)
+        groups = (0, account.pw_gid) if part == 'asterisk' else (0,)
+        if not safe(info, allowed, groups, 0o002 if part == 'asterisk' else 0o022):
+            raise RuntimeError('Unsafe Asterisk spool parent; no spool permissions were changed')
+    for name, mode in (('tmp', 0o775), ('outgoing', 0o775), ('outgoing_done', 0o750)):
+        try: child = os.open(name, flags, dir_fd=parent)
+        except FileNotFoundError:
+            handles.append((name, None, mode))
+            continue
+        handles.append((name, child, mode))
+        info = os.fstat(child)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not safe(info, (0, account.pw_uid), (0, account.pw_gid), 0o002) or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+            raise RuntimeError('Unsafe Asterisk spool directory ownership or permissions; review the directory before retrying. No spool permissions were changed')
+    # Validate all existing destinations before applying any permission repair.
+    for index, (name, child, mode) in enumerate(handles):
+        if child is None:
+            os.mkdir(name, 0o750, dir_fd=parent)
+            child = os.open(name, flags, dir_fd=parent)
+            handles[index] = (name, child, mode)
+    for name, child, mode in handles:
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        info = os.fstat(child)
+        if not safe(info, (0, account.pw_uid), (0, account.pw_gid), 0o002) or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+            raise RuntimeError('Asterisk spool directory changed during preparation')
+    for name, child, mode in handles:
+        os.fchown(child, account.pw_uid, account.pw_gid)
+        os.fchmod(child, mode)
+finally:
+    for _, child, _ in handles:
+        if child is not None: os.close(child)
+    os.close(parent)
+PYSPOOL
+}
+
+validate_piper_wrapper_ownership() {
+  local wrapper="${1:-/usr/local/bin/piper}"
+  local target wrapper_uid wrapper_gid wrapper_links wrapper_size wrapper_mode wrapper_permissions wrapper_hash
+  if [ ! -e "$wrapper" ] && [ ! -L "$wrapper" ]; then
+    return 0
+  fi
+  if [ -L "$wrapper" ]; then
+    target="$(readlink "$wrapper" 2>/dev/null || true)"
+    case "$target" in
+      /usr/local/bin/sls_mass_notify/piper/venv/bin/piper|/var/lib/asterisk/SLS_Mass_Notifications_Plugin/piper/venv/bin/piper)
+        if [ "$wrapper" = /usr/local/bin/piper ] \
+          && [ "$(stat -c '%u:%g:%h' -- "$wrapper" 2>/dev/null || true)" != "0:0:1" ]; then
+          log "$wrapper has unsafe ownership or link metadata. SLL Mass Notify Server did not replace it."
+          return 1
+        fi
+        return 0
+        ;;
+    esac
+  elif [ -f "$wrapper" ]; then
+    IFS=: read -r wrapper_uid wrapper_gid wrapper_links wrapper_size wrapper_mode \
+      <<<"$(stat -c '%u:%g:%h:%s:%a' -- "$wrapper" 2>/dev/null || true)"
+    [[ "$wrapper_uid" =~ ^[0-9]+$ && "$wrapper_gid" =~ ^[0-9]+$ \
+      && "$wrapper_links" = 1 && "$wrapper_size" =~ ^[0-9]+$ \
+      && "$wrapper_size" -le 16384 && "$wrapper_mode" =~ ^[0-7]{3,4}$ ]] || {
+      log "$wrapper has unsafe ownership, link count, size, or permissions. SLL Mass Notify Server did not replace it."
+      return 1
+    }
+    wrapper_permissions=$((8#$wrapper_mode))
+    if (( (wrapper_permissions & 07022) != 0 )); then
+      log "$wrapper has unsafe permissions. SLL Mass Notify Server did not replace it."
+      return 1
+    fi
+    if [ "$wrapper" = /usr/local/bin/piper ] && { [ "$wrapper_uid" -ne 0 ] || [ "$wrapper_gid" -ne 0 ]; }; then
+      log "$wrapper is not owned by root:root. SLL Mass Notify Server did not replace it."
+      return 1
+    fi
+    wrapper_hash="$(/usr/bin/sha256sum -- "$wrapper" 2>/dev/null || true)"
+    wrapper_hash="${wrapper_hash%% *}"
+    case "$wrapper_hash" in
+      dc52fdc05dc72b9d8637cdc89b6e7bbb59e5ebe542652d6551615643f80688f5|a2f9671cb1f69acc055a88f58b9fb610578f5efea43a047938b16ed8634f4d56|97792a8e4ca9f3f48be0be0c24202921008807da030ac85438b58034f21130e4|4c6c0dfe69c1b59b8650c0c5a9d38adf5a9c6cbe311c283a929a7fc5580015c0)
+        return 0
+        ;;
+    esac
+  fi
+  log "$wrapper already belongs to another application. SLL Mass Notify Server did not overwrite it."
+  log "Move or rename that wrapper explicitly, then rerun the installer if SLL should own the compatibility path."
+  return 1
+}
+
+install_bootstrap_dependencies() {
+  local -a missing_packages=()
+
+  [ -x /usr/bin/php ] || missing_packages+=(php-cli)
+  if [ -x /usr/bin/php ]; then
+    /usr/bin/php -r 'exit(function_exists("openssl_encrypt") && function_exists("openssl_decrypt") ? 0 : 1);' >/dev/null 2>&1 \
+      || missing_packages+=(php-common)
+  else
+    missing_packages+=(php-common)
+  fi
+  { [ -x /usr/bin/flock ] && [ -x /usr/sbin/runuser ] && [ -x /usr/bin/prlimit ]; } || missing_packages+=(util-linux)
+  { [ -x /usr/bin/timeout ] && [ -x /usr/bin/readlink ]; } || missing_packages+=(coreutils)
+  [ -x /usr/bin/timedatectl ] || missing_packages+=(systemd)
+  [ -r /usr/share/zoneinfo/UTC ] || missing_packages+=(tzdata)
+  [ -x /usr/bin/openssl ] || missing_packages+=(openssl)
+  [ -x /usr/bin/gpg ] || missing_packages+=(gnupg)
+  { [ -x /usr/bin/curl ] || [ -x /usr/bin/wget ]; } || missing_packages+=(curl)
+
+  if [ "${#missing_packages[@]}" -gt 0 ]; then
+    [ -x /usr/bin/apt-get ] || {
+      log "Missing installation bootstrap prerequisites and no supported Debian package manager is available: ${missing_packages[*]}"
+      exit 1
+    }
+    log "Installing missing installation bootstrap prerequisites: ${missing_packages[*]}"
+    refresh_apt_metadata || {
+      log "Unable to refresh Debian package metadata for bootstrap prerequisites. See $LOG_FILE."
+      exit 1
+    }
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "${missing_packages[@]}" || return $?
+  fi
+
+  for bootstrap_utility in /usr/bin/php /usr/bin/flock /usr/bin/readlink /usr/bin/timeout /usr/bin/timedatectl /usr/sbin/runuser; do
+    [ -x "$bootstrap_utility" ] || {
+      log "A required installation bootstrap prerequisite is unavailable after dependency installation: $bootstrap_utility"
+      exit 1
+    }
+  done
+  /usr/bin/php -r 'exit(function_exists("openssl_encrypt") && function_exists("openssl_decrypt") ? 0 : 1);' || {
+    log "The PHP OpenSSL extension is required for protected desktop credentials. Install php-common, then rerun the installer."
+    exit 1
+  }
+  [ -r /usr/share/zoneinfo/UTC ] || {
+    log "The IANA timezone database is required. Install tzdata, then rerun the installer."
+    exit 1
+  }
+}
+
+install_dependencies() {
+  local package
+  local -a missing_packages=()
+  add_missing_package() {
+    local candidate="$1"
+    local existing
+    for existing in "${missing_packages[@]:-}"; do
+      [ "$existing" = "$candidate" ] && return 0
+    done
+    missing_packages+=("$candidate")
+  }
+
+  if [ -x /usr/bin/apt-get ]; then
+    [ -x /usr/bin/curl ] || add_missing_package curl
+    [ -x /usr/bin/wget ] || add_missing_package wget
+    [ -r /etc/ssl/certs/ca-certificates.crt ] || add_missing_package ca-certificates
+    [ -x /usr/bin/gpg ] || add_missing_package gnupg
+    [ -x /usr/bin/openssl ] || add_missing_package openssl
+    [ -x /usr/sbin/logrotate ] || add_missing_package logrotate
+    [ -x /usr/bin/python3 ] || add_missing_package python3
+    if [ -x /usr/bin/python3 ]; then
+      /usr/bin/python3 -I -c 'import ensurepip, venv; ensurepip.version()' >/dev/null 2>&1 || add_missing_package python3-venv
+      /usr/bin/python3 -I -m pip --version >/dev/null 2>&1 || add_missing_package python3-pip
+    else
+      add_missing_package python3-venv
+      add_missing_package python3-pip
+    fi
+    { [ -x /usr/bin/sox ] && [ -x /usr/bin/soxi ]; } || add_missing_package sox
+    { [ -x /usr/bin/convert ] && [ -x /usr/bin/identify ]; } || add_missing_package imagemagick
+    [ -r /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ] || add_missing_package fonts-dejavu-core
+    [ -x /usr/bin/tar ] || add_missing_package tar
+    [ -x /usr/bin/php ] || add_missing_package php-cli
+    if [ -x /usr/bin/php ]; then
+      local sls_php_runtime_version
+      sls_php_runtime_version="$(/usr/bin/php -r 'echo PHP_MAJOR_VERSION . "." . PHP_MINOR_VERSION;')"
+      [[ "$sls_php_runtime_version" =~ ^[0-9]+\.[0-9]+$ ]] || { log "Cannot identify the active PHP runtime for extension installation."; exit 1; }
+      /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") ? 0 : 1);' >/dev/null 2>&1 || add_missing_package "php${sls_php_runtime_version}-sqlite3"
+      /usr/bin/php -r 'exit(function_exists("curl_init") ? 0 : 1);' >/dev/null 2>&1 || add_missing_package "php${sls_php_runtime_version}-curl"
+      /usr/bin/php -r 'exit(class_exists("DOMDocument") ? 0 : 1);' >/dev/null 2>&1 || add_missing_package "php${sls_php_runtime_version}-xml"
+      /usr/bin/php -r 'exit(extension_loaded("mbstring") && function_exists("mb_strlen") && function_exists("mb_substr") ? 0 : 1);' >/dev/null 2>&1 || add_missing_package "php${sls_php_runtime_version}-mbstring"
+      /usr/bin/php -r 'exit(function_exists("posix_getpwnam") && function_exists("openssl_encrypt") && function_exists("openssl_decrypt") && function_exists("sodium_crypto_pwhash") && function_exists("sodium_crypto_aead_xchacha20poly1305_ietf_encrypt") ? 0 : 1);' >/dev/null 2>&1 || add_missing_package "php${sls_php_runtime_version}-common"
+    else
+      add_missing_package php-mbstring
+      add_missing_package php-sqlite3
+      add_missing_package php-curl
+      add_missing_package php-xml
+    fi
+    local served_profile served_version served_package
+    while IFS= read -r served_profile; do
+      [ -n "$served_profile" ] || continue
+      served_version="${served_profile%:*}"
+      for served_package in cli common sqlite3 curl xml mbstring; do
+        dpkg-query -W -f='${Status}' "php${served_version}-${served_package}" 2>/dev/null | grep -Exq '(install|hold) ok installed' \
+          || add_missing_package "php${served_version}-${served_package}"
+      done
+    done <<<"$SERVED_PHP_PROFILES"
+    /usr/bin/python3 -I -c 'from cryptography.hazmat.primitives.ciphers.aead import AESGCM' >/dev/null 2>&1 || add_missing_package python3-cryptography
+    [ -x /usr/bin/node ] || add_missing_package nodejs
+    { [ -x /usr/bin/crontab ] && [ -x /usr/sbin/cron ]; } || add_missing_package cron
+    { [ -x /usr/bin/flock ] && [ -x /usr/sbin/runuser ] && [ -x /usr/bin/prlimit ]; } || add_missing_package util-linux
+    { [ -x /usr/bin/timeout ] && [ -x /usr/bin/readlink ]; } || add_missing_package coreutils
+
+    if [ "${#missing_packages[@]}" -gt 0 ]; then
+      log "Installing missing runtime prerequisites: ${missing_packages[*]}"
+      refresh_apt_metadata || {
+        log "Unable to refresh Debian package metadata for missing prerequisites. See $LOG_FILE."
+        exit 1
+      }
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-remove "${missing_packages[@]}" || return $?
+    else
+      log "Runtime package prerequisites are already available; skipping apt metadata refresh."
+    fi
+  else
+    command -v curl >/dev/null || command -v wget >/dev/null || {
+      log "curl or wget is required to download the module."
+      exit 1
+    }
+    command -v python3 >/dev/null || {
+      log "python3 is required."
+      exit 1
+    }
+    command -v sox >/dev/null || {
+      log "sox is required."
+      exit 1
+    }
+    { command -v convert >/dev/null && command -v identify >/dev/null; } || {
+      log "ImageMagick is required for phone alert images."
+      exit 1
+    }
+  fi
+  /usr/bin/python3 -I -c 'import ensurepip, venv; ensurepip.version()' >/dev/null 2>&1 || {
+    log "Python virtual-environment bootstrap support is unavailable after dependency installation. Install the matching python3-venv package, then rerun the installer; no Piper environment was replaced."
+    exit 1
+  }
+  [ -x /usr/bin/php ] || {
+    log "The scheduling worker requires the canonical /usr/bin/php CLI executable. Install php-cli, then rerun the installer."
+    exit 1
+  }
+  /usr/bin/php -r 'exit(extension_loaded("pdo_sqlite") && function_exists("curl_init") && class_exists("DOMDocument") ? 0 : 1);' || {
+    log "The active PHP CLI still lacks SQLite, cURL or XML after dependency installation. Enable the matching PHP-version extensions and verify the PBX web PHP runtime uses them too. No module activation was attempted."
+    exit 1
+  }
+  /usr/bin/php -r 'exit(extension_loaded("mbstring") && function_exists("mb_strlen") && function_exists("mb_substr") ? 0 : 1);' || {
+    log "The PHP mbstring extension is required for safe alert text validation. Install php-mbstring, then rerun the installer."
+    exit 1
+  }
+  /usr/bin/php -r 'exit(function_exists("posix_getpwnam") ? 0 : 1);' || {
+    log "PHP POSIX support is required to resolve the configured FreePBX service account safely. Install php-common, then rerun the installer."
+    exit 1
+  }
+  /usr/bin/php -r 'exit(function_exists("sem_get") && function_exists("sem_acquire") && function_exists("sem_remove") ? 0 : 1);' || {
+    log "Native FreePBX cron coordination requires PHP sysvsem with sem_get, sem_acquire and sem_remove enabled. Restore these in the active CLI and Apache/FPM configuration before retrying; no module activation was attempted."
+    exit 1
+  }
+  /usr/bin/php -r 'exit(function_exists("sodium_crypto_pwhash") && function_exists("sodium_crypto_aead_xchacha20poly1305_ietf_encrypt") ? 0 : 1);' || {
+    log "PHP Sodium is unavailable for authenticated encrypted configuration backups. Enable sodium for the installed PHP CLI and PBX web PHP versions, then rerun the installer. The protected configuration was not rewritten."
+    exit 1
+  }
+  /usr/bin/php -r 'exit(function_exists("openssl_encrypt") && function_exists("openssl_decrypt") ? 0 : 1);' || {
+    log "The PHP OpenSSL extension is required for protected desktop credentials. Install php-common, then rerun the installer."
+    exit 1
+  }
+  [ -r /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ] || {
+    log "The DejaVu Sans Bold font required for phone alert images is unavailable after dependency installation."
+    exit 1
+  }
+  for package in /usr/bin/curl /usr/bin/wget /usr/bin/gpg /usr/bin/python3 /usr/bin/sox /usr/bin/soxi /usr/bin/convert /usr/bin/identify /usr/bin/tar /usr/bin/crontab /usr/bin/flock /usr/bin/readlink /usr/bin/timeout /usr/sbin/runuser; do
+    [ -x "$package" ] || {
+      log "A required runtime prerequisite is still unavailable after dependency installation: $package"
+      exit 1
+    }
+  done
+  if [ "$STATIC_MUTATION_STARTED" -eq 1 ] && [ "$FREEPBX_CONFIRMED" -eq 1 ]; then
+    systemctl is-active --quiet cron || {
+      log 'Starting the stock cron scheduler after authenticated upgrade approval.'
+      systemctl start cron || { log 'The stock cron scheduler could not start; no module activation was attempted.'; return 1; }
+    }
+  fi
+}
+
+preflight_python() {
+  command -v python3 >/dev/null || {
+    log "python3 is required."
+    exit 1
+  }
+  python3 --version >/dev/null 2>&1 || {
+    log "python3 is installed but not executable or broken."
+    exit 1
+  }
+  python_path="$(command -v python3)"
+  [ -x "$python_path" ] || {
+    log "$python_path exists but is not executable."
+    exit 1
+  }
+  /usr/bin/python3 -I - <<'PYABI' || return 1
+import platform, sys
+if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 11) or platform.machine() not in ('x86_64', 'amd64'):
+    raise SystemExit('This release qualifies Debian 12 / CPython 3.11 / amd64 binary dependencies. This interpreter or architecture needs a separately tested, hash-locked wheel profile; no protected runtime was changed.')
+if platform.libc_ver()[0] != 'glibc':
+    raise SystemExit('The qualified Piper wheel profile requires glibc; this libc needs a separately tested profile.')
+print('Qualified Python ABI and architecture verified before protected runtime preparation.')
+PYABI
+  local cpu_isa_report cpu_isa_status
+  if cpu_isa_report="$(bootstrap_resource_capacity --cpu-isa-only)"; then cpu_isa_status=0; else cpu_isa_status=$?; fi
+  if [ "$cpu_isa_status" -ne 0 ]; then
+    printf '%s\n' "$cpu_isa_report" | /usr/bin/python3 -I -c 'import json,sys; report=json.load(sys.stdin); [print("["+row["code"]+"] "+row["message"], file=sys.stderr) for row in report.get("errors", [])]'
+    log 'Pinned speech runtime CPU admission failed before protected runtime preparation.'
+    return "$cpu_isa_status"
+  fi
+  log 'Pinned speech runtime x86-64-v2 CPU baseline verified; AVX is not required by this baseline check.'
+}
+
+bootstrap_missing_dashboard() {
+  [ ! -e /var/www/html/admin/modules/dashboard ] && [ ! -L /var/www/html/admin/modules/dashboard ] || return 0
+  local version="${SLS_MASS_NOTIFY_BOOTSTRAP_DASHBOARD_VERSION:-}" evidence
+  if [ -z "$version" ]; then
+    version="$(php -r '$bootstrap_settings=["freepbx_auth"=>false,"skip_astman"=>true]; require "/etc/freepbx.conf"; $modules=\module_functions::create()->getonlinexml("dashboard"); echo (string)($modules["dashboard"]["version"] ?? ""); exit(0);')" || return 1
+  fi
+  [[ "$version" =~ ^17\.[0-9]+(\.[0-9]+){1,3}$ ]] || {
+    log 'Dashboard is absent and its stock version could not be discovered. Supply SLS_MASS_NOTIFY_BOOTSTRAP_DASHBOARD_VERSION=17.x.x and its independently signed upstream package; no SLL maintenance was changed.'
+    return 1
+  }
+  /usr/bin/dpkg --compare-versions "$version" ge 17.0.5 || {
+    log 'The absent Dashboard stock package is below the reviewed vendor floor 17.0.5. Select a current independently signed 17.x stock package; no Dashboard files or native hooks were changed.'
+    return 1
+  }
+  evidence="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-stock-bootstrap.XXXXXX")" || return 1
+  chmod 0700 "$evidence" || return 1
+  run_logged /usr/bin/python3 -I "$INSTALL_BOOTSTRAP_DIR/sls_upgrade_trust.py" --workspace "$evidence" --bootstrap-dashboard-version "$version" || return 1
+  log "Installing independently authenticated stock Dashboard $version. Stock dependency evidence: $evidence"
+  install_native_module dashboard || {
+    log 'The authenticated stock Dashboard was staged, but FreePBX could not register it. Preserve the stock bootstrap evidence; repair Dashboard through Module Admin before retrying. Existing SLL runtime and maintenance remain unchanged.'
+    return 1
+  }
+  module_enabled dashboard || {
+    log 'The authenticated Dashboard install returned without enabled native registration. Preserve the stock bootstrap evidence and review Module Admin before retrying.'
+    return 1
+  }
+}
+
+detect_served_php_profiles() {
+  SERVED_PHP_PROFILES="$(/usr/bin/python3 -I - <<'PYPHPHANDLER'
+from pathlib import Path
+import configparser, grp, os, pwd, re, stat, subprocess
+
+def protected_config(path, freepbx_managed=False):
+    # Validate enabled links and their resolved sources. Only FreePBX-managed
+    # Apache evidence admits asterisk ownership; FPM pool evidence stays root-owned.
+    path=Path(path);owners={0}
+    if freepbx_managed:
+        try: owners.add(pwd.getpwnam('asterisk').pw_uid)
+        except KeyError: raise SystemExit('The asterisk account is required to inspect FreePBX-managed Apache configuration.')
+    for item in (path,*path.parents):
+        info=item.lstat()
+        if info.st_uid not in owners: raise SystemExit('PHP handler evidence has an unexpected owner: '+str(path))
+        if stat.S_ISLNK(info.st_mode): continue
+        if info.st_mode&0o022 and not (item==Path('/tmp') and info.st_mode&stat.S_ISVTX):
+            raise SystemExit('PHP handler evidence has a writable parent or source: '+str(path))
+    resolved=path.resolve(strict=True)
+    for item in (resolved,*resolved.parents):
+        info=item.lstat()
+        if info.st_uid not in owners or info.st_mode&0o022 and not (item==Path('/tmp') and info.st_mode&stat.S_ISVTX):
+            raise SystemExit('PHP handler evidence is not protected: '+str(path))
+    info=resolved.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>1048576:
+        raise SystemExit('PHP handler evidence must be a bounded regular file: '+str(path))
+    fd=os.open(resolved,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,'rb') as handle:
+        before=os.fstat(handle.fileno());body=handle.read(1048577);after=os.fstat(handle.fileno())
+    identity=lambda value:(value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or before.st_uid not in owners or before.st_mode&0o022 or len(body)>1048576 or len(body)!=before.st_size or identity(before)!=identity(after):
+        raise SystemExit('PHP handler evidence changed or exceeded its inspection bound: '+str(path))
+    return body.decode('utf-8','replace')
+
+def local_socket(path):
+    return '/run/php/'+path[len('/var/run/php/'):] if path.startswith('/var/run/php/') else path
+
+result = subprocess.run(['/usr/sbin/apache2ctl','-t','-D','DUMP_INCLUDES','-D','DUMP_CONFIG','-D','DUMP_MODULES','-C','LoadModule info_module /usr/lib/apache2/modules/mod_info.so'], capture_output=True, text=True, timeout=20)
+if result.returncode: raise SystemExit('Apache includes cannot be inspected before dependency repair.')
+dump = result.stdout + '\n' + result.stderr
+if len(dump)>4194304 or '# In file:' not in dump:
+    raise SystemExit('Apache effective configuration is unavailable; the native mod_info DUMP_CONFIG adapter is required before PHP qualification.')
+files = list(dict.fromkeys(re.findall(r'^\s*\((?:\*|[0-9]+)\)\s+(/[^\n]+)',dump,re.M)))
+files.extend(str(path) for path in Path('/etc/apache2/mods-enabled').glob('php*.load') if str(path) not in files)
+if len(files)>512: raise SystemExit('Apache include inspection exceeded 512 files.')
+profiles=set(); unknown=[]; apache_users=[]; apache_groups=[]; served_sockets=set(); php_versions=set()
+for name in files:
+    path=Path(name)
+    if not path.is_file(): raise SystemExit('Apache include evidence disappeared during PHP qualification.')
+    text=protected_config(path,freepbx_managed=True)
+    for version in re.findall(r'^\s*LoadModule\s+php\w*_module\s+[^\n#]*libphp(\d+\.\d+)\.so',text,re.M): php_versions.add(version)
+# DUMP_CONFIG is the native parser's active directive tree. Raw include files
+# contain inactive IfDefine/IfModule bodies and must not establish handlers.
+global_lines=[]; virtual_hosts=[]; current=None; dumping=False
+for line in dump.splitlines():
+    if line.startswith('# In file:'): dumping=True
+    if not dumping or not line.strip() or line.lstrip().startswith('#'): continue
+    if re.match(r'^\s*<VirtualHost\b',line,re.I):
+        if current is not None: raise SystemExit('Nested Apache virtual hosts cannot be qualified.')
+        current=[]
+    elif re.match(r'^\s*</VirtualHost\s*>',line,re.I):
+        if current is None: raise SystemExit('Apache virtual-host evidence is inconsistent.')
+        virtual_hosts.append(current);current=None
+    elif current is not None: current.append(line)
+    else: global_lines.append(line)
+if current is not None: raise SystemExit('Apache virtual-host evidence is incomplete.')
+global_text='\n'.join(global_lines)
+apache_users=re.findall(r'^\s*User\s+([^\s#]+)',global_text,re.M)
+apache_groups=re.findall(r'^\s*Group\s+([^\s#]+)',global_text,re.M)
+routes=[]
+for lines in virtual_hosts:
+    text='\n'.join(lines)
+    roots=re.findall(r'^\s*DocumentRoot\s+[\"\']?([^\"\'\n]+?)[\"\']?\s*$',text,re.M)
+    if not roots: roots=re.findall(r'^\s*DocumentRoot\s+[\"\']?([^\"\'\n]+?)[\"\']?\s*$',global_text,re.M)
+    alias=bool(re.search(r'^\s*Alias\s+[\"\']?/admin/?[\"\']?\s+[\"\']?/var/www/html/admin/?[\"\']?\s*$',text,re.M))
+    if any(str(Path(root.strip()).resolve(strict=False))=='/var/www/html' for root in roots) or alias:
+        routes.append(global_lines+lines)
+if not virtual_hosts: routes=[global_lines]
+if not routes: raise SystemExit('No effective Apache virtual host serves the supported FreePBX web root.')
+php_loaded=bool(re.search(r'^\s*php\w*_module\s+\(shared\)',dump,re.M))
+pbx_urls=('/admin','/api/sipnotify','/api/sls-mass-notify','/sls_mass_notify','/index.php')
+pbx_files=tuple('/var/www/html'+path for path in pbx_urls)
+static_suffixes={'css','js','png','jpg','jpeg','gif','svg','ico','woff','woff2','ttf','eot','map'}
+def static_files_only(value):
+    # Prove only this small static-selector grammar disjoint from PBX PHP.
+    # Unknown PCRE remains in scope; do not simulate Apache with Python regex.
+    value=value.lower()
+    if value.startswith('(?i)'): value=value[4:]
+    if value.startswith('^'): value=value[1:]
+    if value.startswith(('.*','.+')): value=value[2:]
+    if not value.startswith('\\.') or not value.endswith('$'): return False
+    suffix=value[2:-1]
+    if suffix.startswith('(?:') and suffix.endswith(')'): suffix=suffix[3:-1]
+    elif suffix.startswith('(') and suffix.endswith(')'): suffix=suffix[1:-1]
+    return bool(re.fullmatch(r'[a-z0-9]+(?:\|[a-z0-9]+)*',suffix)) and set(suffix.split('|'))<=static_suffixes
+def literal_scope(value,roots):
+    # Wildcards, expressions and regex sections need an explicit adapter rather
+    # than being mistaken for unrelated literal paths.
+    if not value.startswith('/') or any(token in value for token in ('*','?','[','${','%{')): return True
+    value=os.path.normpath(value)
+    return any(value=='/' or root==value or root.startswith(value+'/') or value.startswith(root+'/') for root in roots)
+def section_relevant(sections):
+    for name,value in sections:
+        if name=='directory' and not literal_scope(value,pbx_files): return False
+        if name=='location' and not literal_scope(value,pbx_urls): return False
+        if name=='filesmatch' and static_files_only(value): return False
+    return True
+def proxy_relevant(line):
+    match=re.match(r'^\s*ProxyPass\s+(?:"([^"]+)"|\x27([^\x27]+)\x27|(\S+))',line,re.I)
+    if not match: return True
+    prefix=next(value for value in match.groups() if value is not None)
+    if not prefix.startswith('/') or any(token in prefix for token in ('*','?','[','${','%{')): return True
+    return any(root.startswith(prefix) or prefix==root or prefix.startswith(root+'/') for root in pbx_urls)
+def blanket_php_fpm(line,sections):
+    if not re.match(r'^\s*SetHandler\s+',line,re.I): return False
+    selectors={r'\.php$',r'.+\.php$',r'^.+\.php$',r'\.ph(?:ar|p|tml)$',r'.+\.ph(?:ar|p|tml)$'}
+    for name,value in sections:
+        if name in {'ifmodule','ifdefine','ifversion','ifdirective','iffile','ifsection'}: continue
+        if name=='directory' and value.startswith('/') and os.path.normpath(value) in {'/','/var','/var/www','/var/www/html'}: continue
+        if name=='location' and value=='/': continue
+        if name=='filesmatch' and value in selectors: continue
+        if name=='files' and value=='*.php': continue
+        return False
+    return True
+for lines in routes:
+    blanket_fpm=False;explicit_modphp=False;sections=[]
+    for line in lines:
+        close=re.match(r'^\s*</([A-Za-z]+)\s*>\s*$',line)
+        if close:
+            if not sections or sections[-1][0]!=close[1].lower(): raise SystemExit('Apache handler scope evidence is inconsistent.')
+            sections.pop();continue
+        opening=re.match(r'^\s*<([A-Za-z]+)(?:\s+(.+))?>\s*$',line)
+        if opening:
+            sections.append((opening[1].lower(),(opening[2] or '').strip().strip('\"\x27')));continue
+        if not section_relevant(sections): continue
+        if re.search(r'^\s*(?:SetHandler|AddHandler|AddType)\b.*application/x-httpd-php(?=[\"\x27\s]|$)',line,re.I): explicit_modphp=True
+        if not re.search(r'^\s*(?:SetHandler|ProxyPass(?:Match)?|BalancerMember)\b.*(?:fcgi|proxy:balancer)',line,re.I): continue
+        if not proxy_relevant(line): continue
+        local=re.findall(r'(?:proxy:)?unix:(/[^\s|"\']+)\|fcgi://(?:localhost|127\.0\.0\.1|\[::1\])(?=[/\s"\']|$)',line,re.I)
+        if len(local)!=1 or len(re.findall(r'fcgi://',line,re.I))!=1 or not re.fullmatch(r'/(?:run|var/run)/php/[A-Za-z0-9_.-]{1,128}\.sock',local[0]):
+            unknown.append('FreePBX route');continue
+        served_sockets.add(local_socket(local[0]))
+        blanket_fpm=blanket_fpm or blanket_php_fpm(line,sections)
+    # An explicit mod_php handler can overlap a blanket FPM rule. Qualify
+    # both possible runtimes instead of assuming which handler Apache selects.
+    if php_loaded and (explicit_modphp or not blanket_fpm):
+        if len(php_versions)!=1: raise SystemExit('The active Apache PHP module ABI is ambiguous; qualify its protected module source.')
+        profiles.add((next(iter(php_versions)),'apache2'))
+if unknown: raise SystemExit('Apache has an unidentified or remote FastCGI handler in '+', '.join(sorted(set(unknown)))+'. Use a protected local PHP-FPM pool/socket or qualify an explicit handler adapter; CLI PHP cannot establish its served runtime.')
+if len(served_sockets)>32: raise SystemExit('More than 32 served PHP-FPM sockets require explicit administrator review.')
+try:
+    account=pwd.getpwnam('asterisk');expected_uid=account.pw_uid;expected_gid=account.pw_gid
+except KeyError: raise SystemExit('The nonroot asterisk account is required before PHP-handler qualification.')
+if expected_uid<=0 or expected_gid<=0: raise SystemExit('The asterisk account and primary group must not be root.')
+def uid(name):
+    try: return int(name) if name.isdecimal() else pwd.getpwnam(name).pw_uid
+    except (KeyError,ValueError): return -1
+def gid(name):
+    try: return int(name) if name.isdecimal() else grp.getgrnam(name).gr_gid
+    except (KeyError,ValueError): return -1
+if any(sapi=='apache2' for unused,sapi in profiles):
+    if not apache_users or not apache_groups: raise SystemExit('Apache mod_php has no inspectable User/Group directive. Qualify its runtime identity before installation.')
+    envvars=Path('/etc/apache2/envvars')
+    environment=protected_config(envvars,freepbx_managed=True) if envvars.is_file() else ''
+    match=re.search(r'^\s*(?:export\s+)?APACHE_RUN_USER\s*=\s*([A-Za-z0-9_\-]+|\'[A-Za-z0-9_\-]+\'|"[A-Za-z0-9_\-]+")\s*(?:#.*)?$',environment,re.M)
+    for name in apache_users:
+        if name=='${APACHE_RUN_USER}': name=match.group(1).strip('\'"') if match else ''
+        if uid(name)!=expected_uid: raise SystemExit('Apache mod_php must run as the asterisk service account. Review the Apache User directive/envvars; SLL will not change the global web-server user.')
+    group_match=re.search(r'^\s*(?:export\s+)?APACHE_RUN_GROUP\s*=\s*([A-Za-z0-9_\-]+|\'[A-Za-z0-9_\-]+\'|"[A-Za-z0-9_\-]+")\s*(?:#.*)?$',environment,re.M)
+    for name in apache_groups:
+        if name=='${APACHE_RUN_GROUP}': name=group_match.group(1).strip('\'"') if group_match else ''
+        if gid(name)!=expected_gid: raise SystemExit('Apache mod_php must use the asterisk primary group. Review the Apache Group directive/envvars before activation.')
+required_functions={'fsync','exec','proc_open','posix_geteuid','posix_getpwnam','openssl_encrypt','openssl_decrypt','sodium_crypto_pwhash','sodium_crypto_pwhash_str','sodium_crypto_aead_xchacha20poly1305_ietf_encrypt','sem_get','sem_acquire','sem_remove'}
+matched={socket:[] for socket in served_sockets}
+if served_sockets:
+    directories=sorted(Path('/etc/php').glob('*/fpm'))
+    if len(directories)>20: raise SystemExit('PHP-FPM version inspection exceeded 20 configurations.')
+    for directory in directories:
+        version=directory.parent.name
+        if not re.fullmatch(r'\d+\.\d+',version): continue
+        global_config=directory/'php-fpm.conf'
+        if not global_config.is_file(): continue
+        includes=re.findall(r'^\s*include\s*=\s*([^;\n]+)',protected_config(global_config),re.M)
+        expected_include=str(directory/'pool.d/*.conf')
+        standard_include=bool(includes) and all(value.strip()==expected_include for value in includes)
+        pools=list((directory/'pool.d').glob('*.conf'))
+        if len(pools)>100: raise SystemExit('PHP-FPM pool inspection exceeded 100 configuration files.')
+        for path in pools:
+            parser=configparser.ConfigParser(interpolation=None,strict=True,inline_comment_prefixes=(';',),delimiters=('=',))
+            try: parser.read_string(protected_config(path))
+            except configparser.Error: raise SystemExit('PHP-FPM pool configuration could not be parsed safely: '+str(path))
+            for section in parser.sections():
+                pool=parser[section];listen=local_socket(pool.get('listen','').strip())
+                if listen not in matched: continue
+                if not standard_include: raise SystemExit('PHP-FPM '+version+' uses a custom pool include layout; qualify its active pool and user before installation.')
+                matched[listen].append((version,section,dict(pool)))
+    for listen,rows in matched.items():
+        if len(rows)!=1: raise SystemExit('Each served PHP-FPM socket must match exactly one configured local pool; qualify this layout before activation.')
+        version,section,pool=rows[0]
+        # A version-looking socket name is only a hint. Its configured pool and
+        # fixed, root-protected FPM binary must independently establish the ABI.
+        hint=re.search(r'/php(\d+\.\d+)-fpm(?:-[A-Za-z0-9_.-]+)?\.sock$',listen)
+        if hint and hint[1]!=version: raise SystemExit('The served PHP-FPM socket name and configured pool ABI disagree: '+listen)
+        binary=Path('/usr/sbin')/('php-fpm'+version)
+        for item in (binary,*binary.parents):
+            info=item.lstat()
+            expected=stat.S_ISREG if item==binary else stat.S_ISDIR
+            if not expected(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022: raise SystemExit('The versioned PHP-FPM binary is not root-protected: '+str(binary))
+        result=subprocess.run([str(binary),'-n','-v'],capture_output=True,text=True,timeout=5)
+        abi=re.match(r'^PHP (\d+\.\d+)\.\d+[^\n]*\(fpm-fcgi\)',result.stdout)
+        if result.returncode or not abi or abi[1]!=version: raise SystemExit('The configured PHP-FPM pool and installed binary ABI disagree: '+listen)
+        if uid(pool.get('user','').strip())!=expected_uid: raise SystemExit('The PHP-FPM pool serving '+listen+' must run as asterisk. Configure this pool explicitly; SLL will not grant other web users access to PBX secrets.')
+        if pool.get('group','').strip() and gid(pool['group'].strip())!=expected_gid:
+            raise SystemExit('The PHP-FPM pool serving '+listen+' must use the asterisk primary group before activation.')
+        disabled=set(re.split(r'[,\s]+',pool.get('php_admin_value[disable_functions]','')+','+pool.get('php_value[disable_functions]','')))
+        blocked=sorted(disabled & required_functions)
+        if blocked: raise SystemExit('The PHP-FPM pool serving '+listen+' disables required functions: '+', '.join(blocked)+'. Use a PHP-FPM pool with these capabilities for this PBX handler before activation.')
+        profiles.add((version,'fpm'))
+if not profiles: raise SystemExit('No qualified Apache PHP module or local PHP-FPM pool was detected. Qualify this handler before installation.')
+if len(profiles)>4: raise SystemExit('More than four active PHP handler profiles require explicit administrator review.')
+for version,sapi in sorted(profiles):
+    if tuple(map(int,version.split('.')))<(8,2): raise SystemExit('Apache PHP '+version+' is unsupported; use a qualified PHP 8.2 or newer handler before installation.')
+    print(version+':'+sapi)
+PYPHPHANDLER
+)" || return 1
+  log "Detected served PHP profiles: ${SERVED_PHP_PROFILES//$'\n'/, }"
+}
+
+verify_php_security_versions_before_mutation() {
+  /usr/bin/php -r '
+if (!function_exists("fsync")) {
+    fwrite(STDERR,"The FreePBX PHP CLI requires fsync for durable SLL state. Review disable_functions in the CLI configuration used by this PBX before retrying.".PHP_EOL);exit(1);
+}
+$missing=[]; foreach (["sem_get","sem_acquire","sem_remove"] as $function) { if (!function_exists($function)) $missing[]=$function; }
+if ($missing) { fwrite(STDERR,"Native FreePBX cron coordination requires enabled PHP functions: ".implode(", ",$missing).". Restore sysvsem in the active CLI PHP configuration before retrying; no SLL transaction or native hook was started.".PHP_EOL);exit(1); }
+' || return 1
+  local profile version policy fpm_banner
+  policy="$(cat "$STAGING_DIR/$MODULE/bin/sls_mass_notify/php-security-policy.json")" || return 1
+  while IFS= read -r profile; do
+    [ -n "$profile" ] || continue
+    version="${profile%:*}"
+    [ -x "/usr/bin/php$version" ] || { log "PHP $version CLI is missing for the served handler. Install the matching trusted vendor package before retrying. No SLL workers were paused."; return 1; }
+    sls_as_asterisk "/usr/bin/php$version" -n -r '
+$policy=json_decode($argv[1],true,16,JSON_THROW_ON_ERROR);$branch=PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;$floor=$policy["branches"][$branch]??null;
+if (($policy["schema"]??null)!==1 || !is_string($floor) || !preg_match("/^[0-9]+\\.[0-9]+\\.[0-9]+$/D",$floor) || version_compare(PHP_VERSION,$floor,"<") || preg_match("/(?:dev|alpha|beta|rc)/i",PHP_VERSION)) {
+ fwrite(STDERR,"PHP ".PHP_VERSION." does not meet the reviewed PHP security floor ".($floor??"(unqualified branch)").". Update the matching CLI and Apache/FPM packages through the trusted operating-system repository, then retry. No SLL workers were paused.".PHP_EOL);exit(1);
+}
+' "$policy" || return 1
+    if [ "${profile#*:}" = fpm ]; then
+      # Discovery proves the pool ABI and protected binary identity. Check the
+      # actual served SAPI's full version too: a newer CLI package does not
+      # establish that its separately packaged FPM binary meets this policy.
+      fpm_banner="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 5 "/usr/sbin/php-fpm$version" -n -v)" || {
+        log "PHP $version FPM could not report its version before mutation. Repair the matching trusted vendor package; no SLL workers were paused."
+        return 1
+      }
+      [ "${#fpm_banner}" -le 8192 ] || { log 'PHP-FPM returned an unqualified version response; no SLL workers were paused.'; return 1; }
+      /usr/bin/python3 -I - "$policy" "$version" "$fpm_banner" <<'PYFPMSECURITY' || return 1
+import json, re, sys
+policy, branch, banner = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+floor = policy.get('branches', {}).get(branch)
+match = re.match(r'^PHP ([0-9]+\.[0-9]+\.[0-9]+)([^\r\n ]*) \(fpm-fcgi\)(?:[ \r\n]|$)', banner)
+valid = (policy.get('schema') == 1 and isinstance(floor, str)
+         and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', floor) and match
+         and '.'.join(match[1].split('.')[:2]) == branch
+         and not re.search(r'dev|alpha|beta|rc', match[2], re.I)
+         and tuple(map(int, match[1].split('.'))) >= tuple(map(int, floor.split('.'))))
+if not valid:
+    raise SystemExit('The served PHP-FPM binary does not meet its reviewed ABI and stable security floor. '
+                     'Update the matching FPM package through the trusted operating-system repository, then retry. '
+                     'No SLL workers were paused.')
+PYFPMSECURITY
+    fi
+  done <<<"$SERVED_PHP_PROFILES"
+}
+
+verify_freepbx_web_response() {
+  local checker="$STAGING_DIR/$MODULE/bin/sls_mass_notify/sls_web_readiness.py"
+  [ -f "$checker" ] && [ ! -L "$checker" ] || {
+    log 'The authenticated FreePBX web-response checker is missing from the staged package.'
+    return 1
+  }
+  local inspection reason probe_status
+  for inspection in before after; do
+    capture_local_web_probe_authority || return 1
+    if [[ ! "${SLS_ADMIN_WEB_AUTHORITY_DIGEST:-}" =~ ^[0-9a-f]{64}$ ]] ||
+       [ "$SLS_ADMIN_WEB_AUTHORITY_DIGEST" != "$SLS_LOCAL_WEB_AUTHORITY_DIGEST" ]; then
+      INSTALL_ERROR_CATEGORY=apache_inventory_invalid
+      log 'The administrative Apache inventory changed during GUI verification. Finish the native configuration operation and rerun the installer.'
+      return 1
+    fi
+    if [ "$inspection" = before ]; then
+      probe_status=0
+      reason="$(printf '%s' "${SLS_ADMIN_WEB_ROUTES:-[]}" | /usr/bin/timeout --signal=TERM --kill-after=1 8 \
+        /usr/bin/python3 -I "$checker" --installer-status 2>/dev/null)" || probe_status=$?
+      if [ "$probe_status" -ne 0 ] || [ "$reason" != ready ]; then
+        case "$probe_status" in 124|137) reason=freepbx_web_probe_timeout ;; esac
+        case "$reason" in
+          freepbx_vendor_loader_unavailable) INSTALL_SOLUTION="Check the vendor ionCube loader in the PHP handler serving the FreePBX administrative page." ;;
+          freepbx_web_response_not_identified) INSTALL_SOLUTION="Check which application serves /admin/config.php on each qualified local listener." ;;
+          freepbx_web_response_oversized) INSTALL_SOLUTION="Check why the local FreePBX administrative page exceeds the 1 MiB inspection limit." ;;
+          freepbx_web_http_500) INSTALL_SOLUTION="FreePBX returned HTTP 500 for /admin/config.php. Check the native PHP and Apache error logs for this request." ;;
+          freepbx_web_http_503) INSTALL_SOLUTION="FreePBX returned HTTP 503 for /admin/config.php. Check the PHP handler and service availability on the qualified listener." ;;
+          freepbx_web_probe_timeout) INSTALL_SOLUTION="Check response latency on the qualified administrative listeners and the availability of their PHP workers." ;;
+          *) reason=freepbx_web_probe_unavailable; INSTALL_SOLUTION="Check that Apache and the served PHP handler respond on the qualified local administrative listeners." ;;
+        esac
+        INSTALL_ERROR_CATEGORY="$reason"
+        log "FreePBX web readiness failed ($reason). $INSTALL_SOLUTION"
+        return 1
+      fi
+    fi
+  done
+}
+
+verify_served_php_configuration() {
+  local profile version sapi policy
+  policy="$(cat "$STAGING_DIR/$MODULE/bin/sls_mass_notify/php-security-policy.json")" || return 1
+  while IFS= read -r profile; do
+    [ -n "$profile" ] || continue
+    version="${profile%:*}"; sapi="${profile#*:}"
+    [ -x "/usr/bin/php$version" ] && [ -r "/etc/php/$version/$sapi/php.ini" ] || { log "The served PHP $version/$sapi configuration is unavailable; repair that handler before activation."; return 1; }
+    sls_as_asterisk /usr/bin/env "PHP_INI_SCAN_DIR=/etc/php/$version/$sapi/conf.d" "/usr/bin/php$version" -c "/etc/php/$version/$sapi/php.ini" -r '
+$missing=[]; foreach (["pdo_sqlite","curl","dom","mbstring","posix","openssl","sodium"] as $extension) { if (!extension_loaded($extension)) $missing[]=$extension; }
+if (PHP_VERSION_ID < 80200) $missing[]="php_8_2_or_newer";
+$policy=json_decode($argv[1],true,16,JSON_THROW_ON_ERROR);
+$securityFloors=($policy["schema"]??null)===1 ? ($policy["branches"]??[]) : [];
+$branch=PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;
+if (!is_string($securityFloors[$branch]??null) || preg_match("/(?:dev|alpha|beta|rc)/i",PHP_VERSION) || version_compare(PHP_VERSION,$securityFloors[$branch],"<")) { fwrite(STDERR,"PHP ".PHP_VERSION." does not meet the reviewed security policy. Update this PHP branch using its trusted vendor packages, then retry. Unknown backports need independent vendor review; SLL does not change the PHP branch.".PHP_EOL); exit(1); }
+foreach (["fsync","exec","proc_open","posix_geteuid","posix_getpwnam","openssl_encrypt","openssl_decrypt","sodium_crypto_pwhash","sodium_crypto_pwhash_str","sodium_crypto_aead_xchacha20poly1305_ietf_encrypt","sem_get","sem_acquire","sem_remove"] as $function) { if (!function_exists($function)) $missing[]=$function."_enabled"; }
+if ($missing) { fwrite(STDERR,"Served PHP configuration missing: ".implode(", ",$missing).PHP_EOL); exit(1); }
+' "$policy" || { log "The simulated PHP configuration check failed. Review the named requirement in the PHP $version/$sapi configuration serving this PBX. For disabled functions, use a PBX handler that permits the listed operations. No module activation has started."; return 1; }
+  done <<<"$SERVED_PHP_PROFILES"
+}
+
+refresh_served_php_workers() {
+  local profile version sapi unit
+  local -A units=()
+  [ -n "$SERVED_PHP_PROFILES" ] || detect_served_php_profiles || return 1
+  # Validate the complete set before any service action. Apache is refreshed by
+  # protected activation/recovery; a separate FPM master has its own opcode cache.
+  while IFS= read -r profile; do
+    [[ "$profile" =~ ^[0-9]{1,2}\.[0-9]{1,2}:(apache2|fpm)$ ]] || {
+      log 'The served PHP profile is invalid; no PHP-FPM service was reloaded.'
+      return 1
+    }
+    version="${profile%:*}"; sapi="${profile#*:}"
+    [ "$sapi" != fpm ] || units["php${version}-fpm"]=1
+  done <<<"$SERVED_PHP_PROFILES"
+  for unit in "${!units[@]}"; do
+    /usr/bin/timeout --signal=TERM --kill-after=5 25 /usr/bin/systemctl reload "$unit" || {
+      log "The qualified PHP-FPM service $unit could not reload. Review its service journal; old cached PHP may still be served. SLL will not restart Asterisk or change PHP settings."
+      return 1
+    }
+  done
+}

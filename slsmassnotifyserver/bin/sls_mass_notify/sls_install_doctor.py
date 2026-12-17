@@ -15,12 +15,9 @@ import platform
 import pwd
 import re
 import selectors
-import socket
-import ssl
 import stat
 import subprocess
 import sys
-import threading
 import time
 import types
 import xml.etree.ElementTree as ET

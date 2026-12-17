@@ -57,6 +57,12 @@ Review operator roles, enrolled trigger identities, locations, scripts and Enter
 
 Existing operational data on the target PBX is preserved. Do not manually copy the evidence's historical JSON into live queue, storm, incident or phone-admission files. Such a copy can replay an alert, reset a spending limit, misattribute a receipt or issue a false all-clear. The archive deliberately has no automatic extraction-to-live-state command. Older backups without operational evidence remain supported, with an explicit warning and the same conservative service rearming.
 
+## Interrupted announcements
+
+Version 0.2.5-beta keeps a list of pending job IDs in `announcement-jobs/pending-index.json`. The first lookup imports existing markers. Routine reconciliation checks those markers again, repairs missing ones and removes stale references. Each job file still holds the delivery state.
+
+If a worker stops during submission, check **Delivery details** for the channel receipts before deciding whether to send again. SLL marks uncertain submissions for review and does not replay them automatically. If installation reports pending work, let the worker and reconciliation finish. Preserve the job files, markers, locks and index together if the warning persists. Deleting them can lose the evidence needed to distinguish an unsent alert from an uncertain delivery.
+
 ## Failed restore
 
 If native restore cannot finish, SLL attempts to recover the previous protected files and verifies their bytes and modes. If rollback cannot be verified, it retains the private staging and rollback directories and prints both locations. Preserve both, inspect the original failure and restore the failed postconditions before retrying. A status-file write failure does not erase recovery evidence. Successful file rollback permits cleanup; active delivery history is not rewound as part of rollback.

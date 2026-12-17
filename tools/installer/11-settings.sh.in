@@ -1,0 +1,533 @@
+prepare_settings_lock() {
+  [ ! -L "$CONFIG_FILE" ] || {
+    log "Refusing to install while the protected central configuration is a symbolic link."
+    exit 1
+  }
+  [ -e "$CONFIG_FILE" ] || return 0
+  SETTINGS_LOCK_PATH="$SETTINGS_LOCK" /usr/bin/python3 -I - <<'PY'
+import os
+import pwd
+import stat
+
+path = os.environ["SETTINGS_LOCK_PATH"]
+parts = [part for part in path.split("/") if part]
+if not path.startswith("/") or not parts or "\x00" in path or any(part in (".", "..") for part in parts):
+    raise SystemExit("invalid settings-lock path")
+if os.geteuid() != 0:
+    raise SystemExit("settings-lock preparation requires root")
+account = pwd.getpwnam("asterisk")
+if account.pw_uid == 0:
+    raise SystemExit("Asterisk UID must be nonzero")
+directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+file_flags = os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+parent_fd = os.open("/", directory_flags)
+try:
+    for index, component in enumerate(parts[:-1]):
+        next_fd = os.open(component, directory_flags, dir_fd=parent_fd)
+        os.close(parent_fd)
+        parent_fd = next_fd
+        info = os.fstat(parent_fd)
+        sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX and index < len(parts) - 2
+        if (info.st_uid not in (0, account.pw_uid) or info.st_mode & 0o002 and not sticky
+                or info.st_mode & 0o020 and not sticky and info.st_gid not in (0, account.pw_gid)):
+            raise SystemExit("settings-lock parent ownership or permissions are unsafe")
+    try:
+        file_fd = os.open(parts[-1], file_flags | os.O_CREAT | os.O_EXCL, 0o640, dir_fd=parent_fd)
+    except FileExistsError:
+        file_fd = os.open(parts[-1], file_flags, dir_fd=parent_fd)
+    try:
+        metadata = os.fstat(file_fd)
+        named = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size != 0
+                or metadata.st_uid not in (0, account.pw_uid) or metadata.st_gid not in (0, account.pw_gid)
+                or stat.S_IMODE(metadata.st_mode) not in (0o600, 0o640, 0o644)
+                or (metadata.st_dev, metadata.st_ino) != (named.st_dev, named.st_ino)):
+            raise SystemExit("settings lock is not an empty, single-link regular file with recognized private ownership and mode")
+        os.fchown(file_fd, account.pw_uid, account.pw_gid)
+        os.fchmod(file_fd, 0o640)
+        os.fsync(file_fd)
+        verified = os.fstat(file_fd)
+        named = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        if (verified.st_uid != account.pw_uid or verified.st_gid != account.pw_gid
+                or stat.S_IMODE(verified.st_mode) != 0o640 or verified.st_nlink != 1 or verified.st_size != 0
+                or (verified.st_dev, verified.st_ino) != (named.st_dev, named.st_ino)):
+            raise SystemExit("settings lock changed during preparation; preserve it for review")
+        os.fsync(parent_fd)
+    finally:
+        os.close(file_fd)
+finally:
+    os.close(parent_fd)
+PY
+}
+
+acquire_settings_coordination() {
+  [ ! -L "$CONFIG_FILE" ] || {
+    log "Refusing to install while the protected central configuration is a symbolic link."
+    exit 1
+  }
+  [ -e "$CONFIG_FILE" ] || return 0
+  prepare_settings_lock || return 1
+  [ ! -L "$SETTINGS_LOCK" ] && [ -f "$SETTINGS_LOCK" ] || {
+    log "Refusing to use an unsafe central-configuration lock file."
+    exit 1
+  }
+  # The authenticated keeper opens with no-follow/nonblocking semantics and
+  # retains this mutex beside the worker leases. No shell pathname reopen or
+  # lock descriptor reaches an unprivileged FreePBX subprocess.
+  local status
+  if [ -z "${WORKER_LOCK_KEEPALIVE_FD:-}" ] || [ -z "${WORKER_LOCK_RESPONSE_FD:-}" ] \
+    || [ -z "${WORKER_LOCK_PID:-}" ] || ! kill -0 "$WORKER_LOCK_PID" 2>/dev/null; then
+    log 'The authenticated worker keeper is unavailable; no configuration was replaced.'
+    return 1
+  fi
+  if ! (printf 'settings\n' >&"$WORKER_LOCK_KEEPALIVE_FD") 2>/dev/null \
+    || ! IFS= read -r status <&"$WORKER_LOCK_RESPONSE_FD" || [ "$status" != settings-ready ]; then
+    log 'The configuration mutex could not be acquired safely. Review its ownership, mode, identity or active editor in the log; no settings were replaced.'
+    return 1
+  fi
+}
+
+safe_config_io() {
+  /usr/bin/python3 -I - "$@" <<'PY'
+import ctypes
+import hashlib
+import os
+import pwd
+import secrets
+import select
+import stat
+import sys
+from contextlib import ExitStack
+
+LIMIT = 16 * 1024 * 1024
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE = os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def parent(path, stack):
+    parts = [part for part in path.split("/") if part]
+    if not path.startswith("/") or not parts or any(part in (".", "..") for part in parts):
+        raise ValueError("invalid protected configuration path")
+    directory = os.open("/", DIRECTORY)
+    for component in parts[:-1]:
+        try:
+            child = os.open(component, DIRECTORY, dir_fd=directory)
+        finally:
+            os.close(directory)
+        directory = child
+    stack.callback(os.close, directory)
+    return directory, parts[-1]
+
+
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def change_watch(fd, stack):
+    # A pinned Linux inode can change twice within one filesystem clock tick.
+    # Watch modifications, attribute changes, writable close, deletion and move.
+    try:
+        libc = ctypes.CDLL(None)
+        descriptor = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if descriptor >= 0:
+            stack.callback(os.close, descriptor)
+            if libc.inotify_add_watch(descriptor, os.fsencode("/proc/self/fd/" + str(fd)), 0xC0E) >= 0:
+                watch = select.poll()
+                watch.register(descriptor, select.POLLIN)
+                return watch
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def copy_digest(source, target=None):
+    total = 0
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(source, min(1024 * 1024, LIMIT - total + 1))
+        if not chunk:
+            return digest.digest(), total
+        total += len(chunk)
+        if total > LIMIT:
+            raise ValueError("protected configuration exceeds the size limit")
+        digest.update(chunk)
+        if target is not None:
+            view = memoryview(chunk)
+            while view:
+                count = os.write(target, view)
+                if count <= 0:
+                    raise OSError("protected configuration write made no progress")
+                view = view[count:]
+
+
+def read_checked(directory, name, stack, target=None, *, private=False, installed=None):
+    fd = os.open(name, FILE | os.O_RDONLY, dir_fd=directory)
+    stack.callback(os.close, fd)
+    watch = change_watch(fd, stack)
+    before = os.fstat(fd)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > LIMIT:
+        raise ValueError("protected configuration must be a bounded, singly linked regular file")
+    if private and (before.st_uid != 0 or before.st_mode & 0o077):
+        raise ValueError("config snapshot must be private and root-owned")
+    if installed and (before.st_uid, before.st_gid, stat.S_IMODE(before.st_mode)) != installed:
+        raise ValueError("restored configuration metadata differs")
+    if target is not None and os.path.samestat(before, os.fstat(target)):
+        raise ValueError("configuration source and destination must be distinct")
+    if target is not None:
+        os.ftruncate(target, 0)
+    digest, total = copy_digest(fd, target)
+    if watch is None:
+        # Without local event reporting, independently reread the pinned inode.
+        # The caller still holds its configuration mutex and compares any known digest.
+        os.lseek(fd, 0, os.SEEK_SET)
+        if copy_digest(fd) != (digest, total):
+            raise ValueError("protected configuration changed between reads")
+    def verify():
+        if (total != before.st_size or identity(os.fstat(fd)) != identity(before)
+                or identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != identity(before)
+                or (watch is not None and watch.poll(0))):
+            raise ValueError("protected configuration changed during the read")
+    verify()
+    return digest, verify
+
+
+def main(mode, source, destination=None):
+    with ExitStack() as stack:
+        directory, name = parent(source, stack)
+        if mode == "hash":
+            digest, _ = read_checked(directory, name, stack)
+            print(digest.hex())
+            return
+        out_dir, out_name = parent(destination, stack)
+        if mode == "snapshot":
+            out = os.open(out_name, FILE | os.O_WRONLY, dir_fd=out_dir)
+            stack.callback(os.close, out)
+            info = os.fstat(out)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise ValueError("config snapshot must be a private root-owned regular file")
+            digest, verify = read_checked(directory, name, stack, out)
+            os.fsync(out)
+            if not os.path.samestat(info, os.stat(out_name, dir_fd=out_dir, follow_symlinks=False)):
+                raise ValueError("config snapshot path changed")
+            verify()
+            print(digest.hex())
+            return
+        if mode != "restore":
+            raise ValueError("unknown protected configuration operation")
+        account = pwd.getpwnam("asterisk")
+        temporary = ".mass-notifications.config.restore." + secrets.token_hex(8)
+        out = os.open(temporary, FILE | os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=out_dir)
+        stack.callback(os.close, out)
+        try:
+            digest, verify = read_checked(directory, name, stack, out, private=True)
+            os.fchown(out, account.pw_uid, account.pw_gid)
+            os.fchmod(out, 0o640)
+            os.fsync(out)
+            verify()
+            os.replace(temporary, out_name, src_dir_fd=out_dir, dst_dir_fd=out_dir)
+            os.fsync(out_dir)
+            restored, _ = read_checked(out_dir, out_name, stack, installed=(account.pw_uid, account.pw_gid, 0o640))
+            if restored != digest:
+                raise ValueError("restored configuration digest mismatch")
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=out_dir)
+            except FileNotFoundError:
+                pass
+
+
+try:
+    main(*sys.argv[1:])
+except (OSError, ValueError) as error:
+    # Paths and file contents may identify a customer. Only our own messages are safe.
+    detail = str(error) if isinstance(error, ValueError) else "protected configuration I/O failed"
+    sys.exit(detail)
+PY
+}
+
+safe_config_snapshot() {
+  safe_config_io snapshot "$1" "$2"
+}
+
+safe_config_hash() {
+  safe_config_io hash "$1"
+}
+
+safe_config_restore() {
+  safe_config_io restore "$1" "$2"
+}
+
+snapshot_pending_config() {
+  PENDING_CONFIG_PATH="$DATA_DIR/mass-notifications.pending.config"
+  PENDING_CONFIG_STATE=absent
+  if [ -e "$PENDING_CONFIG_PATH" ] || [ -L "$PENDING_CONFIG_PATH" ]; then
+    PENDING_CONFIG_SNAPSHOT="$(mktemp "$INSTALL_TEMP_ROOT/slsmassnotifyserver-pending.XXXXXX")" || return 1
+    PENDING_CONFIG_HASH="$(safe_config_snapshot "$PENDING_CONFIG_PATH" "$PENDING_CONFIG_SNAPSHOT")" || {
+      log 'Pending configuration is unsafe or unreadable. It was not applied or replaced.'
+      return 1
+    }
+    PENDING_CONFIG_STATE=present
+  fi
+}
+
+verify_pending_config_unchanged() {
+  if [ "$PENDING_CONFIG_STATE" = present ]; then
+    [ "$(safe_config_hash "$PENDING_CONFIG_PATH" 2>/dev/null || true)" = "${PENDING_RECOVERY_HASH:-$PENDING_CONFIG_HASH}" ] || {
+      log 'Pending settings changed during installation; the installer will not apply them.'
+      return 1
+    }
+  elif [ "$PENDING_CONFIG_STATE" = absent ]; then
+    [ ! -e "$PENDING_CONFIG_PATH" ] && [ ! -L "$PENDING_CONFIG_PATH" ] || {
+      log 'A pending configuration appeared during installation; preserve it for administrator review.'
+      return 1
+    }
+  fi
+}
+
+initialize_fresh_install_config() {
+  [ ! -e "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ] || return 0
+  [ "$HAD_EXISTING_MODULE" -eq 0 ] && [ ! -d "$MODULE_BACKUP_DIR/$MODULE" ] || {
+    log 'An existing module has no active configuration. Restore its protected configuration backup before upgrading; existing credentials will not be silently regenerated.'
+    return 1
+  }
+  local initialization_result
+  initialization_result="$(SLS_INIT_PHONE_CAPACITY="$FRESH_PHONE_CAPACITY" SLS_INIT_DEPLOYMENT_PROFILE="$FRESH_DEPLOYMENT_PROFILE" php -r '
+require "/etc/freepbx.conf";
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/Slsmassnotifyserver.class.php";
+$class = "\\FreePBX\\modules\\Slsmassnotifyserver";
+$obj = new $class(\FreePBX::Create());
+$capacity = getenv("SLS_INIT_PHONE_CAPACITY");
+$profile = getenv("SLS_INIT_DEPLOYMENT_PROFILE");
+if (!preg_match("/^[0-9]{1,4}$/D", (string)$capacity) || (int)$capacity < 25 || (int)$capacity > 1000) { exit(1); }
+if (!in_array($profile, ["standard", "lite"], true)) { exit(1); }
+echo $obj->initializeFreshInstallerConfiguration((int)$capacity, $profile) ? "created" : "existing";
+exit(0);
+')" || return 1
+  case "$initialization_result" in
+    created) FRESH_CONFIG_INITIALIZED=1 ;;
+    existing) FRESH_CONFIG_INITIALIZED=0 ;;
+    *) log "Fresh configuration initialization did not return a verified result."; return 1 ;;
+  esac
+  # No config lock was held while the file was absent. Freeze the completed
+  # initial file before module installation/reload can observe it.
+  acquire_settings_coordination
+  snapshot_config
+  verify_fresh_install_defaults
+}
+
+snapshot_config() {
+  if [ -L "$CONFIG_FILE" ]; then
+    log "Refusing to install while the protected central configuration is a symbolic link."
+    exit 1
+  fi
+  [ -r "$CONFIG_FILE" ] || return 0
+  CONFIG_SNAPSHOT="$(mktemp "$INSTALL_TEMP_ROOT/slsmassnotifyserver-config.XXXXXX")"
+  if ! CONFIG_HASH_BEFORE="$(safe_config_snapshot "$CONFIG_FILE" "$CONFIG_SNAPSHOT")"; then
+    rm -f "$CONFIG_SNAPSHOT"
+    CONFIG_SNAPSHOT=""
+    log "Refusing to install because the protected central configuration could not be opened safely without following symbolic links."
+    exit 1
+  fi
+  CONFIG_HASH_EXPECTED="$CONFIG_HASH_BEFORE"
+}
+
+run_installer_settings_transform() {
+  local action="$1" requested="$2" request response
+  assert_worker_coordination || return 1
+  request="$(/usr/bin/python3 -I - "$action" "$CONFIG_FILE" "$requested" "$PENDING_CONFIG_STATE" "$RECOVERY_DIR" "$CONFIG_HASH_BEFORE" <<'PYTRANSFORMREQUEST'
+import json, sys
+print(json.dumps(sys.argv[1:], separators=(',', ':')))
+PYTRANSFORMREQUEST
+  )" || return 1
+  ( trap '' PIPE; printf 'transform-settings %s\n' "$request" >&"$WORKER_LOCK_KEEPALIVE_FD" ) 2>/dev/null || return 1
+  IFS= read -r -t 120 response <&"$WORKER_LOCK_RESPONSE_FD" || return 1
+  if [[ "$response" == 'rejected-settings '* ]]; then
+    # The successful result is captured by the caller. A policy refusal is
+    # actionable diagnostic output, so keep it outside that result channel.
+    log "Protected installer settings transformation refused: ${response#rejected-settings }" >&2
+    return 1
+  fi
+  [[ "$response" == 'transformed-settings '* ]] || return 1
+  assert_worker_coordination || return 1
+  /usr/bin/python3 -I - "$action" "${response#transformed-settings }" <<'PYTRANSFORMRESPONSE'
+import json, re, sys
+value=json.loads(sys.argv[2])
+if (type(value) is not dict or set(value)!={'changed','profile','sha256'} or type(value['changed']) is not bool
+        or value['profile'] not in ('standard','lite') or type(value['sha256']) is not str
+        or not re.fullmatch('[a-f0-9]{64}', value['sha256'])):
+    raise SystemExit('Invalid guarded installer settings response')
+print(('changed' if value['changed'] else 'unchanged') + (':' + value['profile'] if sys.argv[1]=='profile' else ''))
+PYTRANSFORMRESPONSE
+}
+
+apply_requested_deployment_profile() {
+  [ -n "$REQUESTED_DEPLOYMENT_PROFILE" ] || return 0
+  [ -n "$CONFIG_HASH_BEFORE" ] || return 0
+  local result
+  if ! result="$(run_installer_settings_transform profile "$REQUESTED_DEPLOYMENT_PROFILE")"; then
+    log 'The requested deployment profile could not be applied safely; settings and protected recovery evidence were preserved.'
+    return 1
+  fi
+  case "$result" in
+    "unchanged:$REQUESTED_DEPLOYMENT_PROFILE")
+      CONFIG_HASH_EXPECTED="$CONFIG_HASH_BEFORE"
+      log "Deployment profile already uses ${REQUESTED_DEPLOYMENT_PROFILE^} mode."
+      ;;
+    "changed:$REQUESTED_DEPLOYMENT_PROFILE")
+      CONFIG_EXPECTED_SNAPSHOT="$(mktemp "$INSTALL_TEMP_ROOT/slsmassnotifyserver-config-expected.XXXXXX")" || return 1
+      CONFIG_HASH_EXPECTED="$(safe_config_snapshot "$CONFIG_FILE" "$CONFIG_EXPECTED_SNAPSHOT")" || {
+        log 'The changed deployment profile could not be snapshotted safely; the original configuration will be restored.'
+        return 1
+      }
+      log "Deployment profile changed transactionally to ${REQUESTED_DEPLOYMENT_PROFILE^} mode; a failed installation will restore the original settings."
+      ;;
+    *)
+      log 'The deployment profile helper returned an invalid result; the original configuration will be restored.'
+      return 1
+      ;;
+  esac
+}
+
+
+apply_factory_branding_defaults() {
+  [ -n "$CONFIG_HASH_BEFORE" ] || return 0
+  if [ "$PENDING_CONFIG_STATE" = present ]; then
+    log 'Saved factory branding was preserved because staged settings exist. Review those settings before applying them.'
+    return 0
+  fi
+  local result
+  result="$(run_installer_settings_transform branding '')" || return 1
+  case "$result" in
+    unchanged) return 0 ;;
+    changed)
+      if [ -z "$CONFIG_EXPECTED_SNAPSHOT" ]; then
+        CONFIG_EXPECTED_SNAPSHOT="$(mktemp "$INSTALL_TEMP_ROOT/slsmassnotifyserver-config-expected.XXXXXX")" || return 1
+      fi
+      CONFIG_HASH_EXPECTED="$(safe_config_snapshot "$CONFIG_FILE" "$CONFIG_EXPECTED_SNAPSHOT")" || return 1
+      log 'Factory sender and subject labels migrated to Southland Labs transactionally; custom settings were preserved.'
+      ;;
+    *) log 'Factory branding migration returned an invalid result.'; return 1 ;;
+  esac
+}
+
+validate_preserved_config_prerequisites() {
+  [ -n "$CONFIG_HASH_BEFORE" ] || return 0
+  [ -n "$STAGING_DIR" ] || { log 'The authenticated config reader stage is unavailable.'; return 1; }
+  if ! CONFIG_PATH="$CONFIG_SNAPSHOT" SLS_CONFIG_CRYPTO_PHP="$STAGING_DIR/$MODULE/api/sls-mass-notify/config-crypto.php" /usr/bin/php -r '
+$path = getenv("CONFIG_PATH");
+require_once (string)getenv("SLS_CONFIG_CRYPTO_PHP");
+$settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents($path));
+if (!is_array($settings)) {
+    exit(1);
+}
+
+$ami = $settings["ami"] ?? null;
+if (!is_array($ami)) {
+    exit(2);
+}
+$username = trim((string)($ami["username"] ?? ""));
+$password = trim((string)($ami["password"] ?? ""));
+if (!preg_match("/^[a-z0-9_.-]{1,64}$/", $username)) {
+    exit(3);
+}
+if (!preg_match("/^[\\x21-\\x7e]{1,128}$/", $password)) {
+    exit(4);
+}
+exit(0);
+'; then
+    log "The preserved central config has invalid JSON or AMI credentials. Restore a valid mass-notifications.config before upgrading; the installer did not alter it."
+    exit 1
+  fi
+}
+
+validate_staged_central_config() {
+  [ -n "$CONFIG_HASH_BEFORE" ] || return 0
+  if /usr/bin/python3 -I "$STAGING_DIR/$MODULE/bin/sls_mass_notify/sls_config.py" "$CONFIG_FILE" >/dev/null 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"; then
+    return 0
+  else
+    local config_status=$?
+    INSTALL_ERROR_CATEGORY="protected_config_validation_failed"
+    log "The protected central configuration failed validation against the staged runtime. Module activation was not started."
+    return "$config_status"
+  fi
+}
+
+describe_config_drift() {
+  before_path="$1"
+  after_path="$2"
+  CONFIG_BEFORE="$before_path" CONFIG_AFTER="$after_path" python3 -I - "$INSTALL_BOOTSTRAP_DIR/sls_config_crypto.py" <<'PY' 2>/dev/null || true
+import json
+import os
+
+from pathlib import Path
+import sys
+import types
+sys.dont_write_bytecode = True
+path = Path(sys.argv[1])
+module = types.ModuleType('sls_config_crypto'); module.__file__ = str(path)
+exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+before = module.read_config(os.environ["CONFIG_BEFORE"])
+after = module.read_config(os.environ["CONFIG_AFTER"])
+
+changes = []
+def compare(left, right, path="settings"):
+    if isinstance(left, dict) and isinstance(right, dict):
+        for key in sorted(set(left) | set(right)):
+            child = f"{path}.{key}"
+            if key not in left:
+                changes.append(f"added {child}")
+            elif key not in right:
+                changes.append(f"removed {child}")
+            else:
+                compare(left[key], right[key], child)
+        return
+    if isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            changes.append(f"changed {path} length")
+            return
+        for index, (left_item, right_item) in enumerate(zip(left, right)):
+            compare(left_item, right_item, f"{path}[{index}]")
+        return
+    if left != right:
+        changes.append(f"changed {path}")
+
+compare(before, after)
+for item in changes[:25]:
+    print(f"Config drift: {item}")
+if len(changes) > 25:
+    print(f"Config drift: {len(changes) - 25} additional path(s)")
+if not changes:
+    print("Config drift: JSON values are equivalent; formatting or key order changed")
+PY
+}
+
+verify_config_unchanged() {
+  [ -n "$CONFIG_HASH_BEFORE" ] || return 0
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || return 1
+  local expected_hash expected_snapshot
+  expected_hash="${CONFIG_HASH_EXPECTED:-$CONFIG_HASH_BEFORE}"
+  expected_snapshot="${CONFIG_EXPECTED_SNAPSHOT:-$CONFIG_SNAPSHOT}"
+  if [ -n "$CONFIG_RECOVERY_HASH" ]; then
+    expected_hash="$CONFIG_RECOVERY_HASH"; expected_snapshot="$CONFIG_RECOVERY_SNAPSHOT"
+  fi
+  current_hash="$(safe_config_hash "$CONFIG_FILE" 2>/dev/null || true)"
+  if [ "$current_hash" = "$expected_hash" ]; then
+    # Later postconditions can still fail. Retire this snapshot only after the
+    # transaction's commit or verified rollback has been recorded durably.
+    [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || return 1
+    return 0
+  fi
+  current_snapshot="$(mktemp "$INSTALL_TEMP_ROOT/slsmassnotifyserver-config-current.XXXXXX")"
+  if safe_config_snapshot "$CONFIG_FILE" "$current_snapshot" >/dev/null 2>&1; then
+    describe_config_drift "$expected_snapshot" "$current_snapshot"
+  else
+    log "Config drift: the live protected path became missing, non-regular, or unsafe."
+  fi
+  rm -f "$current_snapshot"
+  # The final verifier has no authority to rewind a live MFA cursor. EXIT may
+  # recover only inside a live lease owner using strict durable targets.
+  log "The installer detected an unexpected central config change and stopped; live settings and the original snapshot were preserved."
+  exit 1
+}

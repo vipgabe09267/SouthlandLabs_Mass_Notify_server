@@ -1,0 +1,944 @@
+verify_generated_media_directory() {
+  sls_as_asterisk /usr/bin/python3 -I -c '
+import os, runpy, stat, sys
+path = sys.argv[1]
+if not os.path.isdir(path):
+    raise SystemExit("Generated-media directory is missing.")
+open_directory = runpy.run_path("/usr/local/bin/sls_mass_notify/sls_notify.py")["generated_asset_directory"]
+_, descriptor = open_directory(path)
+try:
+    info = os.fstat(descriptor)
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (os.geteuid(), os.getegid(), 0o755):
+        raise SystemExit("Generated-media directory must be asterisk-owned with mode 0755.")
+finally:
+    os.close(descriptor)
+' "$1"
+}
+
+snapshot_install_media() {
+  # Probe output lives under a web-writable tree. Open one stable, bounded
+  # descriptor as the producing UID before inspecting the image or its digest.
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 5 /usr/bin/python3 -I -c '
+import os, stat, sys
+name=sys.argv[1]
+try:
+    fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(fd,"rb") as source:
+        first=os.fstat(fd)
+        if (not stat.S_ISREG(first.st_mode) or first.st_uid!=os.geteuid()
+                or first.st_nlink!=1 or not 0<first.st_size<=262144):
+            raise ValueError
+        body=source.read(262145)
+        def identity(info):
+            return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+        if (len(body)!=first.st_size or identity(first)!=identity(os.fstat(fd))
+                or identity(first)!=identity(os.stat(name,follow_symlinks=False))):
+            raise ValueError
+    sys.stdout.buffer.write(body)
+except (OSError,ValueError):
+    sys.exit(1)
+' "$1"
+}
+
+verify_media_access() {
+  capture_local_web_probe_authority || return 1
+  if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 60 /usr/bin/php -r '
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/LocalWebProbe.php";
+require_once "/var/www/html/api/sls-mass-notify/media-policy.php";
+require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+$settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents("/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config", false, null, 0, 3145729));
+if (!is_array($settings)) { fwrite(STDERR, "Media policy cannot read the protected configuration.\n"); exit(1); }
+$result = \FreePBX\modules\SlsLocalWebProbe::mediaAccess($settings);
+if (!$result["ok"]) { fwrite(STDERR, $result["message"] . "\n"); exit(1); }
+' >> "${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+    log "Generated-media access enforcement could not be verified. Review the protected policy/Apache routing error in $LOG_FILE before retrying installation."
+    return 1
+  fi
+}
+
+verify_control_api_authentication() {
+  local SLS_VERIFY_WEB_EPOCH=1
+  capture_local_web_probe_authority || return 1
+  local control_status=0
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 60 /usr/bin/php -r '
+$path = "/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config";
+require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+$settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents($path));
+$control = is_array($settings["control_api"] ?? null) ? $settings["control_api"] : [];
+if (empty($control["enabled"])) {
+    exit(3);
+}
+$key = trim((string)($control["api_key"] ?? ""));
+if ($key === "") {
+    exit(1);
+}
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/LocalWebProbe.php";
+$lastError = "";
+foreach (\FreePBX\modules\SlsLocalWebProbe::responses(
+    (string)($settings["public_pbx_host"] ?? ""),
+    "/api/sls-mass-notify/?resource=status",
+    ["Authorization: Bearer " . $key, "Accept: application/json"],
+    8
+) as $response) {
+    $decoded = json_decode((string)$response["body"], true);
+    if ((int)$response["status"] === 200 && is_array($decoded)
+        && !empty($decoded["ok"]) && ($decoded["resource"] ?? "") === "status") {
+        exit(0);
+    }
+    if (is_array($decoded) && ($decoded["error"] ?? "") === "ip_not_allowed") {
+        exit(4);
+    }
+    if (is_array($decoded) && ($decoded["error"] ?? "") === "rate_limited") {
+        exit(5);
+    }
+    if (is_array($decoded)) {
+        $lastError = (string)($decoded["error"] ?? "");
+    }
+}
+exit($lastError === "unauthorized" ? 2 : 1);
+' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || control_status=$?
+  case "$control_status" in
+    0)
+      log "Control API authenticated status request verified."
+      ;;
+    3)
+      log "Control API authenticated request skipped because the API is disabled."
+      ;;
+    4)
+      log "Control API authenticated request skipped because the configured allowlist excludes loopback."
+      ;;
+    5)
+      log "Control API authenticated request skipped because the configured rate limit is already exhausted."
+      ;;
+    *)
+      log "Control API authentication or Authorization-header forwarding failed. See $LOG_FILE."
+      return 1
+      ;;
+  esac
+}
+
+verify_fresh_install_defaults() {
+  [ -z "$CONFIG_HASH_BEFORE" ] || [ "$FRESH_CONFIG_INITIALIZED" -eq 1 ] || return 0
+  CONFIG_PATH="$CONFIG_FILE" SLS_INIT_PHONE_CAPACITY="$FRESH_PHONE_CAPACITY" SLS_INIT_DEPLOYMENT_PROFILE="$FRESH_DEPLOYMENT_PROFILE" php -r '
+require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+$settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents(getenv("CONFIG_PATH")));
+if (!is_array($settings)) {
+    exit(1);
+}
+$setup = is_array($settings["setup"] ?? null) ? $settings["setup"] : [];
+$lightning = is_array($settings["xweather"] ?? null) ? $settings["xweather"] : [];
+$control = is_array($settings["control_api"] ?? null) ? $settings["control_api"] : [];
+$ami = is_array($settings["ami"] ?? null) ? $settings["ami"] : [];
+$checks = [
+    (int)($settings["phone_device_limit"] ?? 0) === (int)getenv("SLS_INIT_PHONE_CAPACITY"),
+    (int)($settings["desktop_client_limit"] ?? 0) === 25,
+    (string)($settings["deployment_profile"] ?? "") === (string)getenv("SLS_INIT_DEPLOYMENT_PROFILE"),
+    (int)($settings["speech_synthesis_limit"] ?? 0) === 1,
+    (string)getenv("SLS_INIT_DEPLOYMENT_PROFILE") !== "lite" || (int)($settings["speech_queue_limit"] ?? 0) <= 2,
+    (string)($settings["enabled"] ?? "") === "0",
+    (string)($setup["completed"] ?? "") === "0",
+    (string)($setup["beta_accepted"] ?? "") === "0",
+    (string)($lightning["enabled"] ?? "") === "0",
+    (int)($lightning["query_interval_minutes"] ?? 0) === 4,
+    (string)($lightning["adaptive_free_tier"] ?? "") === "1",
+    (int)($lightning["adaptive_grace_minutes"] ?? 0) === 60,
+    (string)($lightning["quiet_hours_enabled"] ?? "") === "0",
+    (int)($lightning["tts_volume"] ?? 0) === 25,
+    (int)($settings["nws_tts_volume"] ?? 0) === 25,
+    (int)($settings["announcement_tts_volume"] ?? 0) === 25,
+    (string)($settings["announcement_timeout_mode"] ?? "") === "none",
+    (int)($settings["announcement_timeout_seconds"] ?? 0) === 300,
+    is_array($settings["scheduled_announcements"] ?? null) && count($settings["scheduled_announcements"]) === 0,
+    basename((string)($settings["nws_piper_voice"] ?? "")) === "en_US-amy-low.onnx",
+    basename((string)($settings["announcement_piper_voice"] ?? "")) === "en_US-lessac-low.onnx",
+    (string)($settings["opening_tone"] ?? "") === "opening_Paging_Tone_Opening",
+    (string)($settings["closing_tone"] ?? "") === "closing_Paging_Tone_Closing",
+    (string)($settings["nws_opening_tone"] ?? "") === "opening_NWS_alert",
+    (string)($settings["nws_closing_tone"] ?? "invalid") === "",
+    (string)($lightning["opening_tone"] ?? "") === "opening_Lightning_alert",
+    (string)($lightning["closing_tone"] ?? "invalid") === "",
+    (string)($control["enabled"] ?? "") === "0",
+    preg_match("/^[A-Za-z0-9_-]{24,128}$/", (string)($control["api_key"] ?? "")) === 1,
+    preg_match("/^[A-Za-z0-9_-]{24,128}$/", (string)($ami["password"] ?? "")) === 1,
+];
+exit(!in_array(false, $checks, true) ? 0 : 1);
+' || {
+    log "Fresh central configuration does not contain the required safe defaults."
+    exit 1
+  }
+}
+
+ensure_local_signer() {
+  # The root signer is promoted only from the authenticated immutable generation.
+  # Never copy executable bytes out of the web-writable installed module tree.
+  protected_install_phase admit
+}
+
+sign_touched_modules() {
+  local signer="/usr/local/sbin/sign_sls_mass_notify_local_sig.sh"
+  local module_name attempt signed
+  ensure_local_signer || exit 1
+
+  for module_name in "$MODULE" dashboard framework; do
+    signed=0
+    for attempt in 1 2; do
+      if run_without_install_maintenance_lock sls_bounded_native_command 360 5 /usr/bin/timeout --signal=TERM --kill-after=5 360 "$signer" "$module_name" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+        signed=1
+        break
+      fi
+      log "Local signing attempt $attempt of 2 failed for $module_name."
+      [ "$attempt" -eq 2 ] || sleep 2
+    done
+    [ "$signed" -eq 1 ] || {
+      log "Unable to locally sign $module_name. See $LOG_FILE."
+      tail -100 "$LOG_FILE" 2>/dev/null || true
+      exit 1
+    }
+
+  done
+}
+
+verify_touched_module_signatures() {
+  local module_name
+  for module_name in "$MODULE" dashboard framework; do
+    SLS_MASS_NOTIFY_MODULE="$module_name" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+require "/etc/freepbx.conf";
+$module = getenv("SLS_MASS_NOTIFY_MODULE");
+$gpg = \FreePBX::GPG();
+$gpg->timeout = 30;
+$result = $gpg->verifyModule($module);
+echo json_encode($result, JSON_PRETTY_PRINT), "\n";
+$valid = is_array($result)
+    && array_key_exists("status", $result)
+    && is_int($result["status"])
+    && $result["status"] === 129
+    && array_key_exists("details", $result)
+    && is_array($result["details"])
+    && count($result["details"]) === 0;
+if (!$valid) {
+    exit(1);
+}
+$sllStatus = 0;
+exit(0);
+' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+      log "FreePBX signature verification did not return trusted/good for $module_name. See $LOG_FILE."
+      tail -60 "$LOG_FILE" 2>/dev/null || true
+      exit 1
+    }
+  done
+}
+
+retire_legacy_framework_menu() {
+  local hashes before after
+  hashes="$(/usr/bin/python3 -I - "$UPGRADE_TRUST_DIR" <<'PYMENU'
+from pathlib import Path
+import json, re, sys
+review = Path(sys.argv[1])
+name = 'amp_conf/htdocs/admin/views/menu_items.php'
+previous = json.loads((review / 'previous-web-approval.json').read_bytes())['framework']
+candidate = json.loads((review / 'framework.json').read_bytes())
+values = []
+for manifest in (previous, candidate):
+    if manifest['module'] != 'framework':
+        raise SystemExit('Framework menu migration needs the protected Framework approvals.')
+    entry = manifest['files'].get(name)
+    if entry is None:
+        values.append('absent')
+    elif entry['target'] == 'admin/views/menu_items.php' and re.fullmatch('[a-f0-9]{64}', entry['sha256']):
+        values.append(entry['sha256'])
+    else:
+        raise SystemExit('The approved Framework menu identity is invalid.')
+if 'absent' in values and values[0] != values[1]:
+    raise SystemExit('The Framework menu was added or removed during the installation review.')
+print(*values)
+PYMENU
+)" || return 1
+  read -r before after <<< "$hashes" || return 1
+  [ "$before" != "$after" ] || return 0
+  php -r '
+$complete = false;
+register_shutdown_function(static function () use (&$complete) {
+    if (!$complete) { exit(1); }
+});
+require "/etc/freepbx.conf";
+\FreePBX::Create()->Slsmassnotifyserver->retireLegacyFrameworkMenu($argv[1], $argv[2]);
+$complete = true;
+exit(0);
+' "$before" "$after"
+}
+
+verify_framework_menu_registration() {
+  local menu_status=0
+  php -r '
+$sllMenuStatus = 41;
+// FreePBX can terminate from its bootstrap or error handler before returning.
+// An early successful exit must not approve unverified native navigation.
+register_shutdown_function(static function () use (&$sllMenuStatus) {
+    if ($sllMenuStatus !== 0) { exit($sllMenuStatus); }
+});
+try {
+    require "/etc/freepbx.conf";
+    $sllMenuStatus = 42;
+    $sllModule = \FreePBX::Create()->Slsmassnotifyserver;
+    $sllMenuStatus = 43;
+    $sllModule->verifyFrameworkMenuRegistration();
+    $sllMenuStatus = 0;
+} catch (\FreePBX\modules\SlsFrameworkMenuDataException $error) {
+    $sllMenuStatus = 44;
+} catch (\Throwable $error) {
+    // Only the fixed stage reaches diagnostics. Local exceptions can contain secrets.
+}
+exit($sllMenuStatus);
+' >/dev/null 2>&1 || menu_status=$?
+  case "$menu_status" in
+    0) return 0 ;;
+    41) log "framework_menu_bootstrap_failed: FreePBX initialization stopped under the asterisk account. Check the native FreePBX and PHP logs." ;;
+    42) log "framework_menu_lookup_failed: FreePBX could not load the SLL module object. Check its native registration and readable module files." ;;
+    43) log "framework_menu_metadata_failed: The native menu metadata lookup stopped. Check the FreePBX module registry and database." ;;
+    44) log "framework_menu_data_failed: Required Mass Notify menu entries were missing or had an unexpected category. Check the active module metadata." ;;
+    *) log "framework_menu_execution_failed: The bounded native PHP menu verifier exited unexpectedly. Check PHP availability and native command health." ;;
+  esac
+  return 1
+}
+
+verify_install_cron() {
+  [ -n "$RECOVERY_TOOL" ] && [ -f "$RECOVERY_TOOL" ] && [ ! -L "$RECOVERY_TOOL" ] || {
+    log "The authenticated cron inspection helper is unavailable."
+    return 1
+  }
+  # Both fixed account tables are read strictly under native FreePBX cron
+  # coordination. The helper never prints administrator cron contents.
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --cron-action verify-installed >/dev/null
+}
+
+verify_install() {
+  local media_digest
+  verification_operation protected_runtime_verification_failed "Review the installed privileged generation, ownership and protected integration state."
+  protected_install_phase verify
+  secure_central_config observe
+  verification_operation runtime_signature_failed "Inspect the native FreePBX signature status for SLL, Dashboard and Framework."
+  verify_touched_module_signatures
+  verification_operation module_payload_failed "Compare the installed module and its promoted runtime with the signed package."
+  verify_installed_payload_parity
+  verification_operation factory_defaults_failed "Review the initialized protected settings and preserved installation evidence."
+  verify_fresh_install_defaults
+  verification_operation dashboard_integration_failed "Check the Dashboard module, announcement widget files and native hook registration."
+  verify_dashboard_integration
+  verification_operation framework_menu_failed "Review the enabled Framework and its native Mass Notify menu registration."
+  verify_framework_menu_registration || exit 1
+  verification_operation module_registry_failed "Check the FreePBX module registry and enabled state for SLL and its required modules."
+  module_list="$(fwconsole ma list)"
+  printf '%s\n' "$module_list" | grep -Ei 'slsmassnotifyserver|dashboard|framework|Module'
+  module_enabled "$MODULE" || {
+    log "The SLL Mass Notify Server module is not enabled after installation."
+    exit 1
+  }
+  for required_module in framework dashboard backup recordings; do
+    module_enabled "$required_module" || {
+        log "Required FreePBX module is not enabled after installation: $required_module"
+        exit 1
+      }
+  done
+  verification_operation backup_enrollment_failed "Check the Backup module, native adapter and enrolled module-based backup jobs."
+  if ! php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+require "/etc/freepbx.conf";
+$freepbx = \FreePBX::Create();
+if (!$freepbx->Modules->checkStatus("backup")) {
+    fwrite(STDERR, "FreePBX Backup is not enabled.\n");
+    exit(1);
+}
+$available = $freepbx->Backup->getModules();
+if (!is_array($available) || !isset($available["slsmassnotifyserver"])) {
+    fwrite(STDERR, "FreePBX did not discover the Mass Notify native backup adapter.\n");
+    exit($sllStatus = 2);
+}
+$health = $freepbx->Slsmassnotifyserver->getFreePbxBackupHealth();
+$jobs = $health["jobs"] ?? null;
+$enrolled = $health["enrolled"] ?? null;
+if (!is_int($jobs) || $jobs < 0 || !is_int($enrolled) || $enrolled < 0 || $enrolled > $jobs
+    || !(($health["state"] ?? "") === "ok" || (($health["state"] ?? "") === "warning" && ($health["selection_verified"] ?? false) === true))) {
+    fwrite(STDERR, "Mass Notify backup enrollment verification failed.\n");
+    exit($sllStatus = 3);
+}
+if (($health["state"] ?? "") === "warning") {
+    echo "Native FreePBX backup adapter verified. Review SLL selection and storage in Backup & Restore. Existing jobs were preserved.\n";
+} elseif ($jobs === 0) {
+    echo "Native FreePBX backup adapter verified; this PBX has no administrator-defined module backup jobs yet.\n";
+} else {
+    echo "Native FreePBX backup adapter verified and enrolled in {$enrolled} module backup job(s).\n";
+}
+$sllStatus = 0;
+exit(0);
+' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+    log "Native FreePBX backup integration verification failed. See $LOG_FILE."
+    exit 1
+  fi
+  verification_operation asterisk_capability_failed "Check the active Asterisk functions, applications and restart configuration."
+  ASTERISK_VERIFY_ONLY=1 ensure_required_asterisk_capabilities || {
+    log "Required Asterisk paging capabilities disappeared after FreePBX reload."
+    exit 1
+  }
+  verify_asterisk_module_startup_persistence || {
+    log "Required Asterisk modules are not configured to survive an Asterisk restart."
+    exit 1
+  }
+  verification_operation dialplan_verification_failed "Inspect the active paging, auto-answer and playback contexts after FreePBX reload."
+  audio_dialplan="$(asterisk -rx "dialplan show 1000@sls-alert-audio" 2>&1)"
+  printf '%s\n' "$audio_dialplan"
+  if ! printf '%s\n' "$audio_dialplan" | /usr/bin/python3 -I -c 'import sys; text=sys.stdin.read(); prefix="Page(${SLS_DIAL},b(sls-alert-autoanswer^s^1(${EXTEN}))A(${SLS_SAFE_SOUND})inq,"; sys.exit(0 if any(prefix+str(seconds)+")" in text for seconds in range(1,6)) else 1)'; then
+    log "The SLL audio paging context is missing its multi-contact Page/ConfBridge auto-answer and audio handler."
+    exit 1
+  fi
+  if grep -Fq 'Dial(${SLS_DIAL}' <<<"$audio_dialplan"; then
+    log "The SLL audio paging context still uses first-answer Dial semantics instead of multi-contact Page semantics."
+    exit 1
+  fi
+  if ! grep -Fq 'AGI(/usr/local/bin/sls_mass_notify/sls_mass_notify_phone_agi.py,origin)' <<<"$audio_dialplan" \
+    || grep -Fq 'Set(SLS_DIAL=${PJSIP_DIAL_CONTACTS' <<<"$audio_dialplan"; then
+    log "The SLL audio context lacks frozen-contact admission or still resolves new contacts after admission."
+    exit 1
+  fi
+  if grep -Eq 'macro-autoanswer|b\(autoanswer\^' <<<"$audio_dialplan"; then
+    log "The SLL audio paging context still depends on a FreePBX internal auto-answer context."
+    exit 1
+  fi
+  autoanswer_dialplan="$(asterisk -rx "dialplan show s@sls-alert-autoanswer" 2>&1)"
+  outbound_playback_dialplan="$(asterisk -rx "dialplan show s@sls-outbound-playback" 2>&1)"
+  if ! grep -Fq 'AGI(/usr/local/bin/sls_mass_notify/sls_mass_notify_phone_agi.py,playback)' <<<"$outbound_playback_dialplan" \
+    || ! grep -Fq 'GotoIf($["${SLS_PHONE_ALLOW}"!="1"]?done)' <<<"$outbound_playback_dialplan" \
+    || ! grep -Fq 'Playback(${SLS_SAFE_SOUND})' <<<"$outbound_playback_dialplan" \
+    || ! grep -Fq 'Read(SLS_ACK,${SLS_ACK_PROMPT},1,,1,${SLS_ACK_TIMEOUT})' <<<"$outbound_playback_dialplan" \
+    || ! grep -Fq 'AGI(/usr/local/bin/sls_mass_notify/sls_mass_notify_phone_agi.py,ack)' <<<"$outbound_playback_dialplan"; then
+    log "External voice playback lacks its per-recipient answer or keypad-result handling. No external test call was made."
+    exit 1
+  fi
+  grep -Fq 'AGI(/usr/local/bin/sls_mass_notify/sls_mass_notify_phone_agi.py,contact)' <<<"$autoanswer_dialplan" || {
+    log "The SLL auto-answer context lacks its exact-contact admission guard."
+    exit 1
+  }
+  grep -Fq 'PJSIP_HEADER(add,Alert-Info)' <<<"$autoanswer_dialplan" || {
+    log "The SLL PJSIP auto-answer header context is missing."
+    exit 1
+  }
+  grep -Fq 'PJSIP_HEADER(add,Call-Info)' <<<"$autoanswer_dialplan" || {
+    log "The SLL PJSIP Call-Info auto-answer header is missing."
+    exit 1
+  }
+  grep -Fq 'Set(SLS_AUTOANSWER_CONTACT=${CHANNEL(contact)})' <<<"$autoanswer_dialplan" || {
+    log "The SLL PJSIP auto-answer context is missing per-contact user-agent discovery."
+    exit 1
+  }
+  grep -Fq 'PJSIP_AOR(${SLS_AUTOANSWER_AOR},contact)' <<<"$autoanswer_dialplan" || {
+    log "The SLL PJSIP auto-answer context is missing its extension/AOR contact fallback."
+    exit 1
+  }
+  grep -Fq '${SLS_AUTOANSWER_UA:0:7}"="yealink"]?Set(SLS_ALERT_INFO=Intercom)' <<<"$autoanswer_dialplan" || {
+    log "The SLL PJSIP auto-answer context is missing the Yealink Intercom Alert-Info policy."
+    exit 1
+  }
+  verification_operation spool_verification_failed "Check Asterisk call-file spool ownership, access and mount layout."
+  command -v runuser >/dev/null 2>&1 || {
+    log "runuser is required to verify Asterisk call-file spool access."
+    exit 1
+  }
+  for spool_dir in /var/spool/asterisk/tmp /var/spool/asterisk/outgoing /var/spool/asterisk/outgoing_done; do
+    [ -d "$spool_dir" ] || {
+      log "Required Asterisk call-file spool directory is missing: $spool_dir"
+      exit 1
+    }
+    if ! sls_as_asterisk test -w "$spool_dir" \
+      || ! sls_as_asterisk test -x "$spool_dir"; then
+      log "The asterisk service account cannot search and write to $spool_dir."
+      exit 1
+    fi
+  done
+  if [ "$(stat -c '%d' /var/spool/asterisk/tmp)" != "$(stat -c '%d' /var/spool/asterisk/outgoing)" ] \
+    || [ "$(stat -c '%d' /var/spool/asterisk/outgoing)" != "$(stat -c '%d' /var/spool/asterisk/outgoing_done)" ]; then
+    log "Asterisk's temporary, outgoing, and test-result call-file directories are on different filesystems."
+    exit 1
+  fi
+  verification_operation recording_verification_failed "Check the System Recordings rows, source links and WAV format for the bundled tones."
+  expected_sound_target="$DATA_DIR/sounds"
+  for sound_link in \
+    /var/lib/asterisk/sounds/SLS_Mass_Notifications_Plugin \
+    /var/lib/asterisk/sounds/en/SLS_Mass_Notifications_Plugin; do
+    if [ ! -L "$sound_link" ] || [ "$(readlink -f "$sound_link" 2>/dev/null || true)" != "$expected_sound_target" ]; then
+      log "$sound_link does not resolve to the protected SLL sound directory."
+      exit 1
+    fi
+  done
+  for sound_file in \
+    "$DATA_DIR/sounds/tones/opening_Paging_Tone_Opening.wav" \
+    "$DATA_DIR/sounds/tones/closing_Paging_Tone_Closing.wav" \
+    "$DATA_DIR/sounds/tones/opening_NWS_alert.wav" \
+    "$DATA_DIR/sounds/tones/opening_Lightning_alert.wav"; do
+    [ -r "$sound_file" ] || {
+      log "Required paging sound is missing or unreadable: $sound_file"
+      exit 1
+    }
+    sound_rate="$(soxi -r "$sound_file" 2>/dev/null || true)"
+    sound_channels="$(soxi -c "$sound_file" 2>/dev/null || true)"
+    sound_bits="$(soxi -b "$sound_file" 2>/dev/null || true)"
+    if [ "$sound_rate" != "8000" ] || [ "$sound_channels" != "1" ] || [ "$sound_bits" != "16" ]; then
+      log "Paging sound must be 8 kHz, mono, 16-bit PCM: $sound_file"
+      exit 1
+    fi
+  done
+  for writable_dir in "$DATA_DIR/sounds/tts" "$DATA_DIR/sounds/tones" /var/www/html/sls_mass_notify; do
+    if ! sls_as_asterisk test -w "$writable_dir" \
+      || ! sls_as_asterisk test -x "$writable_dir"; then
+      log "The asterisk service account cannot search and write to $writable_dir."
+      exit 1
+    fi
+  done
+  for recording_file in \
+    /var/lib/asterisk/sounds/en/custom/SLS_Mass_Notify_Paging_Tone_Opening.wav \
+    /var/lib/asterisk/sounds/en/custom/SLS_Mass_Notify_Paging_Tone_Closing.wav \
+    /var/lib/asterisk/sounds/en/custom/SLS_Mass_Notify_NWS_Alert.wav \
+    /var/lib/asterisk/sounds/en/custom/SLS_Mass_Notify_Lightning_Alert.wav; do
+    [ -r "$recording_file" ] || {
+      log "Bundled System Recording is missing: $recording_file"
+      exit 1
+    }
+    [ "$(soxi -r "$recording_file" 2>/dev/null || true)" = "8000" ] \
+      && [ "$(soxi -c "$recording_file" 2>/dev/null || true)" = "1" ] \
+      && [ "$(soxi -b "$recording_file" 2>/dev/null || true)" = "16" ] || {
+        log "Bundled System Recording has an invalid Asterisk WAV format: $recording_file"
+        exit 1
+      }
+  done
+  php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+require "/etc/freepbx.conf";
+$required = [
+    "custom/SLS_Mass_Notify_Paging_Tone_Opening",
+    "custom/SLS_Mass_Notify_Paging_Tone_Closing",
+    "custom/SLS_Mass_Notify_NWS_Alert",
+    "custom/SLS_Mass_Notify_Lightning_Alert",
+];
+$stmt = \FreePBX::Database()->prepare("SELECT COUNT(*) FROM recordings WHERE filename = ?");
+foreach ($required as $filename) {
+    $stmt->execute([$filename]);
+    if ((int)$stmt->fetchColumn() < 1) {
+        fwrite(STDERR, "Missing System Recordings entry: " . $filename . "\n");
+        exit(1);
+    }
+}
+$sllStatus = 0;
+exit(0);
+' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    log "Bundled sounds were not registered with FreePBX System Recordings. See $LOG_FILE."
+    exit 1
+  }
+  asterisk_file_formats="$(asterisk -rx "core show file formats" 2>&1)"
+  grep -Eq '(^|[[:space:]])wav([[:space:]]|$)' <<<"$asterisk_file_formats" || {
+    log "Asterisk WAV file-format support is unavailable."
+    exit 1
+  }
+  verification_operation apache_integration_failed "Check the enabled SLL Apache configuration and route ownership."
+  [ -f /etc/apache2/conf-available/sls-mass-notify.conf ] \
+    && [ -e /etc/apache2/conf-enabled/sls-mass-notify.conf ] \
+    && grep -Fq '<Directory /var/www/html/api/sipnotify>' /etc/apache2/conf-available/sls-mass-notify.conf \
+    && grep -Fq '<Directory /var/www/html/api/sls-mass-notify>' /etc/apache2/conf-available/sls-mass-notify.conf \
+    && grep -Fq '<Directory /var/www/html/sls_mass_notify>' /etc/apache2/conf-available/sls-mass-notify.conf || {
+      log "The SLL Apache integration is missing or is not enabled."
+      exit 1
+    }
+  verification_operation asterisk_capability_failed "Check the loaded SIP NOTIFY provider, manager action and installed templates."
+  verify_asterisk_notify_readiness || exit 1
+  grep -q "SLS Mass Notifications SIP NOTIFY Templates" /etc/asterisk/sip_notify_custom.conf || {
+    log "Managed SIP NOTIFY templates were not installed in /etc/asterisk/sip_notify_custom.conf."
+    exit 1
+  }
+  verification_operation piper_runtime_failed "Check the Piper executable, ownership and approved speech environment."
+  if [ ! -x /usr/local/bin/piper ]; then
+    log "Piper wrapper was not created at /usr/local/bin/piper."
+    exit 1
+  fi
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/env ORT_DISABLE_TELEMETRY=1 /usr/local/bin/piper -h >/dev/null
+  if [ -x /usr/local/bin/sls_mass_notify/piper/venv/bin/piper ]; then
+    sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/env ORT_DISABLE_TELEMETRY=1 /usr/local/bin/sls_mass_notify/piper/venv/bin/piper -h >/dev/null
+  elif [ -x /usr/local/bin/sls_mass_notify/piper/venv/bin/python ]; then
+    sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/env ORT_DISABLE_TELEMETRY=1 /usr/local/bin/sls_mass_notify/piper/venv/bin/python -I -m piper -h >/dev/null
+  else
+    log "Piper venv runtime is missing or not executable."
+    exit 1
+  fi
+  [ -x "$DATA_DIR/piper/venv/bin/piper" ] || {
+    log "Piper compatibility executable is missing at $DATA_DIR/piper/venv/bin/piper."
+    exit 1
+  }
+  verification_operation runtime_files_failed "Check promoted Python files and protected configuration validation."
+  runtime_python_files=(
+    /usr/local/bin/sls_mass_notify/sls_notify.py
+    /usr/local/bin/sls_mass_notify/sls_live_paging_visual.py
+    /usr/local/bin/sls_mass_notify/sls_config.py
+    /usr/local/bin/sls_mass_notify/sls_config_crypto.py
+    /usr/local/bin/sls_mass_notify/sls_console.py
+    /usr/local/bin/sls_mass_notify/sls_cluster_guard.py
+    /usr/local/bin/sls_mass_notify/sls_branded_email.py
+    /usr/local/bin/sls_mass_notify/sls_announcement_email.py
+    /usr/local/bin/sls_mass_notify/sls_branded_discord.py
+    /usr/local/bin/sls_mass_notify/sls_notification_destinations.py
+    /usr/local/bin/sls_mass_notify/sls_system_notifications.py
+    /usr/local/bin/sls_mass_notify/sls_nws_status.py
+    /usr/local/bin/sls_mass_notify/sls_nws_delivery_claims.py
+    /usr/local/bin/sls_mass_notify/sls_mass_notify_xweather_poll.py
+    /usr/local/bin/sls_mass_notify/sls_weather_queue.py
+    /usr/local/bin/sls_mass_notify/sls_audio_queue.py
+    /usr/local/bin/sls_mass_notify/sls_audio_state.py
+    /usr/local/bin/sls_mass_notify/sls_storage_maintenance.py
+    /usr/local/bin/sls_mass_notify/sls_audit_separation.py
+    /usr/local/bin/sls_mass_notify/sls_operational_backup.py
+    /usr/local/bin/sls_mass_notify/sls_external_monitor.py
+    /usr/local/bin/sls_mass_notify/sls_piper_dependencies.py
+    /usr/local/bin/sls_mass_notify/sls_piper_environment.py
+    /usr/local/bin/sls_mass_notify/sls_update_policy.py
+    /usr/local/bin/sls_mass_notify/sls_module_trust.py
+    /usr/local/bin/sls_mass_notify/sls_privileged_install.py
+    /usr/local/bin/sls_mass_notify/sls_installer_recovery.py
+    /usr/local/bin/sls_mass_notify/sls_upgrade_trust.py
+    /usr/local/bin/sls_mass_notify/sls_install_idle.py
+    /usr/local/bin/sls_mass_notify/sls_install_guard.py
+    /usr/local/bin/sls_mass_notify/sls_legacy_permissions.py
+    /usr/local/bin/sls_mass_notify/sls_mail_admission.py
+    /usr/local/bin/sls_mass_notify/sls_cron_runner.py
+    /usr/local/bin/sls_mass_notify/sls_resource_capacity.py
+    /usr/local/bin/sls_mass_notify/sls_bounded_stream.py
+    /usr/local/bin/sls_mass_notify/sls_phone_admission.py
+    /usr/local/bin/sls_mass_notify/sls_voicemail.py
+    /usr/local/bin/sls_mass_notify/sls_phone_events.py
+    /usr/local/bin/sls_mass_notify/sls_emergency_observer.py
+    /usr/local/bin/sls_mass_notify/sls_trigger_actions.py
+    /usr/local/bin/sls_mass_notify/sls_weather_channels.py
+    /usr/local/bin/sls_mass_notify/sls_lightning_providers.py
+    /usr/local/bin/sls_mass_notify/sls_phone_outcomes.py
+    /usr/local/bin/sls_mass_notify/sls_outbound_routes.py
+    /usr/local/bin/sls_mass_notify/sls_mass_notify_phone_agi.py
+    /usr/local/bin/sls_mass_notify/sls_release_verify.py
+    /usr/local/bin/sls_mass_notify/sls_release_trust.py
+    /usr/local/bin/sls_mass_notify/sls_install_doctor.py
+    /usr/local/bin/sls_mass_notify/sls_web_readiness.py
+    /usr/local/bin/sls_mass_notify/sls_apache_probe_inventory.py
+    /usr/local/bin/sls_mass_notify/sls_update_status.py
+    /usr/local/bin/sls_mass_notify/sls_atomic_json.py
+    /usr/local/bin/sls_mass_notify/sls_install_transaction.py
+    /usr/local/bin/sls_mass_notify/sls_phone_inventory.py
+    /usr/local/bin/sls_mass_notify/sls_speech_admission.py
+    /usr/local/bin/sls_mass_notify/sls_render_paging_prompt.py
+    /usr/local/bin/sls_mass_notify/sls_desktop_history.py
+    /usr/local/bin/sls_mass_notify/sls_desktop_feed_cache.py
+    /usr/local/bin/sls_mass_notify/sls_mail_evidence.py
+    /usr/local/bin/sls_mass_notify/sls_nws_http.py
+    /usr/local/bin/sls_mass_notify/sls_php_security.py
+    /usr/local/bin/sls_mass_notify/sls_piper_worker.py
+    /usr/local/bin/sls_mass_notify/sls_support_snapshot.py
+    /usr/local/bin/sls_mass_notify/sls_weather_payload.py
+  )
+  for runtime_python in "${runtime_python_files[@]}"; do
+    [ -x "$runtime_python" ] || {
+      log "Required Python runtime is missing or not executable: $runtime_python"
+      exit 1
+    }
+  done
+  python3 -I - "${runtime_python_files[@]}" <<'PY'
+import pathlib
+import sys
+
+for value in sys.argv[1:]:
+    path = pathlib.Path(value)
+    compile(path.read_text(encoding="utf-8"), str(path), "exec")
+PY
+  if /usr/local/bin/sls_mass_notify/sls_config.py "$CONFIG_FILE" >/dev/null; then
+    :
+  else
+    config_status=$?
+    INSTALL_ERROR_CATEGORY="protected_config_validation_failed"
+    log "The protected central configuration failed validation after runtime integration."
+    exit "$config_status"
+  fi
+  [ ! -e "$DATA_DIR/mass-notifications.conf" ] || {
+    log "Obsolete executable shell configuration still exists at $DATA_DIR/mass-notifications.conf."
+    exit 1
+  }
+  [ ! -e /usr/local/bin/sls_mass_notify/config.ini ] || {
+    log "Obsolete duplicate Python configuration still exists."
+    exit 1
+  }
+  verification_operation media_delivery_failed "Check the media directory, image renderer, qualified local route and configured access policy."
+  verify_generated_media_directory /var/www/html/sls_mass_notify || {
+    log "The notification publisher rejected the generated-media directory. Check its ownership, permissions and FreePBX chown exclusions."
+    exit 1
+  }
+  media_probe="/var/www/html/sls_mass_notify/installer-render-check-$$.png"
+  media_fetch="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-render-fetch.XXXXXX")"
+  rm -f "$media_probe"
+  if ! sls_as_asterisk convert -size 480x272 xc:'#991b1b' -font DejaVu-Sans-Bold \
+    -fill white -gravity center -pointsize 24 -annotate +0+0 'SLL render test' \
+    -colorspace sRGB -depth 8 -interlace none -strip "PNG24:$media_probe"; then
+    rm -f "$media_probe" "$media_fetch"
+    log "The asterisk service account could not render an alert image in the public media directory."
+    exit 1
+  fi
+  /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/sbin/apache2ctl configtest >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    rm -f "$media_probe" "$media_fetch"
+    log "Apache configuration validation failed after integration was installed. See $LOG_FILE."
+    exit 1
+  }
+  verify_media_access || { rm -f "$media_probe" "$media_fetch"; exit 1; }
+  if ! snapshot_install_media "$media_probe" >"$media_fetch"; then
+    rm -f "$media_probe" "$media_fetch"
+    log "The generated image was missing, changed, unsafe or larger than the bounded media probe."
+    exit 1
+  fi
+  media_digest="$(/usr/bin/sha256sum <"$media_fetch")" || { rm -f "$media_probe" "$media_fetch"; exit 1; }
+  media_identity="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 5 /usr/bin/identify \
+    -limit memory 16MiB -limit map 32MiB -limit disk 0 -format '%w %h %[bit-depth] %[colorspace] %[interlace]' png:- <"$media_fetch" 2>/dev/null)" || media_identity=""
+  media_code="$(local_web_probe "/sls_mass_notify/$(basename "$media_probe")" "$media_fetch" '^(200|403)$' media "${media_digest%% *}" || true)"
+  if [ "$media_code" = "200" ] && [ "$(/usr/bin/sha256sum <"$media_fetch")" = "$media_digest" ]; then
+    :
+  elif [ "$media_code" = "403" ] && /usr/bin/python3 -I - "$media_fetch" /usr/local/bin/sls_mass_notify/sls_config_crypto.py <<'PY'
+import json
+from pathlib import Path
+import sys
+body = Path(sys.argv[1]).read_bytes()
+if len(body) > 1024:
+    raise SystemExit(1)
+import types
+sys.dont_write_bytecode = True
+path = Path(sys.argv[2])
+module = types.ModuleType('sls_config_crypto'); module.__file__ = str(path)
+exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+config = module.read_config('/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config')
+try:
+    denial = json.loads(body)
+except (ValueError, RecursionError):
+    raise SystemExit(1)
+raise SystemExit(0 if config.get('media_access', {}).get('network_restricted') is True
+                 and isinstance(denial,dict) and denial.get('ok') is False
+                 and denial.get('error') == 'media_network_denied' else 1)
+PY
+  then
+    log 'Generated-media policy correctly blocks this local probe. Image bytes are validated locally; test image retrieval from an allowed device network.'
+  else
+    rm -f "$media_probe" "$media_fetch"
+    log "Public phone-image delivery check failed with HTTP $media_code."
+    exit 1
+  fi
+  rm -f "$media_probe" "$media_fetch"
+  case "$media_identity" in
+    "480 272 8 sRGB None"|"480 272 8 RGB None") ;;
+    *)
+      log "Rendered phone image does not meet the 480x272, 8-bit, non-interlaced requirement: $media_identity"
+      exit 1
+      ;;
+  esac
+  log "Verifying Asterisk PJSIP contact inventory and SLL AMI authentication."
+  verification_operation ami_health_failed "Review the local manager user, privileges and PJSIP inventory."
+  verify_pjsip_contact_inventory || exit 1
+  if ! verify_ami_with_repair observe; then
+    exit 1
+  fi
+  verification_operation collector_health_failed "Check the collector service, local AMI access and heartbeat."
+  verify_phone_collector || exit 1
+  verification_operation endpoint_routes_failed "Check PJSIP endpoint discovery, NOTIFY capabilities and active paging routes."
+  notify_capabilities="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-notify-capabilities.XXXXXX")"
+  if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 15 /usr/bin/python3 /usr/local/bin/sls_mass_notify/sls_notify.py --notify-capabilities-json >"$notify_capabilities"; then
+    rm -f "$notify_capabilities"
+    log "SLL could not inspect Asterisk SIP NOTIFY routing capabilities."
+    exit 1
+  fi
+  notify_routing_mode="$(python3 -I - "$notify_capabilities" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    capabilities = json.load(handle)
+if not isinstance(capabilities, dict) or capabilities.get("endpoint_target") is not True:
+    raise SystemExit("Asterisk does not expose portable endpoint-targeted PJSIPNotify")
+mode = capabilities.get("routing_mode")
+if mode not in {"endpoint_fanout", "contact_uri"}:
+    raise SystemExit("Asterisk returned an invalid SIP NOTIFY routing mode")
+print(mode)
+PY
+)" || {
+    cat "$notify_capabilities" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>/dev/null || true
+    rm -f "$notify_capabilities"
+    log "Asterisk does not expose the required endpoint-targeted PJSIPNotify capability."
+    exit 1
+  }
+  if [ "$notify_routing_mode" = "contact_uri" ]; then
+    log "SIP NOTIFY routing verified: endpoint fan-out is primary; contact URI routing is available for mixed-format registrations."
+  else
+    log "SIP NOTIFY routing verified: portable endpoint fan-out will be used because no usable default outbound endpoint is configured."
+  fi
+  rm -f "$notify_capabilities"
+  # Always exercise the same AMI discovery path used by the Dashboard. Do not
+  # infer whether it should run from the presentation-dependent summary line of
+  # `pjsip show contacts`; community Asterisk builds format that output
+  # differently, and an empty PBX is a valid installation state.
+  endpoint_inventory="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-endpoints.XXXXXX")"
+  endpoint_inventory_err="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-endpoints-error.XXXXXX")"
+  if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 15 /usr/bin/python3 /usr/local/bin/sls_mass_notify/sls_notify.py --list-endpoints-json \
+    >"$endpoint_inventory" 2>"$endpoint_inventory_err"; then
+    cat "$endpoint_inventory_err" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>/dev/null || true
+    rm -f "$endpoint_inventory" "$endpoint_inventory_err"
+    log "SLL AMI PJSIP contact discovery failed. Confirm the loopback manager user has system-event read permission; see $LOG_FILE."
+    exit 1
+  fi
+  endpoint_records=""
+  if ! endpoint_records="$(endpoint_inventory_records "$endpoint_inventory" 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}")"; then
+    cat "$endpoint_inventory" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>/dev/null || true
+    rm -f "$endpoint_inventory" "$endpoint_inventory_err"
+    log "SLL AMI PJSIP contact discovery returned invalid data; see $LOG_FILE."
+    exit 1
+  fi
+
+  registered_endpoint_count=0
+  yealink_endpoint_list=""
+  while IFS=$'\t' read -r extension phone_format contact_count unknown_format mixed_format formats_csv user_agent; do
+    [ -n "$extension" ] || continue
+    registered_endpoint_count=$((registered_endpoint_count + 1))
+    if [ "$unknown_format" = "1" ]; then
+      log "Warning: registered endpoint $extension has an unknown phone format (user agent: ${user_agent:-not reported})."
+      log "A safe generic SIP NOTIFY fallback will be used; add a Phone Format Override after confirming the device family."
+    fi
+    case ",${formats_csv}," in
+      *,yealink,*|*,yealink_text,*|*,yealink_image,*)
+        yealink_endpoint_list="${yealink_endpoint_list}${yealink_endpoint_list:+,}${extension}"
+        ;;
+    esac
+    if [ "$mixed_format" = "1" ]; then
+      if [ "$notify_routing_mode" = "contact_uri" ]; then
+        log "Warning: extension $extension has mixed registered phone formats ($formats_csv). Each resolved contact URI will receive its matching vendor payload."
+      else
+        log "Warning: extension $extension has mixed registered phone formats ($formats_csv), but contact-URI routing is unavailable. Runtime delivery will use one safe generic XML payload through portable endpoint fan-out."
+      fi
+    fi
+    if ! verify_registered_endpoint_route "$extension"; then
+      rm -f "$endpoint_inventory" "$endpoint_inventory_err"
+      log "Registered endpoint route validation failed before the installation was committed."
+      exit 1
+    fi
+    log "Registered endpoint $extension discovery verified through AMI: format=$phone_format contacts=$contact_count."
+  done <<<"$endpoint_records"
+
+  if [ -n "$yealink_endpoint_list" ]; then
+    log "Warning: Yealink registration(s) detected on extension(s) $yealink_endpoint_list. Auto-answer requires the phone's Intercom Allow policy; XML SIP NOTIFY display requires push_xml.sip_notify = 1 (Features > Remote Control > SIP Notify)."
+    log "The installer does not modify handset provisioning, firmware, or SIP peers. Confirm these settings on each Yealink phone or in its authorized provisioning template."
+  fi
+
+  if [ "$registered_endpoint_count" -eq 0 ]; then
+    log "No registered numeric PJSIP contacts are present; AMI discovery and empty-PBX handling were verified."
+  else
+    log "AMI discovery and PJSIP paging routes verified for $registered_endpoint_count registered endpoint(s)."
+  fi
+  rm -f "$endpoint_inventory" "$endpoint_inventory_err"
+  php -l /var/www/html/admin/modules/slsmassnotifyserver/Slsmassnotifyserver.class.php >/dev/null
+  verification_operation api_authentication_failed "Check the local Desktop and Control API routes, HTTP authorization and SSE credentials."
+  verify_local_api_route /api/sipnotify/desktop '^(401|429)$' '401/429' 'Desktop notification API smoke test' || exit 1
+  verify_local_api_route /api/sipnotify/desktop/stream '^(401|429)$' '401/429' 'Desktop live-stream API without credentials' || exit 1
+  verify_control_api_authentication || exit 1
+  # Use the canonical directory URL. Apache otherwise returns its expected
+  # DirectorySlash 301 before the protected API front controller runs.
+  verify_local_api_route /api/sls-mass-notify/ '^(401|403|405|429)$' '401/403/405/429' 'Control API route smoke test' || exit 1
+  verify_local_api_route /api/sls-mass-notify/sms-callback.php '^405$' '405' 'SMS callback route without a provider submission' || exit 1
+  verify_desktop_transport || exit 1
+  [ "$(stat -c '%U:%G' /usr/local/bin/sls_mass_notify)" = "root:root" ] || {
+    log "Executable runtime is not owned by root:root."
+    exit 1
+  }
+  [ "$(stat -c '%U:%G' /usr/local/bin/sls_mass_notify/piper/venv/bin/piper)" = "root:root" ] || {
+    log "Piper executable is not owned by root:root."
+    exit 1
+  }
+  verification_operation scheduler_health_failed "Verify cron availability, native account schedules and worker permissions."
+  systemctl is-active --quiet cron || {
+    log "The cron scheduler stopped during installation."
+    exit 1
+  }
+  verify_install_cron || exit 1
+  if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/local/bin/sls_mass_notify/sls_mass_notify_schedule_worker.php --self-test >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+    log "Scheduled-announcement worker failed its Asterisk-account self-test."
+    exit 1
+  fi
+  # This tiny native-runtime fixture must be readable through its parents.
+  # Protected installer scratch intentionally grants the PBX group search only;
+  # the configuration reader requires directory-read permission as well as search.
+  scheduler_probe="$(/usr/bin/python3 -I - <<'PYSLSWEATHERPROBE'
+import os
+from pathlib import Path
+import pwd
+import stat
+import tempfile
+
+parent_path = Path('/tmp')
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+parent = os.open(parent_path, flags)
+created = None
+child = None
+try:
+    before = os.fstat(parent)
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode)
+    if before.st_uid != 0 or stat.S_IMODE(before.st_mode) != 0o1777:
+        raise ValueError('Native scheduler probe requires the root-owned sticky runtime temporary directory')
+    account = pwd.getpwnam('asterisk')
+    if account.pw_uid <= 0 or account.pw_gid <= 0:
+        raise ValueError('Native scheduler probe requires a nonroot PBX account')
+    created = Path(tempfile.mkdtemp(prefix='sls-mass-notify-scheduler-check.', dir=parent_path))
+    child = os.open(created.name, flags, dir_fd=parent)
+    file = os.open('disabled.config', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=child)
+    try:
+        with os.fdopen(os.dup(file), 'wb') as output:
+            output.write(b'{"enabled":"0","xweather":{"enabled":"0"}}\n')
+        os.fchown(file, account.pw_uid, account.pw_gid)
+        os.fchmod(file, 0o640)
+    finally:
+        os.close(file)
+    if identity(before) != identity(os.stat(parent_path, follow_symlinks=False)):
+        raise ValueError('Native scheduler probe parent changed during creation')
+    # Publish ownership only after all root writes to this private fixture end.
+    os.fchown(child, account.pw_uid, account.pw_gid)
+    os.fchmod(child, 0o750)
+    print(created)
+except BaseException:
+    if child is not None:
+        try:
+            os.unlink('disabled.config', dir_fd=child)
+        except FileNotFoundError:
+            pass
+    if created is not None:
+        os.rmdir(created.name, dir_fd=parent)
+    raise
+finally:
+    if child is not None:
+        os.close(child)
+    os.close(parent)
+PYSLSWEATHERPROBE
+)" || {
+    log "Unable to create the private native scheduler check in the guarded runtime temporary directory."
+    exit 1
+  }
+  if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 15 /usr/bin/env \
+    CONFIG_FILE="$scheduler_probe/disabled.config" \
+    DATA_DIR="$scheduler_probe" \
+    LOG="$scheduler_probe/weather.log" \
+    RUNTIME_DIR="/usr/local/bin/sls_mass_notify" \
+    /usr/local/bin/sls_mass_notify/sls_mass_notify_weather_poll.sh; then
+    rm -rf "$scheduler_probe"
+    log "Weather scheduler wrapper failed its disabled-config execution check."
+    exit 1
+  fi
+  rm -rf "$scheduler_probe"
+  if [ ! -x /usr/sbin/sendmail ]; then
+    log "Warning: /usr/sbin/sendmail is unavailable; email delivery will remain disabled until a local MTA is installed."
+  elif [ ! -x /usr/sbin/postqueue ]; then
+    log "Warning: SLL email requires the local Postfix postqueue command to check backlog before submission. No mail transport was changed; configure Postfix before using SLL email."
+  fi
+  ls -lh /var/lib/asterisk/SLS_Mass_Notifications_Plugin/piper/voices
+}

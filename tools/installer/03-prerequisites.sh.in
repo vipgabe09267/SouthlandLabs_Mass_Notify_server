@@ -1,0 +1,611 @@
+fwconsole() {
+  case "${1:-}" in
+    chown|start|stop|restart)
+      log "Root-dependent fwconsole action '$1' is not permitted inside this installer. Use the fixed protected service/permission phases."
+      return 1 ;;
+  esac
+  sls_bounded_as_asterisk /usr/sbin/fwconsole "$@"
+}
+
+protected_install_phase() {
+  [ -n "$PRIVILEGED_INSTALL_BOOTSTRAP" ] && [ -f "$PRIVILEGED_INSTALL_BOOTSTRAP" ] || {
+    log 'The authenticated privileged installer has not been prepared. No root module hook will be used as a fallback.'
+    return 1
+  }
+  local -a dependency_options=()
+  case "${1:-}" in
+    prepare|activate|verify) if [ -n "$SELECTED_ADMIN_UI" ]; then dependency_options+=(--admin-ui "$SELECTED_ADMIN_UI"); fi ;;
+  esac
+  if [ "${1:-}" = prepare ] && [ -n "$ADMIN_UI_ASSET" ]; then
+    dependency_options+=(--admin-ui-asset "$ADMIN_UI_ASSET")
+  fi
+  if [ "${1:-}" = prepare ] && [ -n "$RECOVERY_DIR" ]; then
+    dependency_options+=(--configuration-snapshot "$RECOVERY_DIR/static")
+  fi
+  if [ "${1:-}" = dependencies ]; then
+    [ -z "${SLS_MASS_NOTIFY_OFFLINE_ASSETS:-}" ] || dependency_options+=(--offline-assets "$SLS_MASS_NOTIFY_OFFLINE_ASSETS")
+    [ -z "$REQUESTED_DEPLOYMENT_PROFILE" ] || dependency_options+=(--resource-profile "$REQUESTED_DEPLOYMENT_PROFILE")
+  fi
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || return 1
+  run_logged /usr/bin/python3 -I "$PRIVILEGED_INSTALL_BOOTSTRAP" --trust-root "$TRUST_ROOT" "$@" "${dependency_options[@]}" || return 1
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination
+}
+
+initialize_configuration_keyring() {
+  /usr/bin/python3 -I "$INSTALL_BOOTSTRAP_DIR/sls_config_crypto.py" init >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+}
+
+prepare_installer_bootstrap() {
+  local module_name
+  INSTALL_BOOTSTRAP_DIR="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-bootstrap.XXXXXX")" || return 1
+  chmod 0700 "$INSTALL_BOOTSTRAP_DIR" || return 1
+  for module_name in sls_module_trust.py sls_release_trust.py sls_privileged_install.py sls_installer_recovery.py sls_install_transaction.py sls_install_idle.py sls_install_guard.py sls_audio_state.py sls_config_crypto.py sls_upgrade_trust.py sls_legacy_permissions.py; do
+    install -o root -g root -m 0700 "$STAGING_DIR/$MODULE/bin/sls_mass_notify/$module_name" "$INSTALL_BOOTSTRAP_DIR/$module_name" || return 1
+  done
+  install -o root -g root -m 0600 "$STAGING_DIR/$MODULE/bin/sls_mass_notify/freepbx-mirror-signing.pub" "$INSTALL_BOOTSTRAP_DIR/freepbx-mirror-signing.pub" || return 1
+  sync_private_installer_tree "$INSTALL_BOOTSTRAP_DIR" || return 1
+  export SLS_CONFIG_CRYPTO_PHP="$STAGING_DIR/$MODULE/api/sls-mass-notify/config-crypto.php"
+  WORKER_GUARD_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_install_guard.py"
+  IDLE_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_install_idle.py"
+  RECOVERY_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_installer_recovery.py"
+  TRUST_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_module_trust.py"
+  PRIVILEGED_INSTALL_BOOTSTRAP="$INSTALL_BOOTSTRAP_DIR/sls_privileged_install.py"
+  LEGACY_PERMISSION_TOOL="$INSTALL_BOOTSTRAP_DIR/sls_legacy_permissions.py"
+  # Bootstrap helpers are private; keyring initialization follows approval.
+  # Public code, user settings, trust pointers and root schedules are unchanged.
+}
+
+prepare_authenticated_installer() {
+  local manifest signature module_name inventory digest
+  [ -n "$PRIVILEGED_INSTALL_BOOTSTRAP" ] && [ -f "$PRIVILEGED_INSTALL_BOOTSTRAP" ] || return 1
+  manifest="$DOWNLOAD_DIR/release-manifest.json"
+  signature="$DOWNLOAD_DIR/release-manifest.sig"
+  [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -f "$signature" ] && [ ! -L "$signature" ] || {
+    log 'The release manifest and Ed25519 signature are required for protected installation, including offline candidates. Supply SLS_MASS_NOTIFY_MANIFEST and SLS_MASS_NOTIFY_MANIFEST_SIGNATURE alongside the archive.'
+    return 1
+  }
+  UPGRADE_TRUST_DIR="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-upgrade-review.XXXXXX")" || return 1
+  chmod 0700 "$UPGRADE_TRUST_DIR" || return 1
+  log "Upgrade trust and review evidence: $UPGRADE_TRUST_DIR"
+  run_logged /usr/bin/python3 -I "$INSTALL_BOOTSTRAP_DIR/sls_upgrade_trust.py" \
+    --workspace "$UPGRADE_TRUST_DIR" --trust-root "$TRUST_ROOT" \
+    --archive "$TGZ" --manifest "$manifest" --signature "$signature" || return 1
+  # This only loads already approved protected inventories. It does not learn
+  # expected bytes from the installed Dashboard or Framework tree.
+  run_logged /usr/bin/python3 -I - "$TRUST_TOOL" "$TRUST_ROOT" "$STAGING_DIR/$MODULE" "$UPGRADE_TRUST_DIR/approvals.json" <<'PY' || return 1
+from pathlib import Path
+import sys
+import types
+sys.dont_write_bytecode = True
+path = Path(sys.argv[1])
+trust = types.ModuleType('sls_installer_trust'); trust.__file__ = str(path)
+exec(compile(path.read_bytes(), str(path), 'exec'), trust.__dict__)
+# Inventory every stock module before prepare/dependencies. Only the two
+# publisher-authenticated Dashboard overlays and the explicitly reviewed menu
+# transition may differ; no live hashes become new approval evidence.
+import os, stat
+candidate = Path(sys.argv[3])
+web = Path('/var/www/html')
+import json
+approvals = json.loads(trust.read(Path(sys.argv[4]), trust.MAX_MANIFEST * 4, protected=True))
+prior = approvals['prior']
+signature_review = Path(sys.argv[4]).parent / 'staged-signature-review.json'
+projected = {}
+if signature_review.exists() or signature_review.is_symlink():
+    trust.recover_staged_signatures(Path(sys.argv[2]), web, signature_review)
+    for row in json.loads(trust.read(signature_review, 65536, protected=True))['differences']:
+        projected.setdefault(row['module'], set()).add(row['path'])
+for module in ('dashboard', 'framework'):
+    data = approvals['approved'][module]
+    trust.check_reviewed_omissions(data, web)
+    overlays = {
+        'sections/SlsMassNotifyAnnouncement.class.php': candidate / 'dashboard/sections/SlsMassNotifyAnnouncement.class.php',
+        'views/sections/sls-mass-notify-announcement.php': candidate / 'dashboard/views/sections/sls-mass-notify-announcement.php',
+    } if module == 'dashboard' else {}
+    for name, path in overlays.items():
+        if name not in data['files'] or trust.digest(trust.read(path, trust.MAX_ARCHIVE)) != data['files'][name]['sha256']:
+            raise SystemExit('Reviewed Dashboard integration does not match this signed candidate: ' + name)
+    actual = trust.inventory_tree(web / 'admin/modules' / module, module)
+    expected = {name for name, entry in data['files'].items() if entry['target'].startswith('admin/modules/' + module + '/')}
+    if actual - projected.get(module, set()) - set(overlays) != expected - set(overlays):
+        raise SystemExit('Installed ' + module + ' file inventory is not covered by independent approval')
+    total = 0
+    for name, entry in data['files'].items():
+        if name in overlays:
+            if name not in actual: continue
+            observed = trust.digest(trust.read(web / entry['target'], trust.MAX_ARCHIVE))
+            previous = prior.get(module, {}).get('files', {}).get(name, {}).get('sha256')
+            if observed not in {entry['sha256'], previous}:
+                raise SystemExit('Existing SLL Dashboard overlay lacks prior approval: ' + name)
+            continue
+        if 'link_target' in entry:
+            path = web / entry['target']
+            parent = trust.directory(path.parent)
+            try:
+                before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                target = str(web / entry['link_target'])
+                if not stat.S_ISLNK(before.st_mode) or before.st_nlink != 1 or os.readlink(path.name, dir_fd=parent) != target:
+                    raise SystemExit('Reviewed Framework asset link changed')
+                body = trust.read(Path(target), trust.MAX_ARCHIVE)
+                after = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if (before.st_dev, before.st_ino, before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_ctime_ns):
+                    raise SystemExit('Reviewed Framework asset link changed during inspection')
+            finally: os.close(parent)
+        else:
+            body = trust.read(web / entry['target'], trust.MAX_ARCHIVE)
+        total += len(body)
+        if total > 1024 * 1024 * 1024: raise SystemExit('Stock inventory exceeds verification size bound')
+        allowed = {entry['sha256']}
+        if module == 'framework' and name == 'amp_conf/htdocs/admin/views/menu_items.php':
+            previous = data.get('uninstall', {}).get('replace', {}).get(name)
+            if previous: allowed.add(previous)
+            previous_overlay = prior.get(module, {}).get('files', {}).get(name, {}).get('sha256')
+            if previous_overlay: allowed.add(previous_overlay)
+        if trust.digest(body) not in allowed:
+            raise SystemExit('Stock file differs from independently approved inventory: ' + module + '/' + name)
+PY
+  AUTHENTICATED_INSTALLER_APPROVED=1
+  if [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" = 1 ]; then
+    preflight_authenticated_prerequisites || return 1
+    log "Inventory preflight passed. Review $UPGRADE_TRUST_DIR; no module, trust pointers or maintenance schedules were changed."
+    return 0
+  fi
+}
+
+preflight_authenticated_prerequisites() {
+  run_logged /usr/bin/python3 -I "$PRIVILEGED_INSTALL_BOOTSTRAP" --trust-root "$UPGRADE_TRUST_DIR/registry" preflight || return 1
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$UPGRADE_TRUST_DIR/service-preview" preflight-services || return 1
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$UPGRADE_TRUST_DIR/static-preview" preflight-inventory || return 1
+}
+
+capture_install_resource_proof() {
+  # This normal-install-only fact is captured before the new journal and worker
+  # locks are created. Missing or inapplicable evidence keeps the full budget.
+  [ "$AUTHENTICATED_INSTALLER_APPROVED" -eq 1 ] || return 0
+  case "$INITIAL_NATIVE_MODULE_REGISTRY_STATE" in known_absent|established) ;; *) return 0 ;; esac
+  /usr/bin/python3 -I - "$STAGING_DIR/$MODULE/bin/sls_mass_notify/sls_resource_capacity.py" \
+      "$UPGRADE_TRUST_DIR" "$STAGING_DIR/$MODULE" "$INITIAL_NATIVE_MODULE_REGISTRY_STATE" <<'PYRESOURCERELATIONSHIP'
+from pathlib import Path
+import json, os, stat, sys, types
+source, review, candidate = map(Path, sys.argv[1:4])
+module = types.ModuleType('authenticated_resource_relationship'); module.__file__ = str(source)
+exec(compile(source.read_bytes(), str(source), 'exec'), module.__dict__)
+proof = None
+if sys.argv[4] == 'established' and hasattr(module, 'capture_prepared_upgrade_storage_proof'):
+    proof = module.capture_prepared_upgrade_storage_proof(review, candidate, sys.argv[4])
+if proof is None and sys.argv[4] == 'known_absent' and hasattr(module, 'capture_install_storage_proof'):
+    proof = module.capture_install_storage_proof(review, candidate, sys.argv[4])
+if proof is None and sys.argv[4] == 'known_absent':
+    proof = module.capture_fresh_release_proof(review, candidate, sys.argv[4])
+if proof is None:
+    raise SystemExit(0)
+if not isinstance(proof, dict):
+    raise RuntimeError('Resource relationship proof is invalid')
+raw = (json.dumps(proof, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+if len(raw) > 4 * 1024 * 1024:
+    raise RuntimeError('Resource relationship proof exceeds its bound')
+parent = os.open(review, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+try:
+    info = os.fstat(parent)
+    if review.resolve() != review or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise RuntimeError('Private authenticated review required')
+    fd = os.open('resource-relationship-proof.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+    with os.fdopen(fd, 'wb') as output:
+        os.fchmod(output.fileno(), 0o600); output.write(raw); output.flush(); os.fsync(output.fileno())
+    os.fsync(parent)
+finally:
+    os.close(parent)
+PYRESOURCERELATIONSHIP
+}
+
+repair_authenticated_legacy_permissions() {
+  [ "$AUTHENTICATED_INSTALLER_APPROVED" -eq 1 ] && [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" != 1 ] || {
+    log 'Legacy permission recovery requires approved previous and candidate releases; inspection cannot perform repairs.'
+    return 1
+  }
+  # Restore only missing signed prior helpers and retire verified generated
+  # caches before checking the previous collector. Existing executable bytes
+  # have already been matched against the publisher-authenticated release.
+  run_logged /usr/bin/python3 -I "$INSTALL_BOOTSTRAP_DIR/sls_upgrade_trust.py" \
+    --workspace "$UPGRADE_TRUST_DIR" --normalize-runtime || return 1
+  run_logged /usr/bin/python3 -I "$LEGACY_PERMISSION_TOOL" --data "$DATA_DIR" \
+    --approval "$UPGRADE_TRUST_DIR/previous-root-approval.json" repair
+}
+
+protect_freepbx_chown_permissions() {
+  [ "$AUTHENTICATED_INSTALLER_APPROVED" -eq 1 ] && [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" != 1 ] || return 1
+  # This fixed installer-private area remains protected across reboot and
+  # runtime rollback. Snapshot the runtime exclusion only after that permanent
+  # infrastructure protection exists, so restoring it cannot expose backups.
+  run_logged /usr/bin/python3 -I "$LEGACY_PERMISSION_TOOL" --data "$DATA_DIR" \
+    --approval "$UPGRADE_TRUST_DIR/previous-root-approval.json" \
+    --chown-config "$FREEPBX_CHOWN_CONFIG" --snapshot "$UPGRADE_TRUST_DIR/freepbx-module-recovery-chown.snapshot" protect-recovery-chown || return 1
+  run_logged /usr/bin/python3 -I "$LEGACY_PERMISSION_TOOL" --data "$DATA_DIR" \
+    --approval "$UPGRADE_TRUST_DIR/previous-root-approval.json" \
+    --chown-config "$FREEPBX_CHOWN_CONFIG" --snapshot "$UPGRADE_TRUST_DIR/freepbx-chown.snapshot" protect-chown
+}
+
+restore_freepbx_chown_permissions() {
+  [ -n "$UPGRADE_TRUST_DIR" ] || return 0
+  local snapshot="$UPGRADE_TRUST_DIR/freepbx-chown.snapshot"
+  [ -e "$snapshot" ] || [ -L "$snapshot" ] || return 0
+  run_logged /usr/bin/python3 -I "$LEGACY_PERMISSION_TOOL" --data "$DATA_DIR" \
+    --chown-config "$FREEPBX_CHOWN_CONFIG" --snapshot "$snapshot" restore-chown
+}
+
+restore_previous_phone_collector() {
+  [ "$AUTHENTICATED_INSTALLER_APPROVED" -eq 1 ] && [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" != 1 ] || return 1
+  local requirement state loaded active
+  requirement="$(/usr/bin/python3 -I - "$UPGRADE_TRUST_DIR/previous-root-approval.json" <<'PYCOLLECTORAPPROVAL'
+import json, pathlib, sys
+approval = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+if approval.get('source') == 'fresh-install' and approval.get('files') == {}:
+    print('absent')
+elif approval.get('source') == 'publisher-verified-previous-release' and isinstance(approval.get('files'), dict):
+    names = approval['files']
+    required = ['/usr/local/bin/sls_mass_notify/sls_phone_events.py', '/usr/local/bin/sls_mass_notify/sls_phone_admission.py']
+    present = [name in names for name in required]
+    if any(present) and not all(present): raise SystemExit('Previous phone runtime approval is incomplete')
+    print('required' if all(present) else 'absent')
+else:
+    raise SystemExit('Previous release approval is missing or invalid')
+PYCOLLECTORAPPROVAL
+)" || return 1
+  [ "$requirement" = required ] || return 0
+  # This verifies the exact fixed unit and rejects masks and administrator
+  # drop-ins before any service operation. Disabled services stay disabled.
+  state="$(/usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$UPGRADE_TRUST_DIR/service-preview" preflight-services)" || return 1
+  active="$(/usr/bin/python3 -I - "$state" <<'PYCOLLECTORSTATE'
+import json, sys
+value = json.loads(sys.argv[1])
+state = value.get('service_state', {})
+if value.get('ok') is not True or state.get('enabled') != 'enabled' or state.get('active') not in ('active', 'inactive', 'failed'):
+    raise SystemExit('The approved previous phone collector must be enabled. Restore its supported service before upgrading; administrator-disabled or missing services are not enabled automatically.')
+print(state['active'])
+PYCOLLECTORSTATE
+)" || return 1
+  loaded="$(systemctl show sls-mass-notify-phone-events.service --property=User,Group,FragmentPath,DropInPaths)" || return 1
+  /usr/bin/python3 -I - "$loaded" <<'PYCOLLECTORIDENTITY' || return 1
+import sys
+values = dict(line.split('=', 1) for line in sys.argv[1].splitlines() if '=' in line)
+if values != {'User':'asterisk', 'Group':'asterisk', 'FragmentPath':'/etc/systemd/system/sls-mass-notify-phone-events.service', 'DropInPaths':''}:
+    raise SystemExit('The loaded previous phone collector does not match its approved unprivileged service. Review systemd configuration before upgrading.')
+PYCOLLECTORIDENTITY
+  if [ "$active" != active ]; then
+    run_logged systemctl start sls-mass-notify-phone-events.service || return 1
+  fi
+  verify_phone_collector || {
+    log 'Previous phone collector recovery failed after permission repair. No candidate runtime or maintenance schedule was activated. Review the collector journal and approved service configuration before retrying.'
+    return 1
+  }
+}
+
+commit_authenticated_installer() {
+  local manifest="$DOWNLOAD_DIR/release-manifest.json" signature="$DOWNLOAD_DIR/release-manifest.sig"
+  local module_name inventory digest
+  local -a cache_capacity_arguments=()
+  if [ -n "$CAPACITY_STOCK_CACHE_PROOF_SHA256" ]; then
+    cache_capacity_arguments=(--cache-storage-proof "$UPGRADE_TRUST_DIR/resource-relationship-proof.json"
+      --cache-storage-proof-sha256 "$CAPACITY_STOCK_CACHE_PROOF_SHA256")
+  fi
+  # Retire untrusted generated bytecode and restore only absent authenticated
+  # prior helpers before the rollback snapshot can authorize prior root jobs.
+  run_logged /usr/bin/python3 -I "$INSTALL_BOOTSTRAP_DIR/sls_upgrade_trust.py" \
+    --workspace "$UPGRADE_TRUST_DIR" --normalize-runtime || return 1
+  prepare_install_recovery || return 1
+  STATIC_MUTATION_STARTED=1
+  persist_install_transaction mutating || return 1
+  /usr/bin/python3 -I "$TRUST_TOOL" --root "$TRUST_ROOT" enroll-sls \
+    --archive "$TGZ" --manifest "$manifest" --signature "$signature" || return 1
+  for module_name in dashboard framework; do
+    inventory="$UPGRADE_TRUST_DIR/$module_name.json"
+    digest="$(sha256sum "$inventory" | cut -d ' ' -f 1)" || return 1
+    /usr/bin/python3 -I "$TRUST_TOOL" --root "$TRUST_ROOT" enroll-reviewed --inventory "$inventory" --sha256 "$digest" || return 1
+  done
+  run_logged /usr/bin/python3 -I "$INSTALL_BOOTSTRAP_DIR/sls_upgrade_trust.py" \
+    --workspace "$UPGRADE_TRUST_DIR" --trust-root "$TRUST_ROOT" --cache-stock "${cache_capacity_arguments[@]}" \
+    --coordination-fd "$INSTALL_MAINTENANCE_LOCK_FD" \
+    --coordination-lock "${SLS_MASS_NOTIFY_MAINTENANCE_LOCK:-/run/lock/sls-mass-notify-maintenance.lock}" || return 1
+  protected_install_phase plan
+}
+
+# The protected log opener requires Python before the ordinary dependency pass.
+# Bootstrap only that missing package on an identified Debian 12 FreePBX host;
+# no log pathname is opened or written until the safe opener can run.
+ensure_installer_log_prerequisites() {
+  local python_probe='import os, pwd, stat, sys; assert all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_DIRECTORY", "O_CLOEXEC", "O_NONBLOCK")); assert callable(os.fstat)'
+  local platform_id="" platform_version="" platform_key platform_value
+  if [ -x /usr/bin/python3 ]; then
+    if /usr/bin/python3 -I -c "$python_probe" >/dev/null 2>&1; then
+      return 0
+    fi
+    printf 'The existing /usr/bin/python3 cannot load the standard library required for secure installer logging. Repair the system Python installation, then retry; no binary was replaced.\n' >&2
+    return 1
+  fi
+  if [ -e /usr/bin/python3 ] || [ -L /usr/bin/python3 ]; then
+    printf '/usr/bin/python3 exists but is not executable or its link is broken. Repair the system Python installation, then retry; no binary was replaced.\n' >&2
+    return 1
+  fi
+  if [ -r /etc/os-release ]; then
+    while IFS='=' read -r platform_key platform_value; do
+      platform_value="${platform_value#\"}"
+      platform_value="${platform_value%\"}"
+      platform_value="${platform_value#\'}"
+      platform_value="${platform_value%\'}"
+      case "$platform_key" in
+        ID) platform_id="$platform_value" ;;
+        VERSION_ID) platform_version="$platform_value" ;;
+      esac
+    done </etc/os-release
+  fi
+  if [ "$platform_id" != "debian" ] || [ "$platform_version" != "12" ] \
+    || [ ! -x /usr/sbin/fwconsole ] || [ ! -x /usr/sbin/asterisk ] \
+    || [ ! -r /etc/freepbx.conf ] || [ ! -d /var/www/html/admin/modules ] \
+    || [ ! -x /usr/bin/apt-get ] || [ ! -x /usr/bin/timeout ]; then
+    printf 'Python 3 is required for secure installer logging. Automatic bootstrap requires a recognized Debian 12 FreePBX host and apt-get; no packages were changed.\n' >&2
+    return 1
+  fi
+  printf 'Installing missing Python 3 for secure installer logging. Package-manager output follows on this console.\n'
+  if ! DEBIAN_FRONTEND=noninteractive sls_installer_apt bootstrap 90 update; then
+    [ "${INSTALL_ERROR_CATEGORY:-}" = debian_package_manager_busy ] || printf 'Unable to refresh Debian package metadata for the missing Python prerequisite. Correct repository access, then retry.\n' >&2
+    return 1
+  fi
+  APT_METADATA_REFRESHED=1
+  if ! DEBIAN_FRONTEND=noninteractive sls_installer_apt bootstrap 90 install -y --no-install-recommends --no-remove python3; then
+    [ "${INSTALL_ERROR_CATEGORY:-}" = debian_package_manager_busy ] || printf 'Unable to install the missing Python prerequisite. Review the package-manager error above, then retry.\n' >&2
+    return 1
+  fi
+  if [ ! -x /usr/bin/python3 ] || ! /usr/bin/python3 -I -c "$python_probe" >/dev/null 2>&1; then
+    printf 'Python installation returned but its executable or required standard library is unavailable. Repair the system Python installation before retrying.\n' >&2
+    return 1
+  fi
+}
+
+# Open only a root-owned regular file through trusted directories. Creation is
+# exclusive; an existing file is never truncated or written before fd identity
+# verification. Sticky root-owned /tmp and /run/lock are permitted. Only log
+# callers may adopt a legacy asterisk-owned regular file; locks remain strict.
+open_root_owned_file() {
+  local output_variable="$1" protected_path="$2" file_purpose="${3:-lock}"
+  local protected_identity opened_identity protected_fd
+  protected_identity="$(/usr/bin/python3 -I - "$protected_path" "$file_purpose" <<'PY'
+import os
+import pwd
+import stat
+import sys
+
+path = sys.argv[1]
+purpose = sys.argv[2]
+if purpose not in {"lock", "log"}:
+    raise SystemExit("Unknown protected file purpose.")
+parts = path.split("/")[1:]
+if not path.startswith("/") or not parts or any(part in {"", ".", ".."} for part in parts):
+    raise SystemExit(1)
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+parent = os.open("/", directory_flags)
+try:
+    for component in parts[:-1]:
+        child = os.open(component, directory_flags, dir_fd=parent)
+        os.close(parent)
+        parent = child
+        metadata = os.fstat(parent)
+        if metadata.st_uid != 0 or (metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX):
+            raise SystemExit(1)
+    flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        descriptor = os.open(parts[-1], flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    except FileExistsError:
+        descriptor = os.open(parts[-1], flags, dir_fd=parent)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise SystemExit("Refusing a linked or non-regular protected file.")
+        if purpose == "log":
+            allowed_owners = {0}
+            try:
+                allowed_owners.add(pwd.getpwnam("asterisk").pw_uid)
+            except KeyError:
+                pass
+            if metadata.st_uid not in allowed_owners:
+                raise SystemExit("Protected logs must be owned by root or the Asterisk service account.")
+            # Old installers/FreePBX chown can leave service-owned logs in
+            # sticky /tmp. O_CREAT would fail even as root on Debian. The
+            # existing file was opened without it; secure this exact inode
+            # before Bash reopens it, without following or replacing links.
+            os.fchown(descriptor, 0, 0)
+            os.fchmod(descriptor, 0o600)
+        elif metadata.st_uid != 0 or metadata.st_mode & 0o022:
+            raise SystemExit(1)
+        current = os.fstat(descriptor)
+        entry = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (entry.st_dev, entry.st_ino) or current.st_nlink != 1 or current.st_uid != 0 or current.st_mode & 0o022:
+            raise SystemExit("Protected file changed while it was being opened.")
+        print(f"{metadata.st_dev}:{metadata.st_ino}")
+    finally:
+        os.close(descriptor)
+finally:
+    os.close(parent)
+PY
+)" || return 1
+  exec {protected_fd}>>"$protected_path" || return 1
+  opened_identity="$(stat -Lc '%d:%i' "/proc/${BASHPID}/fd/$protected_fd" 2>/dev/null)" || opened_identity=""
+  if [ "$opened_identity" != "$protected_identity" ]; then
+    exec {protected_fd}>&-
+    return 1
+  fi
+  chmod 0600 "/proc/${BASHPID}/fd/$protected_fd" || {
+    exec {protected_fd}>&-
+    return 1
+  }
+  printf -v "$output_variable" '%s' "$protected_fd"
+}
+
+log() {
+  printf '%s\n' "$*"
+  if [ -n "${INSTALL_LOG_FD:-}" ]; then
+    printf '%s\n' "$*" >&"$INSTALL_LOG_FD"
+  fi
+}
+
+run_logged() {
+  local output status
+  local -a pipeline_status=()
+  # Stream child output instead of retaining it in a shell variable. Package
+  # managers and FreePBX repair commands can be verbose, and buffering their
+  # complete output makes a recoverable host problem an installer memory spike.
+  if "$@" 2>&1 | while IFS= read -r output || [ -n "$output" ]; do
+    printf '%s\n' "$output"
+    if [ -n "${INSTALL_LOG_FD:-}" ]; then
+      printf '%s\n' "$output" >&"$INSTALL_LOG_FD"
+    fi
+  done; then
+    return 0
+  else
+    pipeline_status=("${PIPESTATUS[@]}")
+    status="${pipeline_status[0]:-1}"
+    # A log/console write failure is also fatal even if the child succeeded.
+    if [ "$status" -eq 0 ]; then
+      status="${pipeline_status[1]:-1}"
+    fi
+    return "$status"
+  fi
+}
+
+set_install_stage() {
+  local next_stage="$1" next_solution="$2" status
+  if [ -n "$INSTALL_TRANSACTION_DIR" ] && [ -n "$TRANSACTION_TOOL" ]; then
+    if /usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$INSTALL_TRANSACTION_DIR" --stage "$next_stage" stage; then
+      :
+    else
+      status=$?
+      INSTALL_ERROR_CATEGORY="installer_stage_recording_failed"
+      INSTALL_SOLUTION="The authenticated installer could not record stage '$next_stage'. Preserve the transaction directory and installer log, and use a corrected signed installer before retrying."
+      log "$INSTALL_SOLUTION"
+      return "$status"
+    fi
+  fi
+  # A rejected transition must not poison rollback's last valid journal stage.
+  INSTALL_STAGE="$next_stage"
+  INSTALL_SOLUTION="$next_solution"
+}
+
+verification_operation() {
+  INSTALL_ERROR_CATEGORY="$1"
+  INSTALL_SOLUTION="$2"
+}
+
+record_transaction_incident() {
+  local code="$1" action="${2:-incident}"
+  log "Installer failure: stage=$INSTALL_STAGE category=$INSTALL_ERROR_CATEGORY exit=$code. $INSTALL_SOLUTION"
+  [ -n "${INSTALL_TRANSACTION_DIR:-}" ] && [ -n "${TRANSACTION_TOOL:-}" ] || return 0
+  [ "${RECOVERY_REQUEST_MODE:-0}" -eq 0 ] || action=recovery-incident
+  /usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$INSTALL_TRANSACTION_DIR" \
+    --category "$INSTALL_ERROR_CATEGORY" --exit-code "$code" "$action" || {
+      log 'The protected incident summary could not be persisted. Keep the installer log and transaction evidence.'
+      return 1
+    }
+}
+
+ensure_data_directory() {
+  DATA_DIRECTORY_PATH="$DATA_DIR" /usr/bin/python3 -I - <<'PY'
+import os
+import pwd
+import stat
+
+path = os.environ["DATA_DIRECTORY_PATH"]
+parts = path.split("/")[1:]
+if not path.startswith("/") or not parts or any(part in {'', '.', '..'} for part in parts) or "\x00" in path:
+    raise SystemExit(2)
+account = pwd.getpwnam("asterisk")
+owners = {0, account.pw_uid}
+groups = {0, account.pw_gid}
+flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
+parent_fd = os.open("/", flags)
+try:
+    for component in parts[:-1]:
+        next_fd = os.open(component, flags, dir_fd=parent_fd)
+        os.close(parent_fd)
+        parent_fd = next_fd
+        metadata = os.fstat(parent_fd)
+        sticky_root = metadata.st_uid == 0 and bool(metadata.st_mode & stat.S_ISVTX)
+        if metadata.st_uid not in owners or metadata.st_gid not in groups or (metadata.st_mode & 0o022 and not sticky_root):
+            raise RuntimeError('The SLL data directory has an unreviewed parent; no ownership was changed')
+    try:
+        directory_fd = os.open(parts[-1], flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        os.mkdir(parts[-1], 0o750, dir_fd=parent_fd)
+        directory_fd = os.open(parts[-1], flags, dir_fd=parent_fd)
+    try:
+        metadata = os.fstat(directory_fd)
+        named = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in owners
+                or metadata.st_gid not in groups or stat.S_IMODE(metadata.st_mode) not in (0o700, 0o750, 0o755)
+                or (metadata.st_dev, metadata.st_ino) != (named.st_dev, named.st_ino)):
+            raise RuntimeError('The existing SLL data directory has unreviewed ownership or permissions; preserve it for review')
+        os.fchmod(directory_fd, 0o750)
+        os.fchown(directory_fd, account.pw_uid, account.pw_gid)
+    finally:
+        os.close(directory_fd)
+finally:
+    os.close(parent_fd)
+PY
+}
+
+record_install_failure() {
+  local marker_tmp
+  [ "$FREEPBX_CONFIRMED" -eq 1 ] || return 0
+  ensure_data_directory 2>/dev/null || return 0
+  marker_tmp="$(mktemp "$INSTALL_TEMP_ROOT/slsmassnotifyserver-install-failure.XXXXXX" 2>/dev/null || true)"
+  [ -n "$marker_tmp" ] || return 0
+  if ! /usr/bin/php -n -r '
+$payload = [
+    "version" => 1,
+    "failed_at" => gmdate("c"),
+    "stage" => substr(preg_replace("/[^A-Za-z0-9 ._\/-]/", "", (string)$argv[1]), 0, 80),
+    "message" => "SLL Mass Notify Server installation did not complete.",
+    "solution" => substr(preg_replace("/[[:cntrl:]]/", " ", (string)$argv[2]), 0, 400),
+    "log" => substr(preg_replace("/[[:cntrl:]]/", "", (string)$argv[6]), 0, 500),
+    "error_category" => preg_match("/^[a-z][a-z0-9_]{0,63}$/", $argv[4]) ? $argv[4] : "install_command_failed",
+    "exit_code" => max(1, min(255, (int)$argv[5])),
+];
+$json = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+if (!is_string($json) || file_put_contents($argv[3], $json . PHP_EOL, LOCK_EX) === false) {
+    exit(1);
+}
+' "$INSTALL_STAGE" "$INSTALL_SOLUTION" "$marker_tmp" "$INSTALL_ERROR_CATEGORY" "$INSTALL_EXIT_CODE" "$LOG_FILE" 2>/dev/null; then
+    rm -f "$marker_tmp"
+    return 0
+  fi
+  safe_config_restore "$marker_tmp" "$INSTALL_FAILURE_FILE" 2>/dev/null || {
+    rm -f "$marker_tmp"
+    return 0
+  }
+  rm -f "$marker_tmp"
+  [ "${INSTALL_NOTIFICATION_SIDE_EFFECTS:-1}" -eq 1 ] || return 0
+  php -r '
+require "/etc/freepbx.conf";
+$detail = "Stage: " . $argv[1] . ". " . $argv[2] . " Installer log: " . htmlspecialchars($argv[3], ENT_QUOTES, "UTF-8");
+\FreePBX::Notifications()->add_error(
+    "slsmassnotifyserver",
+    "INSTALLFAILED",
+    "SLL Mass Notify Server installation failed",
+    $detail,
+    "",
+    true,
+    true
+);
+exit(0);
+' "$INSTALL_STAGE" "$INSTALL_SOLUTION" "$LOG_FILE" >/dev/null 2>&1 || true
+}
+
+clear_install_failure() {
+  if [ ! -L "$INSTALL_FAILURE_FILE" ]; then
+    rm -f "$INSTALL_FAILURE_FILE" 2>/dev/null || true
+  fi
+  [ "${INSTALL_NOTIFICATION_SIDE_EFFECTS:-1}" -eq 1 ] || return 0
+  php -r '
+require "/etc/freepbx.conf";
+\FreePBX::Notifications()->delete("slsmassnotifyserver", "INSTALLFAILED");
+exit(0);
+' >/dev/null 2>&1 || true
+}

@@ -1,0 +1,335 @@
+run_retained_release_review() {
+  local -a arguments=(--workspace "$INSTALL_BOOTSTRAP_DIR" --trust-root "$TRUST_ROOT")
+  case "$REQUESTED_RETAINED_MODE" in
+    review) arguments+=(--review-retained) ;;
+    approve) arguments+=(--approve-retained "$REQUESTED_RETAINED_APPROVAL" \
+      --operator "$REQUESTED_RETAINED_OPERATOR" --reason "$REQUESTED_RETAINED_REASON") ;;
+    *) return 2 ;;
+  esac
+  # These exact helpers were copied from the publisher-authenticated package.
+  # Review is read-only; only separate explicit approval can create its bounded
+  # receipt under existing live trust. Neither action prepares an installation.
+  run_logged /usr/bin/python3 -I "$INSTALL_BOOTSTRAP_DIR/sls_upgrade_trust.py" "${arguments[@]}"
+}
+
+retained_review_scratch_report() {
+  # Reviewing retained publisher evidence does not deploy a runtime or convert
+  # its profile. Qualify only the bounded authenticated-source scratch space;
+  # installation and ordinary inspection keep their full resource admission.
+  /usr/bin/python3 -I - <<'PYRETAINEDSCRATCH'
+import json
+import os
+import stat
+import sys
+
+MIB = 1024 * 1024
+REQUIRED_INODES = 5000 + 12 + 16
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+for path in ('/tmp', '/var/tmp'):
+    fd = None
+    try:
+        fd = os.open('/', flags)
+        for name in path.split('/')[1:]:
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            metadata = os.fstat(fd)
+            if metadata.st_uid != 0 or (metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX):
+                raise ValueError('unsafe scratch parent')
+        capacity = os.fstatvfs(fd)
+        allocation_unit = max(4096, capacity.f_frsize)
+        # Accepted archives are at most52MiB compressed/50MiB expanded and
+        # 5,000 entries. The copied helper subset is at most another50MiB.
+        # Reserve8MiB for bounded metadata/logs, plus allocation rounding for
+        # every archive/helper/metadata entry on this actual filesystem.
+        required_bytes = (52 + 50 + 50 + 8) * MIB + REQUIRED_INODES * allocation_unit
+        if (capacity.f_flag & os.ST_RDONLY or capacity.f_bavail * capacity.f_frsize < required_bytes
+                or capacity.f_favail < REQUIRED_INODES):
+            continue
+        print(json.dumps({'purpose': 'retained_source_review', 'requirements': {'storage': {
+            'temporary_directory': path, 'required_bytes': required_bytes,
+            'required_inodes': REQUIRED_INODES}}}, sort_keys=True))
+        break
+    except (OSError, ValueError):
+        continue
+    finally:
+        if fd is not None:
+            os.close(fd)
+else:
+    print('Retained release review needs a safe writable /tmp or /var/tmp with bounded source scratch space '
+          '(160 MiB plus filesystem allocation overhead and 5,028 available inodes). '
+          'No installation was started.', file=sys.stderr)
+    raise SystemExit(1)
+PYRETAINEDSCRATCH
+}
+
+inspect_installation() {
+  # Inspection uses only existing utilities and private evidence. It does not
+  # bootstrap PHP/FreePBX, repair packages, acquire/create worker locks or enroll
+  # trust pointers. All active and pending settings remain untouched.
+  # Separate explicit retained approval uses the same authenticated scratch path
+  # and may write only its bounded root receipt through helper coordination.
+  local utility report inspection_status
+  for utility in /usr/bin/python3 /usr/bin/openssl /usr/bin/tar /usr/bin/php /usr/bin/sha256sum; do
+    [ -x "$utility" ] || { printf 'Inspection needs the existing utility %s; it will not install packages.\n' "$utility" >&2; return 1; }
+  done
+  [ -x /usr/bin/curl ] || [ -x /usr/bin/wget ] || { printf 'Inspection needs curl or wget for signed release evidence.\n' >&2; return 1; }
+  [ -f /etc/freepbx.conf ] && [ -f /var/www/html/admin/modules/framework/module.xml ] || { printf 'FreePBX is not present at the supported paths.\n' >&2; return 1; }
+  if [ -n "$REQUESTED_RETAINED_MODE" ]; then
+    report="$(retained_review_scratch_report)" || return 1
+  else
+    if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
+      local -a capacity_arguments=(--check --mode prepare --config "$CONFIG_FILE")
+    else
+      local -a capacity_arguments=(--check --mode prepare --desktop-limit 25 --auto-phone-limit)
+    fi
+    [ -z "$REQUESTED_DEPLOYMENT_PROFILE" ] || capacity_arguments+=(--profile "$REQUESTED_DEPLOYMENT_PROFILE")
+    report="$(bootstrap_resource_capacity "${capacity_arguments[@]}")" || { printf '%s\n' "$report"; return 1; }
+  fi
+  select_install_temp_root "$report" || return 1
+  LOG_FILE="$(mktemp "$INSTALL_TEMP_ROOT/sls-mass-notify-inspection.XXXXXXXX.log")" || return 1
+  chmod 0600 "$LOG_FILE" || return 1
+  INSTALL_LOG_FD=""
+  open_root_owned_file INSTALL_LOG_FD "$LOG_FILE" log || return 1
+  INSTALL_LOG_OUTPUT="/proc/${BASHPID}/fd/$INSTALL_LOG_FD"
+  printf '%s\n' "$report" >>"$INSTALL_LOG_OUTPUT"
+  if [ -z "$REQUESTED_RETAINED_MODE" ]; then
+    validate_installer_memory_profile "$report" || return $?
+  fi
+  if download_tgz && verify_tgz && stage_module_directory --source-only && prepare_installer_bootstrap; then
+    if [ -n "$REQUESTED_RETAINED_MODE" ]; then
+      if run_retained_release_review; then inspection_status=0; else inspection_status=$?; fi
+    elif prepare_authenticated_installer; then
+      inspection_status=0
+    else
+      inspection_status=$?
+    fi
+  else
+    inspection_status=$?
+  fi
+  # The reviewed approval directory is the inspection result. Candidate
+  # downloads, extracted payloads, and executable bootstrap copies are scratch
+  # data; retaining them after each inspection can consume hundreds of MiB.
+  [ -z "$DOWNLOAD_DIR" ] || rm -rf -- "$DOWNLOAD_DIR"
+  [ -z "$STAGING_DIR" ] || rm -rf -- "$STAGING_DIR"
+  [ -z "$INSTALL_BOOTSTRAP_DIR" ] || rm -rf -- "$INSTALL_BOOTSTRAP_DIR"
+  cleanup_install_temp_root
+  DOWNLOAD_DIR=""
+  STAGING_DIR=""
+  INSTALL_BOOTSTRAP_DIR=""
+  if [ "$inspection_status" -ne 0 ]; then
+    if [ -n "$REQUESTED_RETAINED_MODE" ]; then
+      printf 'Retained release %s failed; no installation was started. Diagnostics: %s\n' "$REQUESTED_RETAINED_MODE" "$LOG_FILE" >&2
+    else
+      printf 'Inspection failed. Evidence and diagnostics: %s\n' "$LOG_FILE" >&2
+    fi
+    return "$inspection_status"
+  fi
+  if [ -n "$REQUESTED_RETAINED_MODE" ]; then
+    printf 'Retained release %s completed. Diagnostics: %s\n' "$REQUESTED_RETAINED_MODE" "$LOG_FILE"
+  else
+    printf 'Inspection passed. Evidence: %s; log: %s\n' "$UPGRADE_TRUST_DIR" "$LOG_FILE"
+  fi
+}
+
+main() {
+  cd /tmp
+  if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+    printf 'Run this installer as root.\n' >&2
+    exit 1
+  fi
+  if [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" = 1 ] || [ -n "$REQUESTED_RETAINED_MODE" ]; then
+    inspect_installation
+    return $?
+  fi
+  ensure_installer_log_prerequisites || exit 1
+  if [ -n "$REQUESTED_RECOVERY" ]; then
+    recover_interrupted_installation "$REQUESTED_RECOVERY"
+    return $?
+  fi
+  preflight_profile_identity || exit $?
+  for coordination_utility in flock timeout runuser; do
+    command -v "$coordination_utility" >/dev/null || { printf 'Installation coordination requires %s before bootstrap. Install coreutils/util-linux and retry; no PBX state was changed.\n' "$coordination_utility" >&2; exit 2; }
+  done
+  # Make interactive decisions before taking the shared maintenance lock.
+  # Recheck the selected interface against the live registry under that lock.
+  if [ -t 0 ] && [ -z "$REQUESTED_ADMIN_UI" ]; then
+    preflight_native_dependency_versions || return 1
+    choose_admin_ui || return 1
+    REQUESTED_ADMIN_UI="$SELECTED_ADMIN_UI"
+  fi
+  # Coordinate before appending the shared transaction log or starting repairs.
+  acquire_update_coordination || exit 1
+  acquire_maintenance_coordination || exit 1
+  check_interrupted_installation || exit $?
+  INSTALL_LOG_FD=""
+  open_root_owned_file INSTALL_LOG_FD "$LOG_FILE" log || {
+    printf 'The installer log could not be opened safely: %s. Check for a symlink, hardlink, special file, or unexpected owner. No module files were changed.\n' "$LOG_FILE" >&2
+    exit 1
+  }
+  # Use the held descriptor for every write, including after fwconsole chown.
+  # LOG_FILE remains the human-readable path for diagnostics and support.
+  INSTALL_LOG_OUTPUT="/proc/${BASHPID}/fd/$INSTALL_LOG_FD"
+  printf '\nSLL Mass Notify Server installation started: %s\n' "$(date --iso-8601=seconds)" >>"$INSTALL_LOG_OUTPUT"
+  trap guard_config_on_exit EXIT
+  trap 'handle_install_signal TERM 143' TERM
+  trap 'handle_install_signal INT 130' INT
+  trap 'handle_install_signal HUP 129' HUP
+  set_install_stage "hardware admission" "Provide the combined PBX/SLL CPU, RAM, persistent storage, and free-space requirements documented in README before retrying installation."
+  INSTALL_ERROR_CATEGORY="resource_admission_failed"
+  preflight_hardware_requirements || exit $?
+  set_install_stage "platform validation" "Confirm this is a healthy FreePBX 17 host with working database, Asterisk, fwconsole, package repositories, and local AMI access, then rerun the installer."
+  INSTALL_ERROR_CATEGORY="install_command_failed"
+  require_freepbx
+  preflight_native_dependency_versions || exit $?
+  preflight_platform check
+  preflight_python
+  detect_served_php_profiles
+  set_install_stage "release download and validation" "Confirm the release URL and checksum, restore GitHub or network access if needed, and rerun the installer."
+  download_tgz
+  verify_tgz
+  stage_module_directory
+  prepare_installer_bootstrap
+  set_install_stage "platform validation" "Review the local services and served PHP configuration before retrying the installer."
+  verification_operation php_security_preflight_failed "Check the PHP version and vendor security updates for each handler serving the PBX."
+  verify_php_security_versions_before_mutation
+  verification_operation freepbx_web_preflight_failed "Check the selected administration interface, its FreePBX login requirements and native module versions."
+  choose_admin_ui || exit 1
+  verification_operation freepbx_web_preflight_failed "Obtain the matching optional sll-admin.html from this signed release or choose FreePBX only on a supported system."
+  stage_admin_ui_asset || exit 1
+  verification_operation freepbx_web_preflight_failed "Check the FreePBX administrative page on the qualified local listeners and the PHP handler named in the installer log."
+  preflight_local_web_authority || exit 1
+  verify_freepbx_web_response
+  verification_operation native_prerequisite_failed "Check signed upstream Dashboard availability and FreePBX module prerequisites."
+  bootstrap_missing_dashboard
+  INSTALL_ERROR_CATEGORY="install_command_failed"
+  set_install_stage "publisher and stock approval" "Review the upgrade evidence directory printed in the log. Standard stock modules bootstrap from signed upstream packages; local differences require independently reviewed inventories. No maintenance changes occur before approval."
+  prepare_authenticated_installer
+  capture_install_resource_proof
+  # Persist authenticated recovery evidence before even the bounded native
+  # chown exclusion or legacy metadata repair can change protected state.
+  begin_install_transaction
+  if [ -e "$UPGRADE_TRUST_DIR/staged-signature-review.json" ] || [ -L "$UPGRADE_TRUST_DIR/staged-signature-review.json" ]; then
+    verification_operation runtime_signature_failed "Preserve the interrupted local signing evidence. Check the local signing key, approved module inventory and competing signer before retrying."
+    [ "$AUTHENTICATED_INSTALLER_APPROVED" -eq 1 ] && [ -n "$INSTALL_TRANSACTION_DIR" ] || exit 1
+    run_logged /usr/bin/python3 -I "$TRUST_TOOL" --root "$TRUST_ROOT" recover-staged-signatures \
+      --web-root /var/www/html --review "$UPGRADE_TRUST_DIR/staged-signature-review.json" --apply || exit 1
+    INSTALL_ERROR_CATEGORY="install_command_failed"
+  fi
+  set_install_stage "FreePBX ownership protection" "Review the FreePBX chown configuration conflict named in the log. Existing unrelated ownership rules are preserved."
+  protect_freepbx_chown_permissions
+  INSTALL_ERROR_CATEGORY="legacy_permission_recovery_failed"
+  set_install_stage "legacy configuration and runtime permissions" "Review the exact filename, ownership, mode or validation error in the log. Valid central configuration and a missing settings mutex are recovered without replacing settings or existing lock inodes. Unknown owners, links and damaged data require review."
+  repair_authenticated_legacy_permissions
+  INSTALL_ERROR_CATEGORY="install_command_failed"
+  set_install_stage "authenticated prerequisite validation" "Review the specific prerequisite in the log. Previous executable files and approved PBX integration must still match their authenticated inventories."
+  preflight_authenticated_prerequisites
+  INSTALL_ERROR_CATEGORY="previous_collector_recovery_failed"
+  set_install_stage "previous phone collector recovery" "Review the collector journal and approved service state. The installer verifies a fresh authenticated heartbeat before pausing notification workers; it does not reset phone history."
+  restore_previous_phone_collector
+  INSTALL_ERROR_CATEGORY="worker_coordination_failed"
+  set_install_stage "notification worker coordination" "Let active SLL work finish, then retry. Review the named worker mutex if ownership, mode, contents or identity were rejected."
+  acquire_worker_coordination
+  INSTALL_ERROR_CATEGORY="protected_config_validation_failed"
+  set_install_stage "configuration coordination" "Close active configuration editors and retry. The settings mutex must remain an empty, private regular file with a stable inode; review the specific failure in the log."
+  acquire_settings_coordination
+  snapshot_config
+  snapshot_pending_config
+  validate_preserved_config_prerequisites
+  set_install_stage "hardware admission" "Review the staged resource check in the installer log. Correct the reported CPU, memory, filesystem capacity, inode or storage permissions issue before retrying."
+  INSTALL_ERROR_CATEGORY="resource_admission_failed"
+  verify_staged_hardware_requirements
+  set_install_stage "configuration coordination" "Preserve the transaction directory and check that the authenticated configuration snapshots can be saved."
+  INSTALL_ERROR_CATEGORY="protected_config_validation_failed"
+  retain_configuration_snapshots
+  INSTALL_ERROR_CATEGORY="install_command_failed"
+  persist_install_transaction prepared
+  commit_authenticated_installer
+  set_install_stage "dependency installation" "Restore Debian package repository access and install the prerequisite named in the installer log, then rerun the installer. Approved system packages are retained after a module rollback."
+  install_dependencies
+  verify_served_php_configuration
+  preflight_python
+  initialize_configuration_keyring
+  apply_requested_deployment_profile
+  apply_factory_branding_defaults
+  validate_staged_central_config
+  ensure_freepbx_prerequisites
+  if [[ "$SELECTED_ADMIN_UI" = freepbx || "$SELECTED_ADMIN_UI" = both ]]; then
+    local ui_framework ui_dashboard
+    ui_framework="$(module_registry_state framework)" || exit 1
+    ui_dashboard="$(module_registry_state dashboard)" || exit 1
+    native_admin_pair "${ui_framework#*$'\t'}" "${ui_dashboard#*$'\t'}" || { log 'The installed native UI versions changed during preparation. Review Module Admin and retry.'; exit 1; }
+  fi
+  preflight_platform
+  set_install_stage "timezone validation" "Choose a valid IANA timezone listed by timedatectl or repair the host timezone configuration."
+  configure_system_timezone
+  persist_install_transaction mutating
+  set_install_stage "protected runtime preparation" "Correct the specific protected-path or dependency error in the installer log; do not run FreePBX module hooks as root."
+  STATIC_MUTATION_STARTED=1
+  protected_install_phase prepare --apply
+  protected_install_phase dependencies --apply
+  set_install_stage "module activation" "Review the rejected unprivileged FreePBX integration step in the installer log, then correct that prerequisite before retrying."
+  activate_staged_module
+  persist_install_transaction mutating
+  initialize_fresh_install_config
+  retain_configuration_snapshots
+  persist_install_transaction mutating
+  prepare_module_ami_intent
+  ensure_local_signer
+  if SLS_MASS_NOTIFY_DEFER_SIGNING=1 install_module_with_autoenable; then
+    :
+  else
+    install_status=$?
+    log "FreePBX module installation failed (exit $install_status). See $LOG_FILE."
+    exit "$install_status"
+  fi
+  retire_legacy_framework_menu
+  SLS_MASS_NOTIFY_MODULE="$MODULE" sync_module_version
+  set_install_stage "runtime integration" "Correct the named integration prerequisite in the installer log; protected operations require the authenticated release and approved stock inventories."
+  ensure_runtime_installed
+  secure_central_config
+  # Fresh installs need the collector running before FreePBX postReload
+  # performs readiness checks. Install already wrote the loopback AMI user.
+  asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk manager reload failed. Collector readiness and authenticated AMI verification must pass."
+  protected_install_phase activate --apply
+  refresh_served_php_workers
+  SLS_MASS_NOTIFY_PRESERVE_PENDING=1 fwconsole reload
+  verify_phone_collector
+  protected_install_phase verify
+  asterisk -rx "module reload res_pjsip_notify.so" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk SIP NOTIFY reload failed. The active provider and manager action must pass verification."
+  asterisk -rx "dialplan reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk dialplan reload failed. The active SLL dialplan and endpoint routes must pass verification."
+  verification_operation ami_health_failed "Review the local manager account, privileges and active Asterisk service before retrying."
+  verify_ami_with_repair || exit 1
+  verification_operation runtime_signature_failed "Review the trusted module inventories and local signature verifier."
+  sign_touched_modules
+  verification_operation worker_health_record_failed "Review the initial announcement worker health publication."
+  verify_announcement_worker_health
+  set_install_stage "post-install verification" "Review the failed verification in /tmp/slsmassnotifyserver-install.log, correct that PBX-specific prerequisite, and rerun the installer or Repair Installation."
+  verification_operation runtime_script_failed "Check the executable permissions and shell syntax of the promoted SLL scripts."
+  verify_runtime_shell_syntax
+  verification_operation worker_health_failed "Check the announcement worker PHP runtime, permitted service account and health record."
+  verify_announcement_worker_health /usr/local/bin/sls_mass_notify observe
+  verification_operation voice_verification_failed "Verify the required speech model files, checksums and synthesis runtime."
+  verify_piper_voices
+  verification_operation served_php_verification_failed "Check the actual PHP handler, local API identity and reported web SAPI requirements."
+  verify_served_php_runtime
+  verification_operation pbx_web_verification_failed "Check that FreePBX serves its expected administrative page on a qualified local listener."
+  preflight_local_web_authority active || exit 1
+  verify_freepbx_web_response
+  verification_operation module_integration_failed "Review the specific FreePBX integration check in the protected installer log."
+  verify_install
+  verification_operation timezone_verification_failed "Compare the confirmed IANA timezone with the effective system timezone."
+  verify_confirmed_system_timezone
+  verification_operation active_config_integrity_failed "Preserve the live and pre-install active settings for comparison."
+  verify_config_unchanged
+  verification_operation pending_config_integrity_failed "Preserve staged settings and compare them with the protected snapshot."
+  verify_pending_config_unchanged
+  verification_operation retained_history_verification_failed "Review active notification work and retained phone history against the transaction baseline."
+  verify_install_idle_history
+  # The EXIT guard rechecks protected settings and publishes the sole commit.
+  INSTALL_COMMITTED=1
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -9,7 +9,7 @@ $safetyData=['endpoint'=>$endpoint,'csrf'=>$csrf,'feature'=>$safetyFeature,'auto
     <header><h2 id="sls-labs-danger-title"></h2></header>
     <div class="sls-ent-dialog-body">
         <p id="sls-labs-danger-body"></p>
-        <p><em>This is a one time nag!</em></p>
+        <p><em>Accepting this warning leaves your feature settings unchanged.</em></p>
         <label><input type="checkbox" id="sls-labs-danger-agree" disabled> <span id="sls-labs-danger-agreement"></span> <span id="sls-labs-danger-countdown">(5s)</span></label>
         <p id="sls-labs-danger-error" role="alert" hidden></p>
     </div>

@@ -302,9 +302,9 @@ namespace {
 		$assert($api['errors'] !== [], 'API accepted invalid all-clear minutes.');
 	}
 
-	$source = file($classPath);
-	$body = static function (string $method) use ($source, $reflection): string {
+	$body = static function (string $method) use ($reflection): string {
 		$definition = $reflection->getMethod($method);
+		$source = file($definition->getFileName());
 		return implode('', array_slice($source, $definition->getStartLine() - 1, $definition->getEndLine() - $definition->getStartLine() + 1));
 	};
 	foreach (['importConfigUpload', 'validateConfigSchema', 'validateNativeBackupConfig', 'normalizeSettings'] as $method) {

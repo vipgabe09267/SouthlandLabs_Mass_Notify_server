@@ -40,6 +40,23 @@ class RetentionTests(unittest.TestCase):
     def clean(self):
         return storage.prune_generated_media(self.data, self.web, self.spool, self.now)
 
+    def test_index_protects_old_job_audio_until_marker_repair(self):
+        media = self.stale(self.audio, 'announcement_tts_queued.wav')
+        jobs = self.data / 'announcement-jobs'
+        jobs.mkdir()
+        key = 'job_' + 'a' * 32
+        job = jobs / (key + '.json')
+        job.write_text(json.dumps({'id': key, 'state': 'running', 'request': {'sound': media.name}}))
+        os.utime(job, (self.now - 4000, self.now - 4000))
+        index = jobs / 'pending-index.json'
+        index.write_text(json.dumps({'schema': 1, 'ids': [key]}))
+        self.clean()
+        self.assertTrue(media.exists())
+        job.write_text(json.dumps({'id': key, 'state': 'complete'}))
+        index.write_text(json.dumps({'schema': 1, 'ids': []}))
+        self.clean()
+        self.assertFalse(media.exists())
+
     def test_idle_periodic_cleanup_protects_all_reference_sources(self):
         protected = []
         for suffix in ('leased', 'waiting', 'scheduled', 'pending', 'job', 'weather', 'spooled'):

@@ -64,7 +64,9 @@ existing provider, person, consent, expiry and idempotency checks.
 The bundled server logo comes from the owner-provided Southland Labs asset:
 https://southlandlabs.dev/images/mass-notify-server.png?v=20261029
 
-The original is retained as `assets/mass-notify-server.png`. Smaller copies serve
-the existing UI, email and webhook paths; email artwork stays within its existing
-size limit. Legacy filenames remain compatible. Alerts use bundled artwork and
-do not fetch images from the Southland Labs website during delivery.
+The original stays in `assets/mass-notify-server.png`. The smaller
+`assets/webhook-builder.png` supplies the Discord icon. Packaging copies it to
+`assets/SLS_Ip_PBX.png` and `assets/SLS_Mass_Notif_Email.png` to keep both
+legacy paths working. Edit the small image once and update the version in
+`DISCORD_EMBED_IMAGE_PATH` to the first 12 characters of its SHA-256 digest.
+Email embeds the logo directly from the installed files.

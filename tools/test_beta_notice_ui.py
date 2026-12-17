@@ -124,6 +124,60 @@ $safety=LabsSafety::normalize($settings['labs_safety']??[]);
                 page.reload(); self.assertEqual(page.locator('dialog.sls-beta-notice').count(), 0)
                 self.assertEqual(errors, []); context.close()
 
+    def test_keyboard_reduced_motion_and_labs_visible_reading_time(self):
+        context = self.browser.new_context(viewport={'width': 360, 'height': 680}, reduced_motion='reduce')
+        self.addCleanup(context.close)
+        page = context.new_page()
+        page.goto(self.origin + '/config.php?labs=1')
+        beta = page.locator('dialog.sls-beta-notice')
+        beta.wait_for(state='visible')
+        self.assertEqual(beta.locator('h2').inner_text(), 'For testing only')
+        self.assertIn('Each administrator', beta.inner_text())
+        page.wait_for_function("!document.querySelector('dialog.sls-beta-notice button').disabled")
+        page.keyboard.press('Tab')
+        self.assertTrue(beta.locator('button').evaluate('el => el === document.activeElement'))
+        page.keyboard.press('Enter')
+        labs = page.locator('#sls-labs-danger')
+        labs.wait_for(state='visible')
+        self.assertIn('real messages', labs.inner_text())
+        self.assertFalse(labs.evaluate('el => el.scrollWidth > el.clientWidth'))
+        page.evaluate("""Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'hidden'});
+                         document.dispatchEvent(new Event('visibilitychange'))""")
+        page.wait_for_timeout(5150)
+        agree = labs.locator('input[type=checkbox]')
+        self.assertTrue(agree.is_disabled())
+        page.evaluate("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("!document.getElementById('sls-labs-danger-agree').disabled")
+        labs.locator('#sls-labs-danger-cancel').focus()
+        page.keyboard.press('Shift+Tab')
+        self.assertTrue(agree.evaluate('el => el === document.activeElement'))
+        page.keyboard.press('Space')
+        self.assertTrue(agree.is_checked())
+        page.keyboard.press('Tab')
+        page.keyboard.press('Tab')
+        self.assertTrue(labs.locator('#sls-labs-danger-accept').evaluate('el => el === document.activeElement'))
+        page.keyboard.press('Enter')
+        labs.wait_for(state='hidden')
+        state = json.loads((self.root / 'settings.json').read_text())
+        self.assertIn('enterprise_labs', state['labs_safety']['receipts'])
+        self.assertNotIn('enterprise_labs', state)
+
+    def test_beta_requires_positive_confirmation_before_opening_labs(self):
+        context = self.browser.new_context()
+        self.addCleanup(context.close)
+        page = context.new_page()
+        def intercept(route):
+            if 'beta_notice_accept' in (route.request.post_data or ''):
+                return route.fulfill(json={'success': True, 'acknowledged': False})
+            route.continue_()
+        page.route('**/config.php*', intercept)
+        page.goto(self.origin + '/config.php?labs=1')
+        dialog = page.locator('dialog.sls-beta-notice')
+        dialog.locator('button').click()
+        page.wait_for_function("!document.querySelector('.sls-beta-notice') || document.querySelector('.sls-beta-notice button').innerText.includes('Reload')")
+        self.assertTrue(dialog.is_visible())
+        self.assertFalse(page.locator('#sls-labs-danger').is_visible())
+
     def test_each_administrator_agrees_independently_and_new_logins_remember_it(self):
         contexts = []
         try:

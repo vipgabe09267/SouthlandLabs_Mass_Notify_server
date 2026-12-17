@@ -15,7 +15,6 @@ import stat
 import struct
 import zlib
 import sqlite3
-import sys
 import time
 import tempfile
 

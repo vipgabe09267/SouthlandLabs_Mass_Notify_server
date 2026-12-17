@@ -11,7 +11,7 @@ $styleRevision = substr(hash_file('sha256', __DIR__ . '/beta_notice.css'), 0, 16
         <div class="sls-beta-notice-brand">SLL Mass Notify Server · Beta</div>
         <h2 id="sls-beta-notice-title"><?= $escape(BetaNotice::TITLE) ?></h2>
         <p id="sls-beta-notice-body"><strong><?= $escape(BetaNotice::BODY) ?></strong></p>
-        <p><em>This is a one time nag!</em></p>
+        <p><em>Each administrator confirms this warning separately.</em></p>
         <p class="sls-beta-notice-status" role="status" aria-live="polite">Preparing the five-second confirmation…</p>
         <button type="button" disabled>Agree and continue (5s)</button>
     </dialog>

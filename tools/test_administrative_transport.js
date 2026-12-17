@@ -50,7 +50,8 @@ async function exercise(kind,outcome){
    if(outcome==='headers_hung')return stalled();
    const payload=kind==='readiness'?{success:true,report:{schema:'sls-deployment-readiness-v1',checks:[{state:'ok',label:'Private health',detail:'Inert'}],operational_ready:true,generated_at:'2026-10-14T12:00:00Z'}}
      :kind==='upload'?{success:true,image_id:'private-image'}:{success:true,state:{revision:'saved'},message:'Private save confirmed',issues:[]};
-   return Promise.resolve({ok:true,status:200,json:outcome==='body_hung'?stalled:outcome==='malformed'?()=>Promise.reject(new SyntaxError('private parser detail')):outcome==='invalid'?()=>Promise.resolve([]):outcome==='unconfirmed'?()=>Promise.resolve({}):()=>Promise.resolve(payload)});
+   const headers={get:name=>name.toLowerCase()==='content-type'?(outcome==='html'?'text/html':'application/json; charset=utf-8'):null};
+   return Promise.resolve({ok:true,status:200,headers,json:outcome==='body_hung'?stalled:outcome==='malformed'?()=>Promise.reject(new SyntaxError('private parser detail')):outcome==='invalid'?()=>Promise.resolve([]):outcome==='unconfirmed'?()=>Promise.resolve({}):()=>Promise.resolve(payload)});
   }};
  context.window=context;
  vm.runInNewContext('let imageId="";\n'+scripts[kind],context,{timeout:1000});
@@ -87,6 +88,9 @@ async function exercise(kind,outcome){
   else if(kind==='calendar')assert.match(result.error,/20 seconds.*No schedule was saved/);
   else if(kind==='widget')assert.match(result.error,/30 seconds.*delivery details before retrying/);
   else assert.match(result.error,/25 seconds.*retrying.*not retried/);
+   }else if(kind==='warning'&&['html','malformed'].includes(outcome)){
+    assert.match(result.error,/FreePBX.*sign-in.*reload/);
+    assert.doesNotMatch(result.error,/private parser detail/);
    }else if(outcome==='malformed'){
     if(kind==='upload')assert.match(feedback,/unreadable floor-plan upload response.*Reload saved images/);
     else if(kind==='identity')assert.match(result.error,/unreadable directory or operator SSO response.*Reload saved settings/);
@@ -164,6 +168,8 @@ function pagingTransport(kind,outcome){
 }
 (async()=>{
  for(const kind of Object.keys(scripts))for(const outcome of ['accepted','headers_hung','body_hung'])await exercise(kind,outcome);
+ await exercise('warning','html');
+ await exercise('warning','malformed');
  await exercise('identity','malformed');
  await exercise('cluster','malformed');
  await exercise('cluster','invalid');

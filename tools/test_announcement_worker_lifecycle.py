@@ -318,6 +318,104 @@ class FixtureAnnouncementModule {
         self.assertEqual(self.run_worker("--reconcile").returncode, 0)
         self.assertEqual(self.read()["failure_category"], "worker_runtime_failed")
 
+    def pending(self):
+        return json.loads(self.php(
+            'echo json_encode((new SlsAnnouncementJobStore())->pendingIds());'
+        ).stdout)
+
+    def test_legacy_rebuild_lost_marker_and_interrupted_worker_do_not_replay(self):
+        self.seed("running")
+        marker = self.data / ("pending_" + JOB_ID + ".mark")
+        index = self.data / "pending-index.json"
+        index.unlink(missing_ok=True)  # Upgrade from marker-only storage.
+        self.assertEqual(self.pending(), [JOB_ID])
+        marker.unlink()
+        self.assertEqual(self.pending(), [JOB_ID])
+        self.assertEqual(self.run_worker("--reconcile").returncode, 0)
+        record = self.read()
+        self.assertEqual(record["state"], "failed")
+        self.assertTrue(record["submission_uncertain"])
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.run_worker("--reconcile").returncode, 0)
+        self.assertEqual(self.read(), record)
+        self.assertFalse(marker.exists())
+
+    def test_crash_at_job_rename_cannot_hide_work_or_repeat_terminal_job(self):
+        # Interrupt only the disposable PHP process immediately after the
+        # actual atomic rename. The caller must recover using on-disk state.
+        source = self.helper.read_text()
+        anchor = "if (!rename($temp, $path))"
+        self.assertEqual(source.count(anchor), 1)
+        offset = source.index("\n", source.index(anchor))
+        self.helper.write_text(source[:offset] + """
+            if (defined('STOP_ON_COMMIT') && $name === '%s.json') { posix_kill(getmypid(), SIGKILL); }
+        """ % JOB_ID + source[offset:])
+        for state in ("queued", "complete"):
+            with self.subTest(state=state):
+                job = {"id": JOB_ID, "state": state, "created_at": "2020-01-01T00:00:00Z"}
+                source = ("define('STOP_ON_COMMIT',true);require " + self.php_string(str(self.helper)) +
+                          ";(new SlsAnnouncementJobStore())->write(json_decode(" +
+                          self.php_string(json.dumps(job)) + ",true));")
+                result = subprocess.run(["php", "-r", source], capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                self.assertEqual(self.read(), job)
+                if state == "queued":
+                    self.assertEqual(self.pending(), [JOB_ID])
+                self.assertEqual(self.run_worker("--reconcile").returncode, 0)
+                self.assertEqual(self.pending(), [])
+                if state == "complete":
+                    self.assertEqual(self.read(), job)
+                else:
+                    self.assertEqual(self.read()["state"], "expired")
+                    self.seed("worker_starting")
+
+    def test_concurrent_writers_and_worker_repair_missing_legacy_markers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        ids = ["job_" + format(i, "032x") for i in range(16)]
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(lambda key: self.seed("queued", job_id=key), ids))
+        self.assertCountEqual(self.pending(), ids)
+        for key in ids[::2]:
+            (self.data / ("pending_" + key + ".mark")).unlink()
+        self.assertEqual(self.run_worker("--reconcile").returncode, 0)
+        self.assertCountEqual(self.pending(), ids)
+        self.assertTrue(all((self.data / ("pending_" + key + ".mark")).is_file() for key in ids))
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(lambda key: self.seed("complete", job_id=key), ids[::2]))
+        self.assertCountEqual(self.pending(), ids[1::2])
+
+    def test_interrupted_first_publication_cleans_intent_without_dispatch(self):
+        source = self.helper.read_text()
+        anchor = "if (!rename($temp, $path))"
+        offset = source.index(anchor)
+        self.helper.write_text(source[:offset] + """
+            if ($name === '%s.json') { posix_kill(getmypid(), SIGKILL); }
+        """ % JOB_ID + source[offset:])
+        source = ("require " + self.php_string(str(self.helper)) +
+                  ";(new SlsAnnouncementJobStore())->write(['id'=>'" + JOB_ID + "', 'state'=>'queued']);")
+        result = subprocess.run(["php", "-r", source], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        self.assertFalse((self.data / (JOB_ID + ".json")).exists())
+        self.assertEqual(self.pending(), [JOB_ID])
+        self.assertEqual(self.run_worker("--reconcile").returncode, 0)
+        self.assertEqual(self.pending(), [])
+        self.assertFalse((self.data / ("pending_" + JOB_ID + ".mark")).exists())
+        self.assertFalse((self.data / (JOB_ID + ".json")).exists())
+
+    def test_bad_index_blocks_new_admission_without_overwriting_the_evidence(self):
+        self.seed()
+        index = self.data / "pending-index.json"
+        for ids in ([JOB_ID, JOB_ID], ["broken"], None):
+            contents = json.dumps({"schema": 1, "ids": ids})
+            index.write_text(contents)
+            result = self.php("""
+                try { (new SlsAnnouncementJobStore())->pendingIds(); }
+                catch (RuntimeException $error) { echo 'blocked'; }
+            """)
+            self.assertEqual(result.stdout, "blocked")
+            self.assertEqual(index.read_text(), contents)
+            self.assertEqual(self.read()["state"], "worker_starting")
+
     def test_corrupt_or_orphan_marker_does_not_block_other_reconciliation(self):
         broken_id = "job_" + "b" * 32
         orphan_id = "job_" + "c" * 32

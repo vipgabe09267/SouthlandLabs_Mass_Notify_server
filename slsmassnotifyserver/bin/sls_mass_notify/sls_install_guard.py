@@ -7,14 +7,12 @@ no PBX code, service operation, notification or delivery-state mutation occurs.
 import argparse
 import contextlib
 import ctypes
-import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import pwd
 import re
-import select
 import socket
 import stat
 import signal

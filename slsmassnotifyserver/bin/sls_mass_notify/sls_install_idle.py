@@ -327,10 +327,19 @@ class IdleCheck:
         finally: os.close(root)
 
     def no_pending(self):
-        try: parent = directory(self.data / 'announcement-jobs')
+        jobs = self.data / 'announcement-jobs'
+        index = read_json(jobs / 'pending-index.json', 2 * 1024 * 1024, optional=True)
+        if index is not None:
+            if type(index.get('schema')) is not int or index['schema'] != 1 or not isinstance(index.get('ids'), list):
+                raise IdleError('Announcement queue index is malformed; reconcile it before installation')
+            if index['ids']:
+                raise IdleError('An announcement remains queued or running; allow delivery to finish before installation')
+        # A retained job normally has both a record and a lock. Allow the
+        # full inventory plus sidecars, still under the two-second limit.
+        try: parent = directory(jobs)
         except FileNotFoundError: return
         try:
-            if any(re.fullmatch(r'pending_job_[a-f0-9]{32}\.mark', name) for name in entries(parent)):
+            if any(re.fullmatch(r'pending_job_[a-f0-9]{32}\.mark', name) for name in entries(parent, 65536)):
                 raise IdleError('An announcement remains queued or running; allow delivery to finish before installation')
         finally: os.close(parent)
 

@@ -19,6 +19,21 @@ VM runs. See the [qualification matrix](QUALIFICATION_MATRIX.md).
 
 Run focused suites while developing; run the complete registered set before a candidate release. Register new meaningful behavior tests in `tools/build_tgz.sh` so both CI and release preparation exercise them. A signing step is deliberately absent from CI.
 
+## Rebuild the standalone installer
+
+The checked-in `tools/install_release.sh` is the standalone release script. Edit its shell sections under `tools/installer/`. The builder includes the module’s Apache inventory and resource checks directly from `sls_apache_probe_inventory.py` and `sls_resource_capacity.py`. No source fragments are needed on a PBX.
+
+Review the version and archive digest in `00-options.sh.in` against the candidate package. Keep the published recovery pins intact. Run these commands from the repository root.
+
+```sh
+python3 -I tools/build_installer.py --write
+python3 -I tools/build_installer.py --check
+```
+
+The builder checks shell syntax before replacing the script. The release build rejects a script that differs from these inputs. Review the resulting diff before signing.
+
+## Desktop compatibility
+
 Cross-repository desktop qualification uses a reviewed checkout supplied in
 `SLS_DESKTOP_APP_SOURCE`; set `SLS_DESKTOP_APP_REQUIRED=1` to fail instead of
 skipping when it is absent. The adapter supports the current consolidated

@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import types
-import json
 import re
 import subprocess
 import sys

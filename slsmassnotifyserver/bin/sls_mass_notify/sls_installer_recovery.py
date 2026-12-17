@@ -22,7 +22,6 @@ import signal
 import stat
 import subprocess
 import sys
-import time
 import uuid
 from contextlib import contextmanager
 from functools import wraps

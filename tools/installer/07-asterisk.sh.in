@@ -1,0 +1,1235 @@
+asterisk_cli_output() {
+  local command="$1"
+  local output
+
+  output="$(asterisk -rx "$command" 2>&1)" || return 1
+  strip_asterisk_ansi <<<"$output"
+}
+
+asterisk_setting_value() {
+  local setting_name="$1"
+  local settings
+
+  settings="$(asterisk_cli_output "core show settings")" || return 1
+  printf '%s\n' "$settings" | awk -v wanted="$setting_name" '
+function trim(value) {
+  sub(/^[[:space:]]+/, "", value)
+  sub(/[[:space:]]+$/, "", value)
+  return value
+}
+{
+  separator = index($0, ":")
+  if (separator == 0) {
+    next
+  }
+  key = trim(substr($0, 1, separator - 1))
+  if (!found && tolower(key) == tolower(wanted)) {
+    print trim(substr($0, separator + 1))
+    found = 1
+  }
+}'
+}
+
+asterisk_capability_available() {
+  local capability_type="$1"
+  local capability_name="$2"
+  local capability_info marker
+
+  case "$capability_type" in
+    function)
+      capability_info="$(asterisk_cli_output "core show function $capability_name")" || return 1
+      marker="Info about Function '$capability_name'"
+      ;;
+    application)
+      capability_info="$(asterisk_cli_output "core show application $capability_name")" || return 1
+      marker="Info about Application '$capability_name'"
+      ;;
+    manager)
+      if ! capability_info="$(asterisk -rx "manager show command $capability_name" 2>&1)"; then
+        return 1
+      fi
+      capability_info="$(strip_asterisk_ansi <<<"$capability_info")"
+      # Manager help has no common presentation heading across Asterisk builds.
+      # Its Syntax section identifies the registered action on both 20 and 22.
+      LC_ALL=C awk -v wanted="$capability_name" '
+function trim(value) {
+  sub(/^[[:space:]]+/, "", value)
+  sub(/[[:space:]]+$/, "", value)
+  return value
+}
+{
+  line = trim($0)
+  lower = tolower(line)
+  if (lower ~ /^(no such command|unable to connect to remote asterisk|asterisk is not running|usage:)/) invalid = 1
+  if (lower == "[syntax]") {
+    sections++
+    in_syntax = 1
+    first = 1
+    next
+  }
+  if (line ~ /^\[[^][]+\]$/) { in_syntax = 0; next }
+  if (!in_syntax || line == "") next
+  separator = index(line, ":")
+  key = separator ? tolower(trim(substr(line, 1, separator - 1))) : ""
+  value = separator ? tolower(trim(substr(line, separator + 1))) : ""
+  if (first) {
+    first = 0
+    if (key != "action" || value != tolower(wanted)) invalid = 1
+  }
+  if (key == "action") {
+    actions++
+    if (value != tolower(wanted)) invalid = 1
+  }
+}
+END { exit !(sections == 1 && actions == 1 && !invalid) }
+' <<<"$capability_info"
+      return
+      ;;
+    *)
+      log "Unknown Asterisk capability type: $capability_type"
+      return 1
+      ;;
+  esac
+
+  # Asterisk releases and downstream builds vary the heading capitalization
+  # ("Function" versus "function"). Match the complete quoted capability
+  # heading case-insensitively so a registered provider never falls through to
+  # package repair because of presentation-only CLI differences.
+  LC_ALL=C grep -Fqi -- "$marker" <<<"$capability_info"
+}
+
+asterisk_module_file() {
+  local module_name="$1"
+  local module_directory
+
+  module_directory="$(asterisk_setting_value "Module directory")"
+  if [ -n "$module_directory" ] && [[ "$module_directory" = /* ]]; then
+    printf '%s/%s\n' "${module_directory%/}" "$module_name"
+  fi
+}
+
+refresh_apt_metadata() {
+  if [ "$APT_METADATA_REFRESHED" -eq 1 ]; then
+    return 0
+  fi
+  [ -x /usr/bin/apt-get ] || return 1
+  log "Refreshing Debian package metadata for dependency verification."
+  apt-get update >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return 1
+  APT_METADATA_REFRESHED=1
+}
+
+asterisk_provider_package() {
+  local provider_file="$1"
+  local canonical_provider query record package record_path canonical_record status
+  local -a queries
+
+  command -v dpkg-query >/dev/null 2>&1 || return 1
+  canonical_provider="$(readlink -m -- "$provider_file" 2>/dev/null || true)"
+  [ -n "$canonical_provider" ] || return 1
+  queries=("$provider_file")
+  if [ "$canonical_provider" != "$provider_file" ]; then
+    queries+=("$canonical_provider")
+  fi
+  queries+=("*/asterisk/modules/$(basename "$provider_file")")
+
+  for query in "${queries[@]}"; do
+    while IFS= read -r record; do
+      [[ "$record" == *": "* ]] || continue
+      package="${record%%: *}"
+      record_path="${record#*: }"
+      [[ "$package" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9-]*)?$ ]] || continue
+      canonical_record="$(readlink -m -- "$record_path" 2>/dev/null || true)"
+      [ "$canonical_record" = "$canonical_provider" ] || continue
+      status="$(dpkg-query -W -f='${db:Status-Abbrev}' "$package" 2>/dev/null || true)"
+      [[ "$status" == 'ii ' || "$status" == 'hi ' ]] || continue
+      printf '%s\n' "$package"
+      return 0
+    done < <(dpkg-query -S "$query" 2>/dev/null || true)
+  done
+  return 1
+}
+
+verify_asterisk_packaged_binary() {
+  local provider_package="$1" provider_version="$2"
+  local binary_package binary_version checksums
+  binary_package="$(asterisk_provider_package /usr/sbin/asterisk)" || {
+    log 'The active Asterisk binary has no installed package authority; provider-package repair is deferred.'
+    return 1
+  }
+  binary_version="$(dpkg-query -W -f='${Version}' "$binary_package" 2>/dev/null)" || return 1
+  [ "$binary_version" = "$provider_version" ] || {
+    log "Asterisk binary package $binary_package and provider package $provider_package have different installed versions; repair is deferred."
+    return 1
+  }
+  checksums="$(dpkg-query --control-path "$binary_package" md5sums 2>/dev/null)" || {
+    log 'The installed Asterisk binary has no package checksum evidence; provider-package repair is deferred.'
+    return 1
+  }
+  if ! /usr/bin/timeout 15 /usr/bin/python3 -I - /usr/sbin/asterisk "$checksums" /proc <<'PYPACKAGEDASTERISK'
+import errno, getopt, hashlib, os, pathlib, re, stat, sys
+binary, metadata, processes = map(pathlib.Path, sys.argv[1:])
+def cli_client(command):
+    argv = command.rstrip(b'\0').split(b'\0')
+    if argv and b'rasterisk' in argv[0]: return True
+    try:
+        options, _ = getopt.gnu_getopt([os.fsdecode(arg) for arg in argv[1:]],
+            'BC:cde:FfG:ghIiL:M:mnpqRrs:TtU:VvWXx:', ['version', 'help'])
+    except getopt.GetoptError:
+        return False  # Unknown arguments must never exempt a possible daemon.
+    return any(option in ('-r', '-R', '-x', '-V', '-h', '--version', '--help') for option, _ in options)
+def identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def protected_file(path, limit):
+    if not path.is_absolute(): raise ValueError('nonabsolute package evidence')
+    for parent in reversed(path.parents):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError('unprotected package evidence parent')
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_mode & 0o022
+                or before.st_nlink != 1 or not 1 <= before.st_size <= limit):
+            raise ValueError('unsafe or oversized package evidence')
+        body = stream.read(limit + 1)
+        if (len(body) != before.st_size or identity(before) != identity(os.fstat(stream.fileno()))
+                or identity(before) != identity(path.lstat())):
+            raise ValueError('package evidence changed while reading')
+        return body
+try:
+    contents = protected_file(binary, 67108864)
+    sums = protected_file(metadata, 16777216).decode('utf-8')
+    expected = []
+    for line in sums.splitlines():
+        item = re.fullmatch(r'([a-fA-F0-9]{32})[ \t]+(.+)', line)
+        if item and item[2] == str(binary).lstrip('/'):
+            expected.append(item[1].lower())
+    if len(expected) != 1 or hashlib.md5(contents, usedforsecurity=False).hexdigest() != expected[0]:
+        raise ValueError('binary differs from its installed package checksum')
+    digest = hashlib.sha256(contents).digest()
+    candidates = list(processes.iterdir())
+    if len(candidates) > 65536: raise ValueError('process evidence exceeds its bound')
+    daemons = 0
+    for process in candidates:
+        if not re.fullmatch(r'[1-9][0-9]{0,9}', process.name): continue
+        try:
+            image = os.readlink(process / 'exe')
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.ESRCH): continue
+            raise
+        if pathlib.Path(image.removesuffix(' (deleted)')).name != 'asterisk': continue
+        try:
+            with (process / 'cmdline').open('rb') as stream: command = stream.read(65537)
+        except FileNotFoundError: continue
+        if len(command) > 65536: raise ValueError('oversized Asterisk process arguments')
+        if cli_client(command):
+            continue  # Remote CLI clients do not establish daemon provenance.
+        if image != str(binary): raise ValueError('running Asterisk uses a different or deleted binary image')
+        with (process / 'exe').open('rb') as stream:
+            before = os.fstat(stream.fileno())
+            running = stream.read(67108865)
+            if (not 1 <= len(running) <= 67108864 or identity(before) != identity(os.fstat(stream.fileno()))
+                    or hashlib.sha256(running).digest() != digest):
+                raise ValueError('running Asterisk differs from its packaged binary')
+        daemons += 1
+    if daemons != 1: raise ValueError('one matching running Asterisk daemon could not be established')
+except (OSError, ValueError, UnicodeError) as error:
+    print('Cannot verify the packaged Asterisk binary and running image: ' + str(error)
+          + '. Provider-package repair is deferred; no Asterisk packages were changed.', file=sys.stderr)
+    raise SystemExit(1)
+PYPACKAGEDASTERISK
+  then
+    return 1
+  fi
+  verify_asterisk_module_peers "$provider_package" "$provider_version" "${3:-}"
+}
+
+verify_asterisk_module_peers() {
+  local provider_package="$1" provider_version="$2" provider_module="$3" module_directory
+  [[ "$provider_module" =~ ^[a-zA-Z0-9_]+\.so$ ]] || return 1
+  module_directory="$(asterisk_setting_value 'Module directory')" || return 1
+  [[ "$module_directory" = /* ]] || return 1
+  /usr/bin/timeout 15 /usr/bin/python3 -I - "$module_directory" "$provider_package" "$provider_version" "$provider_module" /proc /usr/sbin/asterisk <<'PYASTERISKMODULESET'
+import errno, getopt, hashlib, os, pathlib, pwd, re, stat, subprocess, sys
+module_path, package, version, targeted, process_path, binary_path = sys.argv[1:]
+modules = pathlib.Path(module_path)
+processes, binary = pathlib.Path(process_path), pathlib.Path(binary_path)
+def cli_client(command):
+    argv = command.rstrip(b'\0').split(b'\0')
+    if argv and b'rasterisk' in argv[0]: return True
+    try:
+        options, _ = getopt.gnu_getopt([os.fsdecode(arg) for arg in argv[1:]],
+            'BC:cde:FfG:ghIiL:M:mnpqRrs:TtU:VvWXx:', ['version', 'help'])
+    except getopt.GetoptError:
+        return False
+    return any(option in ('-r', '-R', '-x', '-V', '-h', '--version', '--help') for option, _ in options)
+def file_identity(info):
+    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+def native_daemon_binding(process):
+    try:
+        with (process/'stat').open('r') as stream: raw=stream.read(8193)
+        if len(raw)>8192:return None
+        fields=raw.rsplit(')',1)[1].split()
+        with (process/'status').open('r') as stream: raw=stream.read(65537)
+        if len(raw)>65536:return None
+        values=dict(row.split(':',1) for row in raw.splitlines() if ':' in row)
+        uids=tuple(map(int,values['Uid'].split()));gids=tuple(map(int,values['Gid'].split()))
+        if (fields[0] in ('Z','X') or int(fields[19])<=0 or uids!=(runtime.pw_uid,)*4
+                or gids!=(runtime.pw_gid,)*4 or os.readlink(process/'exe')!=str(binary)):return None
+        return (int(process.name),int(fields[19]),uids,gids)
+    except (OSError,ValueError,KeyError,IndexError):return None
+def private_authority(path, maximum, native_peer=False):
+    for parent in reversed(path.parents):
+        info=parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ValueError('unprotected module/package authority parent')
+    descriptor=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+    with os.fdopen(descriptor,'rb') as stream:
+        before=os.fstat(stream.fileno())
+        identity=lambda x:(x.st_dev,x.st_ino,x.st_mode,x.st_uid,x.st_gid,x.st_nlink,x.st_size,x.st_mtime_ns,x.st_ctime_ns)
+        owner_ok=before.st_uid==0 or (native_peer and before.st_uid==runtime.pw_uid and before.st_gid==runtime.pw_gid)
+        if not stat.S_ISREG(before.st_mode) or not owner_ok or before.st_mode&0o022 or before.st_nlink!=1 or not 0<before.st_size<=maximum:
+            raise ValueError('unsafe module/package authority: '+repr(str(path)))
+        body=stream.read(maximum+1)
+        if len(body)!=before.st_size or identity(before)!=identity(os.fstat(stream.fileno())) or identity(before)!=identity(path.lstat()):
+            raise ValueError('module/package authority changed during inspection')
+        return body,before
+def query(*args):
+    result=subprocess.run(['/usr/bin/dpkg-query',*args],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=3)
+    if len(result.stdout)>4194304: raise ValueError('package query exceeds its output bound')
+    return result
+def module_name(path):
+    return path.parent.resolve(strict=False)/path.name
+try:
+    try:runtime=pwd.getpwnam('asterisk')
+    except KeyError:raise ValueError('canonical Asterisk runtime account is unavailable') from None
+    if runtime.pw_uid<=0 or runtime.pw_gid<=0:raise ValueError('canonical Asterisk runtime account must be nonroot')
+    modules=modules.resolve(strict=True)
+    for parent in (modules,*modules.parents):
+        info=parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_mode&0o022:
+            raise ValueError('active module directory is not root-protected')
+    owners={}
+    for pattern in dict.fromkeys((str(pathlib.Path(module_path)/'*.so'),str(modules/'*.so'),'*/asterisk/modules/*.so')):
+        result=query('-S',pattern)
+        if result.returncode==1: continue
+        if result.returncode!=0: raise ValueError('module package ownership query failed')
+        for row in result.stdout.splitlines():
+            if ': ' not in row: continue
+            owner,filename=row.split(': ',1)
+            if not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*(?::[a-z0-9][a-z0-9-]*)?',owner):
+                raise ValueError('ambiguous module package authority')
+            path=pathlib.Path(filename)
+            if not path.is_absolute() or path.suffix!='.so': continue
+            path=module_name(path)
+            if path.parent!=modules: continue
+            owners.setdefault(path,set()).add(owner)
+            if len(owners)>10000: raise ValueError('module inventory exceeds its bound')
+    target=modules/targeted
+    if target not in owners or len(owners[target])!=1 or next(iter(owners[target])).split(':',1)[0]!=package.split(':',1)[0]:
+        raise ValueError('targeted provider lacks exact installed package authority')
+    authorities={};verified={};native_verified={}
+    def authority(owner):
+        if owner in authorities:return authorities[owner]
+        if len(authorities)>=128:raise ValueError('package authority count exceeds its bound')
+        status=query('-W','-f=${db:Status-Abbrev}\t${Version}',owner)
+        installed,separator,actual_version=status.stdout.strip().partition('\t')
+        if status.returncode!=0 or installed not in ('ii ', 'hi ') or not separator or not actual_version:
+            raise ValueError('module package is not installed with version authority: '+owner)
+        # Only the provider being loaded/repaired must share the proven binary
+        # release. Already mapped add-ons have independent package versions
+        # (for example FreePBX Flite/DPMA); their own package checksums and
+        # mapped inode below establish that no existing peer is being changed.
+        # Asterisk itself checks module build options, not package releases:
+        # asterisk/22.11.0/main/loader.c, inspect_module().
+        if owner.split(':',1)[0]==package.split(':',1)[0] and actual_version!=version:
+            raise ValueError('module package is not installed at the running build version')
+        record=query('--control-path',owner,'md5sums')
+        if record.returncode!=0:raise ValueError('module package checksum authority unavailable')
+        path=pathlib.Path(record.stdout.strip())
+        if not path.is_absolute():raise ValueError('module checksum authority path is invalid')
+        raw,_=private_authority(path,16777216);expected={}
+        for row in raw.decode('utf-8').splitlines():
+            match=re.fullmatch(r'([a-fA-F0-9]{32})[ \t]+(.+)',row)
+            if not match:raise ValueError('malformed package checksum authority')
+            item=module_name(pathlib.Path('/')/match[2])
+            if item.parent!=modules or item.suffix!='.so':continue
+            if item in expected:raise ValueError('ambiguous package module checksum')
+            expected[item]=match[1].lower()
+        authorities[owner]=expected
+        return expected
+    def verify(path, mapped=False, binding=None):
+        if path in verified:
+            if path in native_verified:
+                info,context=native_verified[path]
+                if not mapped or binding!=context or file_identity(path.lstat())!=file_identity(info):
+                    raise ValueError('native mapped peer changed: '+repr(str(path)))
+            return verified[path]
+        owner=owners.get(path,set())
+        if len(owner)!=1:raise ValueError('loaded module has no unique installed package authority')
+        owner=next(iter(owner))
+        expected=authority(owner).get(path)
+        if expected is None:raise ValueError('module lacks a package checksum')
+        # Existing independently packaged addons run in this native UID domain.
+        # This role never admits a new target/core provider or package metadata.
+        native_peer=mapped and binding is not None and path!=target and owner.split(':',1)[0]!=package.split(':',1)[0]
+        try:body,info=private_authority(path,67108864,native_peer=native_peer)
+        except FileNotFoundError:
+            if path==target:return None
+            raise ValueError('another module in the repair package is missing') from None
+        if hashlib.md5(body,usedforsecurity=False).hexdigest()!=expected:
+            raise ValueError('custom or changed module peer differs from its installed package')
+        verified[path]=info
+        if info.st_uid!=0:native_verified[path]=(info,binding)
+        return info
+    for path,owner in owners.items():
+        if any(item.split(':',1)[0]==package.split(':',1)[0] for item in owner):verify(path)
+    candidates=list(processes.iterdir())
+    if len(candidates)>65536:raise ValueError('process inventory exceeds its bound')
+    daemons=0
+    for process in candidates:
+        if not re.fullmatch(r'[1-9][0-9]{0,9}',process.name):continue
+        try:image=os.readlink(process/'exe')
+        except OSError as error:
+            if error.errno in (errno.ENOENT,errno.ESRCH):continue
+            raise
+        if image!=str(binary):continue
+        with (process/'cmdline').open('rb') as stream:command=stream.read(65537)
+        if len(command)>65536:raise ValueError('oversized Asterisk process arguments')
+        if cli_client(command):continue
+        daemons+=1
+        binding=native_daemon_binding(process)
+        descriptor=os.open(process/'maps',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        with os.fdopen(descriptor,'rb') as stream:raw=stream.read(16777217)
+        if len(raw)>16777216:raise ValueError('mapped module inventory exceeds its bound')
+        for row in raw.decode('utf-8').splitlines():
+            fields=row.split(None,5)
+            if len(fields)!=6 or not fields[5].startswith('/'):continue
+            deleted=fields[5].endswith(' (deleted)')
+            path=pathlib.Path(fields[5].removesuffix(' (deleted)'))
+            if path.suffix!='.so':continue
+            path=module_name(path)
+            if path.parent!=modules and not re.match(r'^(?:res|chan|app|func|codec|format|pbx|bridge|cel|cdr)_',path.name):continue
+            if deleted or path.parent!=modules:raise ValueError('loaded custom/deleted module has unverified build authority')
+            info=verify(path,mapped=True,binding=binding)
+            device=fields[3].split(':')
+            if info is None or len(device)!=2 or (os.major(info.st_dev),os.minor(info.st_dev),info.st_ino)!=(int(device[0],16),int(device[1],16),int(fields[4])):
+                raise ValueError('loaded module image differs from the installed package inode')
+        if any(context==binding for _,context in native_verified.values()) and native_daemon_binding(process)!=binding:
+            raise ValueError('native mapped peer daemon changed during inspection')
+    if daemons!=1:raise ValueError('one matching Asterisk daemon could not establish module authority')
+    for path,(info,_) in native_verified.items():
+        if file_identity(path.lstat())!=file_identity(info):
+            raise ValueError('native mapped peer changed: '+repr(str(path)))
+except (OSError,ValueError,UnicodeError,subprocess.SubprocessError) as error:
+    print('Cannot qualify the packaged Asterisk module peer set: '+str(error)+'. No provider was loaded or package changed.',file=sys.stderr)
+    raise SystemExit(1)
+PYASTERISKMODULESET
+}
+
+wait_for_asterisk_cli() {
+  local attempt=1
+  while [ "$attempt" -le 30 ]; do
+    if asterisk -rx "core show version" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+      return 0
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+repair_asterisk_provider_package() {
+  local provider_module="$1"
+  local provider_file package package_version package_spec utility
+  local active_channels service_owner=unmanaged
+
+  [ "$REPAIR_ASTERISK_PACKAGES" -eq 1 ] || {
+    log "This module installer leaves Asterisk packages unchanged by default. Restore the matching provider with the PBX's normal maintenance procedure."
+    log 'An administrator may explicitly request verified packaged-Asterisk repair with SLS_MASS_NOTIFY_REPAIR_ASTERISK_PACKAGES=1; custom builds require their matching build artifacts.'
+    return 1
+  }
+  for utility in /usr/bin/apt-get dpkg-query readlink; do
+    command -v "$utility" >/dev/null 2>&1 || {
+      log "Automatic Asterisk provider-package repair requires $utility, but it is unavailable."
+      return 1
+    }
+  done
+  if ! asterisk -rx "core show version" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+    log "Asterisk is not reachable; refusing to start or alter its packages automatically."
+    return 1
+  fi
+  if ! active_channels="$(asterisk -rx "core show channels count" 2>/dev/null \
+    | awk '!found && $2 == "active" && $3 == "channels" {print $1; found=1}')" \
+    || ! [[ "$active_channels" =~ ^[0-9]+$ ]]; then
+    log "Unable to verify that Asterisk has no active channels; automatic package repair was deferred."
+    return 1
+  fi
+  if [ "$active_channels" -gt 0 ]; then
+    log "Automatic Asterisk package repair was deferred because $active_channels channel(s) are active."
+    log "Rerun the installer after active calls have completed."
+    return 1
+  fi
+  provider_file="$(asterisk_module_file "$provider_module")"
+  [ -n "$provider_file" ] || {
+    log "Unable to determine the active Asterisk module directory for $provider_module."
+    return 1
+  }
+  package="$(asterisk_provider_package "$provider_file" || true)"
+  [ -n "$package" ] || {
+    log "No installed Debian package owns $provider_file; this appears to be a custom or incomplete Asterisk build."
+    log "The installer will not mix a packaged module into an unowned Asterisk build because that can corrupt the PBX ABI."
+    return 1
+  }
+  package_version="$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null || true)"
+  [ -n "$package_version" ] || {
+    log "Unable to determine the installed version of the Asterisk provider package $package."
+    return 1
+  }
+  package_spec="${package}=${package_version}"
+  verify_asterisk_packaged_binary "$package" "$package_version" "$provider_module" || return 1
+  if [[ "$ASTERISK_PACKAGE_REPAIR_ATTEMPTS" == *"|${package_spec}|"* ]]; then
+    log "The exact Asterisk package $package_spec was already repaired during this installer run."
+    return 1
+  fi
+  ASTERISK_PACKAGE_REPAIR_ATTEMPTS="${ASTERISK_PACKAGE_REPAIR_ATTEMPTS}|${package_spec}|"
+
+  refresh_apt_metadata || {
+    log "Unable to refresh Debian package metadata needed to repair $provider_module. See $LOG_FILE."
+    return 1
+  }
+
+  # Repository refresh can take time on a deployed PBX. Do not rely on the
+  # earlier idle observation when the package operation is about to begin.
+  if ! active_channels="$(asterisk -rx "core show channels count" 2>/dev/null \
+    | awk '!found && $2 == "active" && $3 == "channels" {print $1; found=1}')" \
+    || ! [[ "$active_channels" =~ ^[0-9]+$ ]] || [ "$active_channels" -ne 0 ]; then
+    log 'Asterisk is no longer verifiably idle after repository refresh; provider package repair was deferred.'
+    return 1
+  fi
+  if systemctl is-active --quiet freepbx.service; then
+    service_owner=freepbx
+  elif systemctl is-active --quiet asterisk.service; then
+    service_owner=asterisk
+  fi
+  if [ "$service_owner" = unmanaged ]; then
+    log 'Asterisk has no recognized active service manager; automatic provider package repair was deferred before changing packages.'
+    log "Restore the missing provider from the exact installed package using the normal PBX maintenance procedure, then rerun the installer. Required package: $package_spec."
+    return 1
+  fi
+  # Repository refresh may overlap another administrator's Asterisk update.
+  # Recheck the binary image immediately before the opt-in package mutation.
+  verify_asterisk_packaged_binary "$package" "$package_version" "$provider_module" || return 1
+
+  log "Repairing $provider_module from the exact installed Asterisk package $package_spec."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall --no-install-recommends --no-remove \
+    "$package_spec" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+      log "Exact-version Asterisk package repair failed for $package_spec. See $LOG_FILE."
+      log "Restore that exact package version or its matching repository before rerunning the installer."
+      return 1
+    }
+  [ -f "$provider_file" ] || {
+    log "Package repair completed, but $provider_file is still missing."
+    return 1
+  }
+  if ! wait_for_asterisk_cli; then
+    if [ "$service_owner" != asterisk ] || systemctl is-active --quiet freepbx.service; then
+      log "Asterisk did not recover under its previous $service_owner service manager after package repair."
+      log 'Restore Asterisk with the normal PBX service manager, then retry authenticated installer recovery. The installer will not start a different Asterisk service or run FreePBX module hooks as root.'
+      return 1
+    fi
+    log 'Asterisk stopped during package repair; restoring the previously active asterisk.service.'
+    systemctl start asterisk.service >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+      log "FreePBX could not start Asterisk after package repair. See $LOG_FILE."
+      return 1
+    }
+    wait_for_asterisk_cli || {
+      log "Asterisk did not return after the exact-version package repair. See $LOG_FILE."
+      return 1
+    }
+  fi
+  return 0
+}
+
+asterisk_module_loaded() {
+  local module_name="$1"
+  local module_info line normalized_module_name field_count
+  local -a fields
+  module_info="$(asterisk_cli_output "module show like $module_name")" || return 1
+  normalized_module_name="${module_name,,}"
+  while IFS= read -r line; do
+    read -r -a fields <<<"$line"
+    field_count="${#fields[@]}"
+    if [ "$field_count" -ge 3 ] \
+      && [ "${fields[0],,}" = "$normalized_module_name" ] \
+      && [ "${fields[field_count - 2],,}" = "running" ] \
+      && { [ "$field_count" -lt 4 ] || [ "${fields[field_count - 3],,}" != "not" ]; }; then
+      return 0
+    fi
+  done <<<"$module_info"
+  return 1
+}
+
+require_asterisk_capability() {
+  local capability_type="$1"
+  local capability_name="$2"
+
+  if asterisk_capability_available "$capability_type" "$capability_name"; then
+    return 0
+  fi
+  log "Required built-in Asterisk $capability_type is unavailable: $capability_name. The installer cannot safely repair a built-in capability."
+  return 1
+}
+
+verify_asterisk_provider_admission() {
+  local module_name="$1" provider_file package package_version
+  asterisk_module_starts_persistently "$module_name" || {
+    log "The active Asterisk startup configuration does not permit $module_name; no load or package change was attempted."
+    return 1
+  }
+  provider_file="$(asterisk_module_file "$module_name")" || return 1
+  [ -n "$provider_file" ] || return 1
+  package="$(asterisk_provider_package "$provider_file")" || {
+    log "The unavailable provider $module_name has no matching installed package authority. Load or restore it through this PBX's own Asterisk build before retrying; existing custom capabilities are preserved."
+    return 1
+  }
+  package_version="$(dpkg-query -W -f='${Version}' "$package" 2>/dev/null)" || return 1
+  verify_asterisk_packaged_binary "$package" "$package_version" "$module_name" || return 1
+  if [ ! -f "$provider_file" ]; then
+    if [ "${ASTERISK_READ_ONLY_ADMISSION:-0}" -eq 1 ]; then
+      if [ "$REPAIR_ASTERISK_PACKAGES" != 1 ]; then
+        log "The exact packaged provider $module_name is missing. Restore it using this PBX's maintenance procedure, or explicitly opt in to exact package repair before retrying; no package changes were attempted."
+        return 1
+      fi
+      log "The missing exact packaged provider $module_name requires the separately approved repair phase; repository availability and successful repair remain unverified."
+      return 0
+    fi
+    repair_asterisk_provider_package "$module_name" || return 1
+    [ -f "$provider_file" ] || return 1
+    verify_asterisk_packaged_binary "$package" "$package_version" "$module_name" || return 1
+  fi
+}
+
+ensure_asterisk_module_loaded() {
+  local module_name="$1"
+
+  if asterisk_module_loaded "$module_name"; then
+    return 0
+  fi
+  verify_asterisk_provider_admission "$module_name" || return 1
+  if [ "${ASTERISK_READ_ONLY_ADMISSION:-0}" -eq 1 ]; then
+    log "The packaged Asterisk provider $module_name passed read-only admission; loading is deferred until after approval."
+    return 0
+  fi
+  log "Loading required Asterisk module $module_name."
+  asterisk -rx "module load $module_name" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || true
+  asterisk_module_loaded "$module_name" || {
+    log "Required Asterisk module is unavailable after adaptive repair: $module_name. See $LOG_FILE."
+    return 1
+  }
+}
+
+ensure_asterisk_capability() {
+  local capability_type="$1"
+  local capability_name="$2"
+  local provider_module="$3"
+  local provider_file
+
+  if asterisk_capability_available "$capability_type" "$capability_name"; then
+    return 0
+  fi
+  if [ "${ASTERISK_VERIFY_ONLY:-0}" -eq 1 ]; then
+    log "Required Asterisk $capability_type $capability_name is unavailable after activation."
+    return 1
+  fi
+
+  verify_asterisk_provider_admission "$provider_module" || return 1
+  if [ "${ASTERISK_READ_ONLY_ADMISSION:-0}" -eq 1 ]; then
+    log "Asterisk $capability_type $capability_name requires $provider_module; its approved load is deferred until after read-only admission."
+    return 0
+  fi
+  log "Asterisk $capability_type $capability_name is not registered; loading $provider_module."
+  asterisk -rx "module load $provider_module" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || true
+  if ! asterisk_capability_available "$capability_type" "$capability_name"; then
+    provider_file="$(asterisk_module_file "$provider_module")"
+    if [ -n "$provider_file" ] && [ ! -f "$provider_file" ]; then
+      log "Asterisk $capability_type $capability_name requires $provider_module, but the active Asterisk build does not include $provider_file."
+      log "Install the matching Asterisk core/module package for this PBX, then rerun the installer."
+    else
+      log "Asterisk could not register $capability_type $capability_name from $provider_module. See $LOG_FILE."
+    fi
+    return 1
+  fi
+
+}
+
+ensure_required_asterisk_capabilities() {
+  ensure_asterisk_capability function PJSIP_HEADER res_pjsip_header_funcs.so || return 1
+  ensure_asterisk_capability function PJSIP_CONTACT func_pjsip_contact.so || return 1
+  ensure_asterisk_capability function PJSIP_AOR func_pjsip_aor.so || return 1
+  ensure_asterisk_capability function PJSIP_DIAL_CONTACTS chan_pjsip.so || return 1
+  ensure_asterisk_capability function TOLOWER func_strings.so || return 1
+  ensure_asterisk_capability function CUT func_cut.so || return 1
+  ensure_asterisk_capability function FILTER func_strings.so || return 1
+  ensure_asterisk_capability function CHANNEL func_channel.so || return 1
+  ensure_asterisk_capability function IF func_logic.so || return 1
+  ensure_asterisk_capability function DB func_db.so || return 1
+  ensure_asterisk_capability function CALLERID func_callerid.so || return 1
+  ensure_asterisk_capability function TIMEOUT func_timeout.so || return 1
+  ensure_asterisk_capability function MUTEAUDIO res_mutestream.so || return 1
+  ensure_asterisk_capability function CONFBRIDGE app_confbridge.so || return 1
+  ensure_asterisk_capability manager MuteAudio res_mutestream.so || return 1
+  ensure_asterisk_capability manager PlayDTMF app_senddtmf.so || return 1
+  require_asterisk_capability manager Setvar || return 1
+  require_asterisk_capability manager Getvar || return 1
+  ensure_asterisk_capability application ConfBridge app_confbridge.so || return 1
+  ensure_asterisk_capability application Page app_page.so || return 1
+  ensure_asterisk_capability application AGI res_agi.so || return 1
+  ensure_asterisk_capability application Playback app_playback.so || return 1
+  ensure_asterisk_capability application PlayTones app_playtones.so || return 1
+  ensure_asterisk_capability application StopPlayTones app_playtones.so || return 1
+  ensure_asterisk_capability application Read app_read.so || return 1
+  ensure_asterisk_capability application ExecIf app_exec.so || return 1
+  ensure_asterisk_capability application Gosub app_stack.so || return 1
+  ensure_asterisk_capability application Return app_stack.so || return 1
+  ensure_asterisk_capability application Log app_verbose.so || return 1
+  ensure_asterisk_capability application Verbose app_verbose.so || return 1
+  require_asterisk_capability application Wait || return 1
+}
+
+asterisk_module_starts_persistently() {
+  local module_name="$1"
+  local modules_config="${2:-}" configuration_directory
+  local -a interpreter=(/usr/bin/python3 -I)
+  if [ -z "$modules_config" ]; then
+    configuration_directory="$(asterisk_setting_value 'Configuration directory')" || return 1
+    [[ "$configuration_directory" = /* ]] || {
+      log 'The active Asterisk configuration directory is unavailable; no module loading was attempted.'
+      return 1
+    }
+    modules_config="${configuration_directory%/}/modules.conf"
+  fi
+  [ -r "$modules_config" ] || return 1
+  # Qualify exactly the access the supported daemon account will have after
+  # restart. Root readability cannot establish daemon configuration access.
+  if [ "$EUID" -eq 0 ]; then interpreter=(sls_as_asterisk /usr/bin/python3 -I); fi
+  "${interpreter[@]}" - "$module_name" "$modules_config" <<'PYASTERISKSTART'
+import glob
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+wanted = sys.argv[1].lower().removesuffix('.so')
+base = Path(sys.argv[2]).absolute().parent
+categories = []
+current = None
+opened_files = 0
+read_bytes = 0
+row_count = 0
+expanded_rows = 0
+stack = []
+inspected = {}
+
+def file_identity(info):
+    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,
+            info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+def read_file(path):
+    global current, opened_files, read_bytes, row_count, expanded_rows
+    if len(stack) >= 10 or path in stack:
+        raise ValueError('include cycle or depth limit')
+    opened_files += 1
+    if opened_files > 128:
+        raise ValueError('include file limit')
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1048576:
+            raise ValueError('nonregular or oversized configuration')
+        with os.fdopen(fd, 'rb') as stream:
+            fd = -1
+            raw = stream.read(1048577)
+            after = os.fstat(stream.fileno())
+        named = path.lstat()
+        if (len(raw) != info.st_size or file_identity(info) != file_identity(after)
+                or file_identity(after) != file_identity(named)
+                or path in inspected and inspected[path] != file_identity(named)):
+            raise ValueError('configuration changed during inspection')
+        inspected[path] = file_identity(named)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    read_bytes += len(raw)
+    if read_bytes > 2097152:
+        raise ValueError('aggregate configuration limit')
+    text = raw.decode('utf-8')
+    stack.append(path)
+    comment_depth = 0
+    try:
+        for source in text.splitlines():
+            if len(source) > 4096:
+                raise ValueError('configuration line limit')
+            line = ''
+            index = 0
+            while index < len(source):
+                if source.startswith(';--', index):
+                    comment_depth += 1
+                    if comment_depth > 128:
+                        raise ValueError('nested comment limit')
+                    index += 3
+                elif comment_depth and source.startswith('--;', index):
+                    comment_depth -= 1
+                    index += 3
+                elif comment_depth:
+                    index += 1
+                elif source[index] == ';' and (index == 0 or source[index-1] != '\\'):
+                    break
+                else:
+                    line += source[index]
+                    index += 1
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith('#'):
+                directive = re.fullmatch(r'#(include|tryinclude)\s+(.+)', line, re.I)
+                if not directive:
+                    raise ValueError('unsupported directive; #exec is never executed by this check')
+                name = directive[2].strip()
+                if name[0] in ('"', '<'):
+                    end = '"' if name[0] == '"' else '>'
+                    if not name.endswith(end):
+                        raise ValueError('malformed include')
+                    name = name[1:-1]
+                target = Path(name)
+                if not target.is_absolute():
+                    target = base / target
+                matches = []
+                for match in glob.iglob(str(target)):
+                    matches.append(match)
+                    if len(matches) > 128:
+                        raise ValueError('include match limit')
+                matches.sort()
+                if not matches and directive[1].lower() == 'include':
+                    raise ValueError('required include is missing')
+                for match in matches:
+                    read_file(Path(match).absolute())
+                continue
+            if line.startswith('['):
+                section = re.fullmatch(r'\[([^]\x00-\x1f]{1,79})\]\s*(?:\(([^()]*)\))?', line)
+                if not section:
+                    raise ValueError('unsupported category syntax')
+                name = section[1].lower()
+                modifiers = [part.strip().lower() for part in (section[2] or '').split(',') if part.strip()]
+                if '+' in modifiers:
+                    if modifiers != ['+']:
+                        raise ValueError('unsupported category append')
+                    current = next((cat for cat in categories if cat['name'] == name and not cat['ignored']), None)
+                    if current is None:
+                        raise ValueError('appended category is missing')
+                else:
+                    current = {'name': name, 'ignored': '!' in modifiers, 'rows': []}
+                    for template in modifiers:
+                        if template == '!':
+                            continue
+                        inherited = next((cat for cat in categories if cat['name'] == template), None)
+                        if inherited is None:
+                            raise ValueError('inherited category is missing')
+                        expanded_rows += len(inherited['rows'])
+                        if expanded_rows > 100000:
+                            raise ValueError('inherited setting limit')
+                        current['rows'].extend(inherited['rows'])
+                    categories.append(current)
+                    if len(categories) > 4096:
+                        raise ValueError('category limit')
+                continue
+            entry = re.fullmatch(r'([^=+]+?)\s*=>(.*)|([^=+]+?)\s*=(.*)', line)
+            if entry is None or current is None:
+                raise ValueError('unsupported setting or missing category')
+            key, value = (entry[1], entry[2]) if entry[1] else (entry[3], entry[4])
+            current['rows'].append((key.strip().lower(), value.strip().lower()))
+            row_count += 1
+            if row_count > 100000:
+                raise ValueError('setting limit')
+        if comment_depth:
+            raise ValueError('unterminated block comment')
+    finally:
+        stack.pop()
+
+try:
+    read_file(Path(sys.argv[2]).absolute())
+    if any(file_identity(path.lstat()) != expected for path,expected in inspected.items()):
+        raise ValueError('configuration changed during inspection')
+    # ast_variable_browse resolves the first non-template category and
+    # ast_variable_retrieve resolves its first matching variable. Independent
+    # duplicate categories and later autoload values do not override them.
+    category = next((cat for cat in categories if cat['name'] == 'modules' and not cat['ignored']), None)
+    modules = category['rows'] if category is not None else []
+    allowed = {'autoload','load','require','preload','preload-require','noload'}
+    if any(key not in allowed for key,value in modules):
+        raise ValueError('unknown effective module loader option')
+    required = {value.removesuffix('.so') for key,value in modules if key in ('require','preload-require')}
+    denied = {value.removesuffix('.so') for key,value in modules if key == 'noload'}
+    if required & denied:
+        raise ValueError('a required module is also explicitly noloaded')
+    autoload = next((value for key, value in modules if key == 'autoload'), 'no') in ('yes', 'true', 'y', 't', '1', 'on')
+    blocked = any(key == 'noload' and value.removesuffix('.so') == wanted for key, value in modules)
+    explicit = any(key in ('load', 'preload', 'require', 'preload-require') and value.removesuffix('.so') == wanted for key, value in modules)
+    sys.exit(1 if blocked or not (autoload or explicit) else 0)
+except (OSError, ValueError, UnicodeError) as error:
+    print('Asterisk startup configuration could not be qualified: ' + str(error)[:200] + '. Review modules.conf and its includes; no configuration was changed.', file=sys.stderr)
+    sys.exit(2)
+PYASTERISKSTART
+}
+
+verify_asterisk_module_startup_persistence() {
+  local module_name configuration_directory modules_config
+  configuration_directory="$(asterisk_setting_value 'Configuration directory')" || return 1
+  [[ "$configuration_directory" = /* ]] || {
+    log 'The active Asterisk configuration directory is unavailable; startup persistence cannot be established.'
+    return 1
+  }
+  modules_config="${configuration_directory%/}/modules.conf"
+  for module_name in \
+    res_pjsip.so res_pjsip_session.so chan_pjsip.so res_pjsip_notify.so \
+    pbx_spool.so format_wav.so res_pjsip_header_funcs.so \
+    func_pjsip_contact.so func_pjsip_aor.so func_strings.so func_cut.so func_channel.so \
+    func_logic.so func_db.so func_callerid.so app_exec.so \
+    app_page.so app_confbridge.so app_stack.so app_verbose.so \
+    res_agi.so app_read.so app_playback.so func_timeout.so \
+    res_mutestream.so app_senddtmf.so app_playtones.so; do
+    asterisk_module_starts_persistently "$module_name" "$modules_config" || {
+      log "Required Asterisk module is available now but is blocked after restart by $modules_config: $module_name"
+      log "Enable Asterisk module autoloading or explicitly load that module through the PBX-managed module configuration, then rerun the installer."
+      return 1
+    }
+  done
+}
+
+verify_asterisk_notify_readiness() {
+  local attempt
+  asterisk_module_starts_persistently res_pjsip_notify.so || {
+    log 'Asterisk startup policy does not permit the required SIP NOTIFY provider. Final verification made no provider changes.'
+    return 1
+  }
+  for ((attempt=1; attempt<=20; attempt++)); do
+    if asterisk_module_loaded res_pjsip_notify.so \
+      && asterisk_capability_available manager PJSIPNotify; then
+      return 0
+    fi
+    [ "$attempt" -eq 20 ] || sleep 1
+  done
+  log 'The required SIP NOTIFY provider did not become ready after FreePBX reload. No provider was loaded or repaired during final verification; review Asterisk health and retry the authenticated installer.'
+  return 1
+}
+
+asterisk_channel_type_available() {
+  local channel_type="$1"
+  local channel_info
+
+  channel_info="$(asterisk_cli_output "core show channeltype $channel_type")" || return 1
+  LC_ALL=C grep -Fqi -- "Info about channel driver: $channel_type" <<<"$channel_info"
+}
+
+verify_asterisk_runtime_identity() {
+  /usr/bin/timeout 10 /usr/bin/python3 -I - "$1" /etc/asterisk /proc /usr/sbin/asterisk <<'PYASTERISKRUNTIME'
+import errno, getopt, os, pathlib, pwd, re, sys
+configuration, expected, processes, binary = map(pathlib.Path, sys.argv[1:])
+def cli_client(command):
+    # Asterisk 20/22 getopt options: parse clusters without treating letters in
+    # attached option values (-Uasterisk, -C/path) as remote-console switches.
+    argv = command.rstrip(b'\0').split(b'\0')
+    if argv and b'rasterisk' in argv[0]: return True
+    try:
+        options, _ = getopt.gnu_getopt([os.fsdecode(arg) for arg in argv[1:]],
+            'BC:cde:FfG:ghIiL:M:mnpqRrs:TtU:VvWXx:', ['version', 'help'])
+    except getopt.GetoptError:
+        return False
+    return any(option in ('-r', '-R', '-x', '-V', '-h', '--version', '--help') for option, _ in options)
+try:
+    account = pwd.getpwnam('asterisk')
+    if account.pw_uid <= 0 or account.pw_gid <= 0:
+        raise ValueError('the asterisk runtime account/group must be non-root')
+    if not configuration.is_absolute() or not configuration.is_dir() or not os.path.samefile(configuration, expected):
+        raise ValueError('the active Configuration directory differs from /etc/asterisk; this runtime cannot write a separate daemon configuration tree')
+    image = binary.stat()
+    candidates = list(processes.iterdir())
+    if len(candidates) > 65536:
+        raise ValueError('the Asterisk process inventory exceeds its bound')
+    found = 0
+    for process in candidates:
+        if not re.fullmatch(r'[1-9][0-9]{0,9}', process.name): continue
+        try:
+            running = (process / 'exe').stat()
+            if (running.st_dev, running.st_ino) != (image.st_dev, image.st_ino): continue
+            with (process / 'cmdline').open('rb') as source: command = source.read(65537)
+            if len(command) > 65536: raise ValueError('the Asterisk arguments exceed their inspection bound')
+            if cli_client(command): continue
+            with (process / 'status').open('r', encoding='ascii') as source: status = source.read(65537)
+            if len(status) > 65536: raise ValueError('the Asterisk identity exceeds its inspection bound')
+            for label, identifier in (('Uid', account.pw_uid), ('Gid', account.pw_gid)):
+                match = re.search(r'^' + label + r':\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*$', status, re.M)
+                if not match or any(int(value) != identifier for value in match.groups()):
+                    raise ValueError('the active daemon ' + label + ' at PID ' + process.name + ' does not match the supported asterisk runtime account')
+            confirmed = (process / 'exe').stat()
+            if (confirmed.st_dev, confirmed.st_ino) != (running.st_dev, running.st_ino):
+                raise ValueError('the Asterisk process image changed during admission')
+            found += 1
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ESRCH): raise
+    if found != 1:
+        raise ValueError('one active Asterisk daemon matching the installed CLI image could not be verified; resolve a stopped, replaced or duplicate daemon through normal PBX maintenance')
+except (OSError, ValueError, KeyError, UnicodeError) as error:
+    print('Asterisk runtime admission failed: ' + str(error) + '. No provider was loaded and no alternate runtime tree was created.', file=sys.stderr)
+    raise SystemExit(1)
+PYASTERISKRUNTIME
+}
+
+verify_supported_asterisk_directories() {
+  local spool_directory varlib_directory data_directory configuration_directory
+  local canonical_spool canonical_varlib canonical_data
+
+  spool_directory="$(asterisk_setting_value "Spool directory")"
+  varlib_directory="$(asterisk_setting_value "VarLib directory")"
+  data_directory="$(asterisk_setting_value "Data directory")"
+  configuration_directory="$(asterisk_setting_value 'Configuration directory')" || return 1
+  verify_asterisk_runtime_identity "$configuration_directory" || return 1
+
+  if [[ "$spool_directory" != /* ]]; then
+    log "Unable to determine Asterisk's active Spool directory from 'core show settings'."
+    return 1
+  fi
+  if [[ "$varlib_directory" != /* ]]; then
+    log "Unable to determine Asterisk's active VarLib directory from 'core show settings'."
+    return 1
+  fi
+
+  canonical_spool="$(readlink -m -- "$spool_directory" 2>/dev/null || true)"
+  canonical_varlib="$(readlink -m -- "$varlib_directory" 2>/dev/null || true)"
+  if [ "$canonical_spool" != "/var/spool/asterisk" ]; then
+    log "Unsupported Asterisk Spool directory: $spool_directory. This release writes call files only to /var/spool/asterisk and will not activate against a different live spool path."
+    return 1
+  fi
+  if [ "$canonical_varlib" != "/var/lib/asterisk" ]; then
+    log "Unsupported Asterisk VarLib directory: $varlib_directory. This release stores sounds and state only under /var/lib/asterisk and will not activate against a different live data path."
+    return 1
+  fi
+
+  # Some builds omit Data directory from the CLI. When it is reported, ensure
+  # that the module's fixed sound path points at the active Asterisk data root.
+  if [ -n "$data_directory" ]; then
+    if [[ "$data_directory" != /* ]]; then
+      log "Asterisk reported a non-absolute Data directory: $data_directory."
+      return 1
+    fi
+    canonical_data="$(readlink -m -- "$data_directory" 2>/dev/null || true)"
+    if [ "$canonical_data" != "/var/lib/asterisk" ]; then
+      log "Unsupported Asterisk Data directory: $data_directory. This release expects /var/lib/asterisk for sounds."
+      return 1
+    fi
+  fi
+
+  return 0
+}
+
+asterisk_labeled_value() {
+  local command="$1"
+  local label="$2"
+  local output
+
+  output="$(asterisk_cli_output "$command")" || return 1
+  printf '%s\n' "$output" | awk -v wanted="$label" '
+function trim(value) {
+  sub(/^[[:space:]]+/, "", value)
+  sub(/[[:space:]]+$/, "", value)
+  return value
+}
+{
+  separator = index($0, ":")
+  if (separator == 0) {
+    next
+  }
+  key = trim(substr($0, 1, separator - 1))
+  if (!found && tolower(key) == tolower(wanted)) {
+    print trim(substr($0, separator + 1))
+    found = 1
+  }
+}'
+}
+
+pjsip_dial_string_supported() {
+  local dial_string="$1"
+  local channel
+  local -a channels
+
+  [ -n "$dial_string" ] || return 1
+  IFS='&' read -r -a channels <<<"$dial_string"
+  [ "${#channels[@]}" -gt 0 ] || return 1
+  for channel in "${channels[@]}"; do
+    channel="$(printf '%s' "$channel" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    [ -n "$channel" ] || return 1
+    [[ "${channel,,}" == pjsip/* ]] || return 1
+  done
+}
+
+pjsip_endpoint_available() {
+  local endpoint="$1"
+  local endpoint_info
+
+  [[ "$endpoint" =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
+  endpoint_info="$(asterisk_cli_output "pjsip show endpoint $endpoint")" || return 1
+  printf '%s\n' "$endpoint_info" | awk -v wanted="$endpoint" '
+function trim(value) {
+  sub(/^[[:space:]]+/, "", value)
+  sub(/[[:space:]]+$/, "", value)
+  return value
+}
+{
+  separator = index($0, ":")
+  if (separator == 0 || tolower(trim(substr($0, 1, separator - 1))) != "endpoint") {
+    next
+  }
+  value = trim(substr($0, separator + 1))
+  split(value, columns, /[[:space:]]+/)
+  split(columns[1], endpoint_parts, "/")
+  if (endpoint_parts[1] == wanted) {
+    found = 1
+  }
+}
+END {
+  exit(found ? 0 : 1)
+}'
+}
+
+pjsip_dial_string_endpoints_available() {
+  local dial_string="$1"
+  local channel endpoint
+  local -a channels
+
+  pjsip_dial_string_supported "$dial_string" || return 1
+  IFS='&' read -r -a channels <<<"$dial_string"
+  for channel in "${channels[@]}"; do
+    channel="$(printf '%s' "$channel" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    endpoint="${channel#*/}"
+    endpoint="${endpoint%%/*}"
+    if ! pjsip_endpoint_available "$endpoint"; then
+      log "PJSIP paging route component does not resolve to an active endpoint object: $channel"
+      return 1
+    fi
+  done
+}
+
+verify_registered_endpoint_route() {
+  local extension="$1"
+  local device_route device_aor dial_string route_source
+
+  [[ "$extension" =~ ^[0-9]+$ ]] || {
+    log "Refusing to validate a nonnumeric paging extension: $extension"
+    return 1
+  }
+
+  # Match the managed dialplan: explicit registered contacts are preferred so
+  # Page creates one conference participant per contact instead of allowing a
+  # single endpoint Dial operation to cancel sibling registrations.
+  dial_string="$(asterisk_labeled_value "dialplan eval function PJSIP_DIAL_CONTACTS(${extension})" "Result")"
+  route_source="PJSIP_DIAL_CONTACTS(${extension})"
+  device_route=""
+  device_aor=""
+  if [ -z "$dial_string" ]; then
+    device_route="$(asterisk_labeled_value "database get DEVICE ${extension}/dial" "Value")"
+    if [[ "$device_route" =~ ^PJSIP/([A-Za-z0-9_.-]+)(/.*)?$ ]]; then
+      device_aor="${BASH_REMATCH[1]}"
+    fi
+    if [ -n "$device_aor" ] && [ "$device_aor" != "$extension" ]; then
+      dial_string="$(asterisk_labeled_value "dialplan eval function PJSIP_DIAL_CONTACTS(${device_aor})" "Result")"
+      route_source="PJSIP_DIAL_CONTACTS(${device_aor}) from AstDB DEVICE/${extension}/dial"
+    fi
+  fi
+  if [ -z "$dial_string" ]; then
+    dial_string="$device_route"
+    route_source="AstDB DEVICE/${extension}/dial fallback"
+  fi
+  if [ -z "$dial_string" ]; then
+    dial_string="PJSIP/${extension}"
+    route_source="PJSIP endpoint fallback"
+  fi
+
+  if ! pjsip_dial_string_supported "$dial_string"; then
+    log "Registered endpoint $extension resolves through $route_source to a non-PJSIP paging route: $dial_string"
+    log "The module will not rewrite DEVICE routes or SIP peers. Configure extension $extension as a PJSIP endpoint before installing."
+    return 1
+  fi
+  if ! pjsip_dial_string_endpoints_available "$dial_string"; then
+    log "Registered endpoint $extension resolves through $route_source, but one or more referenced PJSIP endpoint objects are unavailable."
+    log "The module will not rewrite DEVICE routes or SIP peers. Repair the FreePBX endpoint route, then rerun the installer."
+    return 1
+  fi
+  log "Registered endpoint $extension has a PJSIP-capable paging route with verified endpoint objects via $route_source."
+}
+
+endpoint_inventory_records() {
+  local inventory_file="$1"
+  python3 -I - "$inventory_file" <<'PY'
+import json
+import sys
+
+supported_formats = {
+    "yealink", "yealink_text", "yealink_image", "cisco", "poly", "grandstream",
+    "fanvil", "snom", "aastra", "sangoma", "avaya", "vtech",
+    "ale", "panasonic", "generic", "unknown",
+}
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    inventory = json.load(handle)
+if not isinstance(inventory, dict):
+    raise SystemExit("endpoint inventory is not a JSON object")
+
+for extension, details in sorted(inventory.items()):
+    if not isinstance(extension, str) or not isinstance(details, dict):
+        raise SystemExit("endpoint inventory contains an invalid entry")
+    if not extension.isdigit():
+        # The notification module intentionally targets numeric FreePBX
+        # extensions, not trunks or arbitrary alphanumeric PJSIP objects.
+        continue
+    try:
+        contacts = int(details.get("contacts") or 0)
+    except (TypeError, ValueError):
+        raise SystemExit(f"endpoint {extension} has an invalid contact count")
+    phone_format = str(details.get("format") or "").strip().lower()
+    formats = details.get("formats") or [phone_format]
+    if not isinstance(formats, list):
+        raise SystemExit(f"endpoint {extension} has an invalid format list")
+    normalized_formats = [str(value or "").strip().lower() for value in formats]
+    if contacts < 1:
+        raise SystemExit(f"endpoint {extension} has no registered contacts")
+    if phone_format not in supported_formats or any(value not in supported_formats for value in normalized_formats):
+        raise SystemExit(f"endpoint {extension} has an unsupported phone format")
+    raw_user_agent = str(details.get("user_agent") or "")
+    # AMI values originate at handsets. Keep terminal controls, bidi marks,
+    # and other non-ASCII bytes out of root's console and installer log.
+    user_agent = " ".join("".join(
+        character if 0x20 <= ord(character) <= 0x7e else "?"
+        for character in raw_user_agent
+    ).split())[:300]
+    unique_formats = sorted(set(normalized_formats))
+    unknown = "1" if phone_format == "unknown" or "unknown" in unique_formats else "0"
+    mixed = "1" if len(unique_formats) > 1 else "0"
+    print("\t".join((
+        extension,
+        phone_format,
+        str(contacts),
+        unknown,
+        mixed,
+        ",".join(unique_formats),
+        user_agent,
+    )))
+PY
+}
+
+mixed_endpoint_visual_route_supported() {
+  # Contact-specific delivery is preferred, but portable endpoint fan-out with
+  # generic XML is a safe runtime fallback and must not abort installation.
+  return 0
+}

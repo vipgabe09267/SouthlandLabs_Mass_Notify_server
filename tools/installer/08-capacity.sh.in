@@ -1,0 +1,579 @@
+bootstrap_cached_config_crypto_directory() {
+  # A rolled-back published 0.2.0 install may retain just its authenticated configuration reader.
+  /usr/bin/python3 -I - "$CONFIG_CRYPTO_BOOTSTRAP_SHA256" "$PUBLISHED_020_CONFIG_CRYPTO_SHA256" <<'SLS_CACHED_CRYPTO_PY'
+from pathlib import Path
+import hashlib,itertools,os,re,stat,sys
+
+root=Path("/var/lib/sls-mass-notify-trust")
+def directory(path):
+    for part in (path,*path.parents):
+        info=part.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=0
+                or info.st_mode&0o022 and not info.st_mode&stat.S_ISVTX):
+            raise ValueError('unprotected cached helper path')
+def pinned(path):
+    directory(path.parent)
+    descriptor=os.open(path,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try:
+        before=os.fstat(descriptor)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid!=0 or before.st_mode&0o022
+                or before.st_nlink!=1 or not 0<before.st_size<=262144):
+            raise ValueError('unprotected cached helper')
+        body=bytearray()
+        while len(body)<=262144:
+            block=os.read(descriptor,min(65536,262145-len(body)))
+            if not block:break
+            body.extend(block)
+        identity=lambda value:(value.st_dev,value.st_ino,value.st_mode,value.st_uid,value.st_gid,value.st_nlink,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
+        if len(body)!=before.st_size or identity(before)!=identity(os.fstat(descriptor)) or identity(before)!=identity(path.lstat()):
+            raise ValueError('cached helper changed during inspection')
+        return hashlib.sha256(body).hexdigest() in (sys.argv[1], sys.argv[2])
+    finally:os.close(descriptor)
+try:
+    directory(root)
+    if root.stat().st_mode&0o077:raise ValueError('cache is not root-private')
+    generations=list(itertools.islice(root.iterdir(),513))
+    if len(generations)>512:raise ValueError('cached generation inventory exceeds its bound')
+    for generation in sorted(generations):
+        if not re.fullmatch(r'slsmassnotifyserver-[a-f0-9]{64}',generation.name):continue
+        helper=generation/'module/bin/sls_mass_notify/sls_config_crypto.py'
+        if not helper.exists() and not helper.is_symlink():continue
+        if pinned(helper):print(helper.parent);break
+    else:raise ValueError('no exact pinned helper is cached')
+except (OSError,ValueError):
+    sys.exit('The retained encrypted configuration needs its protected crypto helper. No exact, safe signed-cache copy was available; preserve the configuration and encryption keys and restore the authenticated runtime before retrying.')
+SLS_CACHED_CRYPTO_PY
+}
+
+bootstrap_resource_capacity() {
+  # Standalone installers need this before a release archive is available.
+  # Keep this copy identical to the packaged helper; a regression checks parity.
+  local cached_crypto_directory=""
+  if [ "${1:-}" != --cpu-isa-only ] \
+    && { [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; } \
+    && [ ! -e /usr/local/bin/sls_mass_notify/sls_config_crypto.py ] \
+    && [ ! -L /usr/local/bin/sls_mass_notify/sls_config_crypto.py ]; then
+    cached_crypto_directory="$(bootstrap_cached_config_crypto_directory)" || return 3
+  fi
+  (
+  # The embedded reader uses its protected adjacent helper. A failed first
+  # installation can retain settings after runtime rollback; enter only the
+  # independently hash-pinned cached helper directory, without copying files.
+  [ -z "$cached_crypto_directory" ] || cd "$cached_crypto_directory" || exit 3
+  /usr/bin/python3 -I - "$@" <<'SLS_RESOURCE_CAPACITY_PY'
+@@RESOURCE_CAPACITY@@
+SLS_RESOURCE_CAPACITY_PY
+  )
+}
+
+installer_profile_memory_state() {
+  /usr/bin/python3 -I -c '
+import json, sys
+try:
+    value = json.loads(sys.argv[1]); selection = value["profile_selection"]
+    profile = value["deployment_profile"]
+    assert profile in ("standard", "lite")
+    assert type(selection["standard_memory_eligible"]) is bool
+    assert type(selection["lite_memory_eligible"]) is bool
+    print(profile + ":" + str(int(selection["standard_memory_eligible"])) + ":" + str(int(selection["lite_memory_eligible"])))
+except (ValueError, KeyError, TypeError, AssertionError):
+    raise SystemExit(1)
+' "$1"
+}
+
+show_lite_install_limits() {
+  log 'Lite mode limitations: at most 25 desktops and 25 phone contacts; one speech renderer and at most two waiting speech jobs.'
+  log 'Lite allows four desktop SSE streams (one per username), with authenticated polling available; one Weather/Lightning delivery worker and two Weather.gov fetch workers.'
+  log 'Enterprise Labs and enterprise SSO are unavailable in Lite. Saved configuration is retained; core notifications, authentication, encryption and rollback checks remain enabled.'
+  log 'Lite requires two effective CPU cores, nominal 2 GiB RAM and the full storage checks. This is a low-volume beta profile, not load certification.'
+}
+
+validate_installer_memory_profile() {
+  local state
+  state="$(installer_profile_memory_state "$1")" || {
+    log 'The installer could not verify deployment-profile RAM eligibility. No profile was guessed.'
+    return 2
+  }
+  case "$state" in
+    lite:1:*)
+      log 'This PBX meets the Standard RAM baseline. Lite is only offered below that baseline; use the verified installer with --standard to convert an existing Lite installation, or remove --lite for a fresh Standard installation.'
+      return 2 ;;
+    lite:0:0)
+      log 'This PBX does not meet the Lite RAM baseline. Add RAM before installation.'
+      return 2 ;;
+  esac
+}
+
+installer_freepbx_startup_state() {
+  /usr/bin/timeout --signal=TERM --kill-after=1 3 /usr/bin/systemctl show --property=ActiveState --value freepbx.service 2>/dev/null
+}
+
+preflight_hardware_requirements() {
+  local report status state lite_report answer startup_state startup_deadline
+  # Select the final installation workspace before retaining any preparation
+  # paths. Inspection has its separate, lighter source-only admission.
+  local -a arguments=(--check --mode prepare --reserve-install-workspace --desktop-limit 25 --auto-phone-limit)
+  if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
+    arguments=(--check --mode prepare --reserve-install-workspace --config "$CONFIG_FILE")
+  fi
+  [ -z "$REQUESTED_DEPLOYMENT_PROFILE" ] || arguments+=(--profile "$REQUESTED_DEPLOYMENT_PROFILE")
+  if report="$(bootstrap_resource_capacity "${arguments[@]}")"; then status=0; else status=$?; fi
+  if [ "$status" -eq 3 ] && [ ! -e "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ] &&
+    /usr/bin/python3 -I -c '
+import json,sys
+try:
+    errors = json.loads(sys.argv[1])["errors"]
+    sys.exit(0 if isinstance(errors,list) and len(errors)==1 and errors[0]["code"]=="phone_inventory_unavailable" else 1)
+except (ValueError,KeyError,TypeError):
+    sys.exit(1)
+' "$report"; then
+    startup_state="$(installer_freepbx_startup_state)" || startup_state=""
+    if [ "$startup_state" = activating ]; then
+      log "FreePBX is starting. Waiting up to two minutes before repeating phone inventory and resource admission."
+      startup_deadline=$((SECONDS + 120))
+      while [ "$startup_state" = activating ] && [ "$SECONDS" -lt "$startup_deadline" ]; do
+        sleep 2
+        startup_state="$(installer_freepbx_startup_state)" || startup_state=""
+      done
+      if [ "$startup_state" = active ]; then
+        if report="$(bootstrap_resource_capacity "${arguments[@]}")"; then status=0; else status=$?; fi
+      fi
+    fi
+    if [ "$status" -eq 3 ]; then
+      INSTALL_SOLUTION="Review the resource diagnostic in the protected installer log. For phone_inventory_unavailable, wait for FreePBX and Asterisk to finish starting and verify that the Asterisk service account can read the DEVICE database and PJSIP contact inventory, then retry."
+    fi
+  fi
+  state="$(installer_profile_memory_state "$report" || true)"
+  if [ "$status" -ne 0 ] && [ "$state" = standard:0:1 ] && [ "$REQUESTED_DEPLOYMENT_PROFILE" != standard ]; then
+    log 'This PBX does not meet the 4 GiB Standard RAM baseline. Checking whether the bounded Lite profile can be offered.'
+    if lite_report="$(bootstrap_resource_capacity "${arguments[@]}" --profile lite)"; then
+      validate_installer_memory_profile "$lite_report" || return $?
+      show_lite_install_limits
+      if [ ! -t 0 ] || { [ ! -t 1 ] && [ ! -t 2 ]; }; then
+        log 'Lite was not selected. Run from an interactive terminal to choose it, or explicitly pass --lite to accept these limitations for an unattended installation.'
+        return 2
+      fi
+      answer=""
+      if ! read -r -t 120 -p 'Would you like to install Lite with these limitations? [y/N] ' answer; then answer=""; fi
+      case "$answer" in
+        y|Y|yes|YES|Yes)
+          REQUESTED_DEPLOYMENT_PROFILE=lite
+          FRESH_DEPLOYMENT_PROFILE=lite
+          report="$lite_report"
+          status=0
+          log 'Lite selected after explicit confirmation.' ;;
+        *) log 'Installation cancelled; Lite was not selected.'; return 2 ;;
+      esac
+    else
+      status=$?
+      report="$lite_report"
+      log 'Lite cannot be offered because its CPU, RAM, phone-capacity or storage requirements are not met.'
+    fi
+  fi
+  if [ "$status" -eq 0 ]; then
+    validate_installer_memory_profile "$report" || return $?
+    if [ "$state" = lite:0:1 ]; then show_lite_install_limits; fi
+    select_install_temp_root "$report" || return 1
+    if [ ! -e "$CONFIG_FILE" ]; then
+      remember_fresh_phone_capacity "$report" || return 1
+    fi
+    log "Combined PBX/SLL CPU/RAM and dedicated SLL free-space headroom verified (provisional allocation; not a load certification)."
+    printf '%s\n' "$report" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"
+    return 0
+  fi
+  log "Resource admission failed before optional dependency or module changes."
+  report_install_resource_failure "$report"
+  return "$status"
+}
+
+report_install_resource_failure() {
+  if ! printf '%s\n' "$1" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"; then
+    printf '%s\n' 'The protected installer log could not store the resource report.' >&2
+  fi
+  /usr/bin/python3 -I -c '
+import json, re, sys
+try:
+    report = json.load(sys.stdin)
+except ValueError:
+    report = None
+errors = report.get("errors") if isinstance(report, dict) else None
+shown = False
+for item in errors[:20] if isinstance(errors, list) else []:
+    if not isinstance(item, dict):
+        continue
+    code, message = item.get("code"), item.get("message")
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", code) or not isinstance(message, str):
+        continue
+    line = "".join(character if character.isprintable() else " " for character in message[:1000])
+    print(f"[{code}] {line}")
+    shown = True
+if not shown:
+    print("The resource probe returned no usable diagnostics. Review the protected installer log.")
+' <<<"$1"
+}
+
+install_temporary_root_action() {
+  /usr/bin/python3 -I - "$@" <<'PYSLSINSTALLTEMP'
+from pathlib import Path
+import errno, json, os, pwd, stat, sys
+PRIVATE_INSTALL_TEMP = '/var/spool/sls-mass-notify-installer-tmp'
+
+
+def _private_spool_parent(root):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root = Path(root)
+    if root.resolve() != root:
+        raise ValueError('private installer workspace IO root is not canonical')
+    descriptor = os.open(root, flags)
+    try:
+        for component in ('var', 'spool'):
+            before = os.fstat(descriptor)
+            if before.st_uid != 0 or before.st_mode & 0o022:
+                raise ValueError('unsafe private installer workspace ancestor')
+            named = os.stat(component, dir_fd=descriptor, follow_symlinks=False)
+            child = os.open(component, flags, dir_fd=descriptor)
+            opened = os.fstat(child)
+            if (named.st_dev, named.st_ino, named.st_uid, named.st_gid, named.st_mode) != (opened.st_dev, opened.st_ino, opened.st_uid, opened.st_gid, opened.st_mode):
+                os.close(child)
+                raise ValueError('private installer workspace ancestor changed')
+            os.close(descriptor)
+            descriptor = child
+        parent = os.fstat(descriptor)
+        if parent.st_uid != 0 or parent.st_mode & 0o022:
+            raise ValueError('unsafe private installer workspace parent')
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def private_install_temporary_state(root=Path('/'), *, allow_missing=False):
+    """Read only the fixed scratch role; root is an IO root for namespace fixtures."""
+    account = pwd.getpwnam('asterisk')
+    if account.pw_uid <= 0 or account.pw_gid <= 0:
+        raise ValueError('private installer workspace requires a nonroot native account')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    stamp = lambda info: {key: getattr(info, 'st_' + key) for key in ('dev', 'ino', 'uid', 'gid', 'mode')}
+    descriptor = _private_spool_parent(root)
+    leaf = None
+    try:
+        parent = os.fstat(descriptor)
+        if parent.st_uid != 0 or parent.st_mode & 0o022:
+            raise ValueError('unsafe private installer workspace parent')
+        name = Path(PRIVATE_INSTALL_TEMP).name
+        try:
+            leaf = os.open(name, flags, dir_fd=descriptor)
+        except FileNotFoundError:
+            if not allow_missing:
+                raise
+        identity = None
+        if leaf is not None:
+            info = os.fstat(leaf)
+            if (info.st_uid != 0 or info.st_gid != account.pw_gid
+                    or stat.S_IMODE(info.st_mode) != 0o710
+                    or stamp(info) != stamp(os.stat(name, dir_fd=descriptor, follow_symlinks=False))):
+                raise ValueError('private installer workspace must be root:native-primary-GID mode0710')
+            identity = stamp(info)
+        capacity = os.fstatvfs(leaf if leaf is not None else descriptor)
+        if stamp(parent) != stamp(os.fstat(descriptor)):
+            raise ValueError('private installer workspace parent changed')
+        return {'path': PRIVATE_INSTALL_TEMP, 'exists': leaf is not None,
+                'uid': account.pw_uid, 'gid': account.pw_gid, 'identity': identity, 'parent_identity': stamp(parent),
+                'allocation_unit': max(4096, capacity.f_frsize),
+                'available_bytes': capacity.f_bavail * capacity.f_frsize,
+                'available_inodes': capacity.f_favail if capacity.f_files else None,
+                'read_only': bool(capacity.f_flag & os.ST_RDONLY)}
+    finally:
+        if leaf is not None:
+            os.close(leaf)
+        os.close(descriptor)
+
+def select_private_install_temporary(report, root=Path('/')):
+    storage = report['requirements']['storage']
+    admitted = storage['temporary_directory_state']
+    current = private_install_temporary_state(root, allow_missing=True)
+    if (storage.get('temporary_directory') != PRIVATE_INSTALL_TEMP
+            or storage.get('mode') not in ('prepare', 'install')
+            or type(admitted.get('exists')) is not bool
+            or type(admitted.get('uid')) is not int
+            or admitted.get('uid') != current['uid']
+            or type(admitted.get('gid')) is not int
+            or admitted.get('gid') != current['gid']
+            or admitted.get('parent_identity') != current['parent_identity']
+            or any(type(v) is not int for v in admitted.get('parent_identity', {}).values())
+            or (admitted['exists'] and admitted.get('identity') != current['identity'])
+            or (not current['exists'] and storage.get('mode') == 'prepare'
+                and storage.get('install_workspace_reserved') is not True)):
+        raise ValueError('private installer workspace admission changed')
+    rows = [row for row in report['hardware']['filesystems'] if PRIVATE_INSTALL_TEMP in row.get('paths', [])]
+    if len(rows) != 1 or rows[0].get('filesystem_type') in ('tmpfs', 'ramfs', 'devtmpfs') or rows[0].get('read_only') or rows[0].get('volatile_targets'):
+        raise ValueError('private installer workspace must be a writable persistent filesystem')
+    row = rows[0]
+    required = row['required_free_bytes']
+    inodes = row.get('required_inodes', 0)
+    if type(required) is not int or required < 0 or type(inodes) is not int or inodes < 0:
+        raise ValueError('invalid aggregate private workspace reservation')
+    parent = _private_spool_parent(root)
+    name = Path(PRIVATE_INSTALL_TEMP).name
+    created = False
+    selected = None
+    try:
+        stamp = lambda info: {key: getattr(info, 'st_' + key) for key in ('dev', 'ino', 'uid', 'gid', 'mode')}
+        if stamp(os.fstat(parent)) != admitted['parent_identity']:
+            raise ValueError('private installer workspace parent changed before creation')
+        if not current['exists']:
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent)
+                created = True
+            except FileExistsError:
+                pass
+            if created:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+                try:
+                    selected = stamp(os.fstat(child))
+                    os.fchown(child, 0, current['gid'])
+                    os.fchmod(child, 0o710)
+                    selected = stamp(os.fstat(child))
+                    os.fsync(child)
+                finally:
+                    os.close(child)
+                os.fsync(parent)
+        final = private_install_temporary_state(root)
+        if final['parent_identity'] != admitted['parent_identity'] or final['uid'] != current['uid'] or final['gid'] != current['gid'] or (selected is not None and final['identity'] != selected):
+            raise ValueError('private installer workspace identity changed after creation')
+        if final['read_only'] or final['available_bytes'] < required or (final['available_inodes'] is not None and final['available_inodes'] < inodes):
+            raise ValueError('private installer workspace lost admitted aggregate capacity')
+        return {'path': PRIVATE_INSTALL_TEMP, 'identity': final['identity'], 'created': created}
+    except BaseException:
+        if created and selected is not None:
+            try:
+                if stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) == selected:
+                    os.rmdir(name, dir_fd=parent)
+                    os.fsync(parent)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(parent)
+
+
+def cleanup_private_install_temporary(identity, root=Path('/')):
+    if not isinstance(identity, dict) or set(identity) != {'dev', 'ino', 'uid', 'gid', 'mode'} or any(type(v) is not int for v in identity.values()):
+        raise ValueError('typed selected private workspace identity required')
+    current = private_install_temporary_state(root, allow_missing=True)
+    if not current['exists']:
+        return True
+    if current['identity'] != identity:
+        raise ValueError('selected private workspace changed; preserve it')
+    parent = _private_spool_parent(root)
+    name = Path(PRIVATE_INSTALL_TEMP).name
+    try:
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            if os.listdir(child):
+                return False
+            stamp = lambda info: {key: getattr(info, 'st_' + key) for key in ('dev', 'ino', 'uid', 'gid', 'mode')}
+            if stamp(os.fstat(child)) != identity or stamp(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity:
+                raise ValueError('private workspace changed before empty cleanup')
+        finally:
+            os.close(child)
+        try:
+            os.rmdir(name, dir_fd=parent)
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                return False
+            raise
+        os.fsync(parent)
+        return True
+    finally:
+        os.close(parent)
+
+if sys.argv[1] == 'cleanup':
+    print(json.dumps({'removed_if_empty': cleanup_private_install_temporary(json.loads(sys.argv[2]))}))
+else:
+    report = json.loads(sys.argv[2])
+    path = report.get('requirements', {}).get('storage', {}).get('temporary_directory', '/tmp')
+    if path == PRIVATE_INSTALL_TEMP:
+        print(json.dumps(select_private_install_temporary(report), sort_keys=True))
+    else:
+        if path not in ('/tmp', '/var/tmp'):
+            raise ValueError('Unsupported installation workspace')
+        fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for name in path.split('/')[1:]:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd); fd = child
+                info = os.fstat(fd)
+                if info.st_uid != 0 or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+                    raise ValueError('Unsafe standard installation workspace')
+        finally:
+            os.close(fd)
+        print(json.dumps({'path': path, 'identity': None, 'created': False}))
+PYSLSINSTALLTEMP
+}
+
+select_install_temp_root() {
+  local selection directory
+  selection="$(install_temporary_root_action select "$1")" || { log 'The selected temporary directory is unsafe or lost capacity; no module or dependency changes were started.'; return 1; }
+  directory="$(/usr/bin/python3 -I -c 'import json,sys;print(json.loads(sys.argv[1])["path"])' "$selection")" || return 1
+  INSTALL_PRIVATE_WORKSPACE_IDENTITY="$(/usr/bin/python3 -I -c 'import json,sys;print(json.dumps(json.loads(sys.argv[1])["identity"]))' "$selection")" || return 1
+  INSTALL_TEMP_ROOT="$directory"
+  export TMPDIR="$directory"
+  log "Installer workspaces: $INSTALL_TEMP_ROOT (free space verified on its actual filesystem)."
+}
+
+cleanup_install_temp_root() {
+  [ -n "${INSTALL_PRIVATE_WORKSPACE_IDENTITY:-}" ] && [ "$INSTALL_PRIVATE_WORKSPACE_IDENTITY" != null ] || return 0
+  install_temporary_root_action cleanup "$INSTALL_PRIVATE_WORKSPACE_IDENTITY" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+    || log 'Private installer scratch was retained for review; no unknown entries were removed.'
+}
+
+remember_fresh_phone_capacity() {
+  local capacity profile
+  profile="$FRESH_DEPLOYMENT_PROFILE"
+  capacity="$(/usr/bin/python3 -I -c '
+import json, sys
+report = json.loads(sys.argv[1]); profile = sys.argv[2]
+selection = report["auto_phone_selection"]
+count, limit = selection["detected_phone_contacts"], report["requested_phone_limit"]
+assert type(count) is int and 0 <= count <= 1000
+assert profile in ("standard", "lite") and report["deployment_profile"] == profile
+expected = 25 if profile == "lite" or count <= 25 else (count + 49) // 50 * 50
+assert type(limit) is int and limit == expected
+assert selection["rounded_phone_capacity"] == limit and not report["errors"]
+print(limit)
+' "$1" "$profile")" || { log 'The detected phone capacity could not be verified; no default was guessed.'; return 1; }
+  FRESH_PHONE_CAPACITY="$capacity"
+  if [ "$profile" = lite ]; then
+    log "Fresh-install profile: Lite; capacity is limited to 25 desktops and 25 phone contacts (resources verified)."
+  else
+    log "Fresh-install profile: Standard; phone capacity is $FRESH_PHONE_CAPACITY contacts (25 minimum, rounded up in blocks of 50; resources verified)."
+  fi
+}
+
+verify_staged_hardware_requirements() {
+  local helper="$STAGING_DIR/$MODULE/bin/sls_mass_notify/sls_resource_capacity.py"
+  local report
+  local -a arguments=(--check --desktop-limit 25 --auto-phone-limit)
+  if [ -e "$CONFIG_FILE" ]; then
+    arguments=(--check --config "$CONFIG_FILE")
+  fi
+  [ -z "$REQUESTED_DEPLOYMENT_PROFILE" ] || arguments+=(--profile "$REQUESTED_DEPLOYMENT_PROFILE")
+  report="$(/usr/bin/python3 -I "$helper" "${arguments[@]}" --mode install --candidate-source "$STAGING_DIR/$MODULE" --temporary-directory "$INSTALL_TEMP_ROOT" --prepared-release-review "$UPGRADE_TRUST_DIR" 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}")" || {
+    log "The staged resource check failed. Review the reported requirement and $LOG_FILE."
+    report_install_resource_failure "$report"
+    return 1
+  }
+  validate_installer_memory_profile "$report" || return $?
+  CAPACITY_STOCK_CACHE_PROOF_SHA256="$(/usr/bin/python3 -I -c '
+import json,re,sys
+value=json.loads(sys.argv[1]);storage=value.get("requirements",{}).get("storage",{})
+if (storage.get("release_storage_proof_kind")=="sll-prepared-upgrade-storage-proof-v3"
+        and isinstance(storage.get("stock_cache_publication_sizes"),list)):
+    digest=storage.get("release_storage_proof_canonical_sha256")
+    if not isinstance(digest,str)or re.fullmatch("[a-f0-9]{64}",digest)is None:raise SystemExit(1)
+    print(digest)
+' "$report")" || return 1
+  printf '%s\n' "$report" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"
+  if [ ! -e "$CONFIG_FILE" ]; then
+    remember_fresh_phone_capacity "$report"
+  fi
+}
+
+preflight_platform() {
+  local apache_module apache_modules utility
+  # Runtime and dialplan paths are conventional FreePBX paths. Detect a
+  # relocated installation explicitly instead of creating a second, unused tree.
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/php <<'PHP' || {
+<?php
+require '/etc/freepbx.conf';
+$expected = ['AMPWEBROOT'=>'/var/www/html', 'ASTETCDIR'=>'/etc/asterisk',
+    'ASTSPOOLDIR'=>'/var/spool/asterisk', 'ASTVARLIBDIR'=>'/var/lib/asterisk',
+    'AMPASTERISKUSER'=>'asterisk', 'AMPASTERISKGROUP'=>'asterisk'];
+foreach ($expected as $key => $path) {
+    $actual = rtrim((string)($amp_conf[$key] ?? ''), '/');
+    if ($actual !== $path) {
+        fwrite(STDERR, 'Unsupported FreePBX layout: ' . $key . ' must be ' . $path . '. No alternate runtime tree will be created.' . PHP_EOL);
+        exit(1);
+    }
+}
+exit(0);
+PHP
+    log "This FreePBX layout requires an explicitly supported path adapter; installation stopped before activation."
+    exit 1
+  }
+  for utility in timeout runuser flock readlink; do
+    command -v "$utility" >/dev/null || {
+      log "Required system utility is unavailable: $utility"
+      exit 1
+    }
+  done
+  /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/sbin/apache2ctl configtest >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    log "Apache configuration validation failed before installation. See $LOG_FILE."
+    exit 1
+  }
+  log 'Apache configuration accepted. DocumentRoot warnings from other virtual hosts do not fail this check; the PBX and SLL routes are verified separately.'
+  systemctl is-active --quiet apache2 || {
+    log "Apache is not active."
+    exit 1
+  }
+  systemctl is-active --quiet cron || {
+    if [ "${1:-}" = check ]; then
+      log 'The cron scheduler is inactive; the approved dependency phase will repair/start it before activation.'
+    else
+      log 'The cron scheduler is still inactive after dependency repair. Start cron and retry.'
+      exit 1
+    fi
+  }
+  apache_modules="$(/usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/sbin/apache2ctl -M 2>/dev/null)"
+  for apache_module in rewrite_module setenvif_module; do
+    grep -Fq "$apache_module" <<<"$apache_modules" || {
+      log "Required Apache module is not loaded: $apache_module"
+      exit 1
+    }
+  done
+  asterisk -rx "core show version" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    log "The Asterisk control socket is unavailable. Start Asterisk before installing."
+    exit 1
+  }
+  verify_supported_asterisk_directories || {
+    log "Asterisk uses paths this release does not support; no module files were activated."
+    exit 1
+  }
+  validate_piper_wrapper_ownership /usr/local/bin/piper || exit 1
+  preflight_piper_platform || exit 1
+  local ASTERISK_READ_ONLY_ADMISSION=0
+  if [ "${1:-}" = check ]; then ASTERISK_READ_ONLY_ADMISSION=1; fi
+  verify_asterisk_module_startup_persistence || exit 1
+  local module_name
+  for module_name in \
+    res_pjsip.so res_pjsip_session.so chan_pjsip.so res_pjsip_notify.so \
+    pbx_spool.so format_wav.so; do
+    ensure_asterisk_module_loaded "$module_name" || exit 1
+  done
+  asterisk_channel_type_available Local || {
+    log "Required Asterisk Local channel driver is unavailable."
+    exit 1
+  }
+  ensure_required_asterisk_capabilities || {
+    log "Required Asterisk paging capabilities are unavailable before module activation."
+    exit 1
+  }
+  if [ "$ASTERISK_READ_ONLY_ADMISSION" -eq 1 ]; then return 0; fi
+  secure_asterisk_spool || exit 1
+}
+
+preflight_piper_platform() {
+  [ -x /usr/bin/unshare ] && [ -x /usr/bin/mount ] || {
+    log 'Piper environment repair requires util-linux unshare and mount. Install that prerequisite before retrying; no SLL runtime was changed.'
+    return 1
+  }
+  /usr/bin/timeout 5 /usr/bin/unshare --mount --propagation private /usr/bin/mount --bind / / >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    log 'This host does not permit the private mount namespace required for safe Piper environment replacement. Grant this capability to the test/container host or use a supported FreePBX VM; existing runtime and services were preserved.'
+    return 1
+  }
+  /usr/bin/python3 -I -c 'import ctypes; assert hasattr(ctypes.CDLL(None), "renameat2")' || {
+    log 'Atomic Piper replacement requires renameat2 support in the system libc. Existing runtime and services were preserved.'
+    return 1
+  }
+}

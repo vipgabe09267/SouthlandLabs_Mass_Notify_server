@@ -872,15 +872,6 @@ def imagemagick_text(value, limit=220):
     return value[:limit]
 
 
-def description_lines(description):
-    cleaned = " ".join((description if isinstance(description, str) else "").split())
-    excerpt = cleaned[:56]
-    lines = textwrap.wrap(excerpt, width=28, break_long_words=False, break_on_hyphens=False)
-    while len(lines) < 2:
-        lines.append("")
-    return lines[:2]
-
-
 def alert_title(event):
     event = event if isinstance(event, str) else ""
     return ALERT_MAP.get(event, DEFAULT_ALERT)[0].replace("⚠ ", "").strip()
@@ -1850,10 +1841,6 @@ def get_registered_endpoint_info(ami, allowed_targets=None, format_overrides=Non
     for endpoint, status, user_agent in sorted(skipped):
         logging.info("Skipping unregistered/unreachable endpoint %s status=%s user_agent=%s", endpoint, status, user_agent or "unknown")
     return endpoints
-
-
-def get_registered_extensions(ami, allowed_targets=None):
-    return sorted(get_registered_endpoint_info(ami, allowed_targets).keys())
 
 
 def phone_title_and_message_from_alert(alert):

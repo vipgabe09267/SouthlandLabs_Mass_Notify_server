@@ -108,6 +108,24 @@ namespace {
 
 	$moduleReflection = new \ReflectionClass(\FreePBX\modules\Slsmassnotifyserver::class);
 	$module = $moduleReflection->newInstanceWithoutConstructor();
+	$limits = [
+		$module::SETTINGS_JSON => \FreePBX\modules\SlsConfigCrypto::MAX_FILE_BYTES,
+		$module::PENDING_SETTINGS_JSON => \FreePBX\modules\SlsConfigCrypto::MAX_FILE_BYTES,
+		$module::SCHEDULE_STATE_JSON => 10 * 1024 * 1024,
+		$module::FREEPBX_RESTORE_MARKER => 32768,
+		$module::TONES_DIR . '/Test_Tone-1.wav' => \SLS\MassNotify\SystemRecordings::MAX_TONE_BYTES,
+	];
+	foreach ($limits as $path => $size) {
+		slsAssert(slsInvoke($module, 'nativeRestoreTargetLimit', [$path]) === $size, 'Restore size policy diverged.');
+	}
+	slsAssert($module::NATIVE_BACKUP_MAX_CONFIG_BYTES === \FreePBX\modules\SlsConfigCrypto::MAX_PLAIN_BYTES,
+		'Plaintext backup capacity and configuration writer disagree.');
+	foreach ([$module::TONES_DIR . '/Demo.mp3', $module::TONES_DIR . '/nested/Demo.wav', $module::SETTINGS_JSON . '.old'] as $path) {
+		try { slsInvoke($module, 'nativeRestoreTargetLimit', [$path]); }
+		catch (\RuntimeException $error) { continue; }
+		throw new \RuntimeException('An unrelated file inherited a native restore limit.');
+	}
+
 	$pcm = pack('vvVVvv', 1, 1, 8000, 16000, 2, 16);
 	$waveBody = 'WAVEfmt ' . pack('V', 16) . $pcm . 'data' . pack('V', 2) . "\0\0";
 	$validWave = 'RIFF' . pack('V', strlen($waveBody)) . $waveBody;

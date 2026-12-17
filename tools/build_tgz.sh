@@ -54,6 +54,7 @@ mkdir -p "${DIST_DIR}"
 rm -f "${PACKAGE}"
 
 command python3 -B "${ROOT_DIR}/tools/check_release_docs.py" --top-level-mirrors
+command python3 -I "${ROOT_DIR}/tools/build_installer.py" --check
 command python3 -B "${ROOT_DIR}/tools/check_release_identity.py"
 
 command python3 "${ROOT_DIR}/tools/verify_passkey_vendor.py"
@@ -602,6 +603,7 @@ python3 "${ROOT_DIR}/tools/test_installer_keeper_owned_configuration.py"
 python3 "${ROOT_DIR}/tools/test_installer_lifecycle_v020.py"
 php "${ROOT_DIR}/tools/test_installer_local_web_authority.php"
 php "${ROOT_DIR}/tools/test_installer_local_web_dispatch.php"
+python3 "${ROOT_DIR}/tools/test_installer_assembly.py"
 python3 "${ROOT_DIR}/tools/test_installer_local_web_capture.py"
 python3 "${ROOT_DIR}/tools/test_installer_managed_target_preflight.py"
 python3 "${ROOT_DIR}/tools/test_installer_pending_signature_v020.py"
@@ -707,6 +709,7 @@ for required in \
   AudienceLimits.php DeliveryRehearsal.php \
   RadioGateway.php \
   Monitoring.php MailEvidence.php bin/sls_mass_notify/sls_mail_evidence.py bin/sls_mass_notify/sls_support_snapshot.py bin/sls_mass_notify/sls_nws_http.py bin/sls_mass_notify/sls_weather_payload.py \
+  NativeBackupPolicy.php views/setup.php views/setup_weather.php views/setup_lightning.php views/setup_delivery.php views/setup_audio.php \
   module.xml Slsmassnotifyserver.class.php ImmediateSettings.php InitializationJournal.php StatusHealth.php LocalWebProbe.php DesktopTransportProbe.php AdvertisedAddress.php EncryptedConfig.php AdminAudit.php OperationalBackup.php AnnouncementDelivery.php AnnouncementLimits.php AnnouncementPreview.php DeliveryReview.php SpeechRules.php RegionalVoices.php DesktopFleet.php AnnouncementAdmission.php ScheduledDelivery.php SchedulePresentation.php ScheduleCalendar.php views/schedule_calendar.php UpdatePolicy.php DesktopCapacity.php PhoneEventService.php OutboundVoice.php AnnouncementEmail.php AnnouncementSms.php RecipientSelection.php TestProfiles.php SupportDiagnostics.php DeploymentReadiness.php DeploymentAcceptance.php DeviceAcceptance.php views/deployment_readiness.php views/device_acceptance.php views/device_acceptance.js Backup.php Restore.php install.php uninstall.php \
   views/outbound_voice.php views/recipient_selection.php views/announcement_email.php views/announcement_email_selector.php views/announcement_sms.php views/announcement_sms_selector.php \
   ApiCredentialManagement.php ApiPermissionGuards.php views/api_credentials.php api/sls-mass-notify/index.php api/sls-mass-notify/security.php api/sls-mass-notify/event-log.php api/sls-mass-notify/sms-callback.php api/sls-mass-notify/sms/Config.php api/sls-mass-notify/sms/Store.php api/sls-mass-notify/sms/Continuity.php api/sls-mass-notify/sms/Provider.php api/sls-mass-notify/sms/Service.php api/sls-mass-notify/sms/.htaccess api/sls-mass-notify/sms/vendor/twilio/RequestValidator.php api/sls-mass-notify/sms/vendor/twilio/Values.php api/sls-mass-notify/sms/vendor/twilio/LICENSE api/sls-mass-notify/sms/vendor/twilio/UPSTREAM.json \
@@ -757,7 +760,6 @@ for required in \
   bin/sls_mass_notify_update.sh bin/sls_mass_notify_maintenance.sh \
   bin/sls_mass_notify_uninstall.sh \
   bin/sls_mass_notify_install_piper_voices.sh \
-  assets/SLS_Mass_Notif_Email.png \
   sounds/tones/opening_Paging_Tone_Opening.wav \
   sounds/tones/closing_Paging_Tone_Closing.wav \
   sounds/system-recordings/NWS_alert.wav \
@@ -770,7 +772,7 @@ for required in \
 done
 
 sls_archive_members() {
-  command python3 -I - "${ROOT_DIR}" "${MODULE}" <<'PY'
+  command python3 -I - "${ROOT_DIR}" "${MODULE}" "$1" <<'PY'
 import os
 from pathlib import Path
 import stat
@@ -778,6 +780,7 @@ import sys
 
 root = Path(sys.argv[1])
 module = root / sys.argv[2]
+staging = Path(sys.argv[3])
 
 def members(path):
     if path.name in {'module.sig', '__pycache__'} or path.name.endswith('.pyc'):
@@ -797,14 +800,48 @@ def members(path):
 paths = members(module)
 if not paths:
     raise SystemExit('Module source has no archive files.')
-sys.stdout.buffer.write(b'\0'.join(os.fsencode(path) for path in paths) + b'\0')
+
+def manifest(name, paths):
+    (staging / name).write_bytes(b''.join(os.fsencode(path) + b'\0' for path in paths))
+
+# Preserve the historical public and email URLs as independent regular files.
+# The source checkout is read-only and tar must never emit link entries.
+split = len(paths)
+aliases = []
+logo = module / 'assets/webhook-builder.png'
+if logo.relative_to(root) in paths:
+    # The historical logo names are the first two children of assets.
+    # Preserve the old tar order, including the directory header.
+    split = paths.index(logo.parent.relative_to(root)) + 1
+    artwork = logo.read_bytes()
+    for name in ('SLS_Ip_PBX.png', 'SLS_Mass_Notif_Email.png'):
+        source = logo.with_name(name)
+        if os.path.lexists(source):
+            raise SystemExit(f'Generated logo would shadow an existing source: {source}')
+        relative = source.relative_to(root)
+        target = staging / relative
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.write_bytes(artwork)
+        target.chmod(0o644)
+        aliases.append(relative)
+manifest('head.list', paths[:split])
+manifest('logos.list', aliases)
+manifest('tail.list', paths[split:])
 PY
 }
 
-sls_archive_members | tar --no-recursion --null --verbatim-files-from \
-  --mtime='@0' --owner=0 --group=0 --numeric-owner --mode='a=rX,u+w' \
-  --exclude='module.sig' --exclude='__pycache__' --exclude='*.pyc' \
-  -C "${ROOT_DIR}" -cf - --files-from=- | gzip -n -9 > "${PACKAGE}"
+(
+  set -euo pipefail
+  staging="$(mktemp -d /tmp/sls-archive.XXXXXXXX)"
+  trap 'rm -r -- "$staging"' EXIT
+  sls_archive_members "$staging"
+  tar --no-recursion --null --verbatim-files-from \
+    --mtime='@0' --owner=0 --group=0 --numeric-owner --mode='a=rX,u+w' \
+    --exclude='module.sig' --exclude='__pycache__' --exclude='*.pyc' \
+    -cf - -C "$ROOT_DIR" --files-from="$staging/head.list" \
+    -C "$staging" --files-from="$staging/logos.list" \
+    -C "$ROOT_DIR" --files-from="$staging/tail.list" | gzip -n -9 > "$PACKAGE"
+)
 chmod 0640 "${PACKAGE}"
 
 TGZ_PATH="${PACKAGE}" MODULE_NAME="${MODULE}" MODULE_VERSION="${VERSION}" python3 - <<'PY'

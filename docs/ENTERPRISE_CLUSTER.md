@@ -15,11 +15,11 @@ An enterprise coordinator can run on a prepared delivery PBX; configure its role
 
 HA, witness authority and shared-policy mirroring require the Enterprise Labs `enterprise_cluster` danger acknowledgment. The server binds a single-use challenge to the administrator and session and checks five full seconds using its monotonic clock. The wording is exactly:
 
-> DANGER! DO NOT USE ON PRODUCTION READY SERVERS!
+> Keep Enterprise Labs off production systems
 >
-> THIS FEATURE IS DANGEROUSLY EXPEREMENTAL AND HAS NOT BEEN THOROUGHLY TESTED OR EXAMINED AND IS STRONGLY DISCOURAGED TO BE USED IN SERIOUS ENVIROMENTS. ONLY USE THIS FOR NON-PRODUCTION READY HOME LAB / NON-MISSION CRITICAL SETUPS.
+> These experimental tools can send real messages and operate connected devices. Use them only in an isolated test environment.
 >
-> I UNDERSTAND THE DANGEROUS RISKS AND AM WILLING TO ACCEPT THEM AND PROCEED ANYWAY.
+> I understand and accept the risks of using experimental features.
 
 Acknowledgment does not enable anything. The central settings writer and runtime both enforce the receipt. Remote-only site ownership and offline LAN cache do not confer HA authority.
 

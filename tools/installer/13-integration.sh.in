@@ -1,0 +1,666 @@
+ensure_runtime_installed() {
+  protected_install_phase admit || return 1
+  runtime_install_postconditions_available || {
+    log "Authenticated runtime postconditions are incomplete. Preserve recovery files; the installer will not execute an older module hook to repair privileged files."
+    return 1
+  }
+}
+
+install_module_with_autoenable() {
+  local install_output install_status
+
+  if install_output="$(install_native_module "$MODULE" 2>&1 | /usr/bin/tail -c 131072)"; then
+    printf '%s\n' "$install_output" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"
+    return 0
+  else
+    install_status=$?
+  fi
+  printf '%s\n' "$install_output" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}"
+
+  return "$install_status"
+}
+
+verify_runtime_shell_syntax() {
+  local runtime_dir="${1:-/usr/local/bin/sls_mass_notify}"
+  local script
+  for script in sls_mass_notify_nws_poll.sh sls_mass_notify_weather_poll.sh \
+    sls_mass_notify_test.sh sls_mass_notify_update.sh sls_mass_notify_maintenance.sh \
+    sls_mass_notify_uninstall.sh sls_mass_notify_install_piper_voices.sh; do
+    if [ ! -x "$runtime_dir/$script" ] || ! /bin/bash -n "$runtime_dir/$script" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+      INSTALL_ERROR_CATEGORY="update_script_syntax_error"
+      log "Required runtime shell script is missing, not executable, or invalid: $script"
+      return 2
+    fi
+  done
+}
+
+verify_announcement_worker_health() {
+  local runtime_dir="${1:-/usr/local/bin/sls_mass_notify}" mode="${2:-record}"
+  local -a health_options=(--health-check)
+  case "$mode" in record) health_options+=(--record-health) ;; observe) ;; *) return 2 ;; esac
+  /usr/bin/php -n -l "$runtime_dir/sls_announcement_jobs.php" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return $?
+  /usr/bin/php -n -l "$runtime_dir/sls_mass_notify_announcement_worker.php" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return $?
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 45 \
+    /usr/bin/php "$runtime_dir/sls_mass_notify_announcement_worker.php" "${health_options[@]}" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+}
+
+ensure_piper_runtime() {
+  protected_install_phase dependencies --apply
+}
+
+verify_piper_voices() {
+  local voice_dir="$DATA_DIR/piper/voices"
+  local synthesis_file model
+  while read -r expected filename; do
+    printf '%s  %s\n' "$expected" "$voice_dir/$filename" | sha256sum -c - >/dev/null || {
+      log "Required Piper voice failed checksum validation: $filename"
+      exit 1
+    }
+  done <<'EOF'
+f7d01dde371555732c4c314111ac79672b1a5ce2fc19266ab42178fd8df7f375 en_US-lessac-low.onnx
+45754dfdebb3b8661c3fc564713772deec6e064feeb5b4e9594857dc7305193a en_US-lessac-low.onnx.json
+a5a91abb7de0f104358a25aded480ddacf1ff0762886325886ec406a2e86aab3 en_US-amy-low.onnx
+2250a9a605b8dc35a116717fadc5056695dd809e34a15d02f72a0f52d53d3ebb en_US-amy-low.onnx.json
+8d21a085cc4c0010f1f3e91d5008c8691277ccfa744eb0d747becd33a3444baf en_US-ryan-low.onnx
+b27147e56b0525962609f82f58171f4618cbf17c6fb043d7d724ff28cc4aed60 en_US-ryan-low.onnx.json
+EOF
+  for model in en_US-lessac-low.onnx en_US-amy-low.onnx en_US-ryan-low.onnx; do
+    synthesis_file="$DATA_DIR/sounds/tts/installer-voice-check-${model%.onnx}-$$.wav"
+    rm -f "$synthesis_file"
+    if ! printf '%s\n' 'SLL voice check.' | sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 90 /usr/bin/env ORT_DISABLE_TELEMETRY=1 /usr/local/bin/piper \
+      --model "$voice_dir/$model" --output-file "$synthesis_file" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+      rm -f "$synthesis_file"
+      log "Piper could not synthesize audio with $model. See $LOG_FILE."
+      exit 1
+    fi
+    soxi "$synthesis_file" >/dev/null 2>&1 || {
+      rm -f "$synthesis_file"
+      log "Piper produced an invalid WAV with $model."
+      exit 1
+    }
+    rm -f "$synthesis_file"
+  done
+}
+
+repair_runtime_permissions() {
+  # Permission repair and promotion are one authenticated, bounded operation.
+  # This replaces recursive ownership repair of arbitrary web-owned files.
+  protected_install_phase prepare --apply
+}
+
+secure_central_config() {
+  case "${1:-secure}" in secure|observe) ;; *) return 2 ;; esac
+  if ! SLS_CONFIG_METADATA_MODE="${1:-secure}" CONFIG_PATH="$CONFIG_FILE" /usr/bin/python3 -I - <<'PY'
+import os
+import pwd
+import stat
+
+path = os.environ["CONFIG_PATH"]
+parts = [part for part in path.split("/") if part]
+if not path.startswith("/") or not parts or "\x00" in path:
+    raise SystemExit(2)
+directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+parent_fd = os.open("/", directory_flags)
+try:
+    for component in parts[:-1]:
+        next_fd = os.open(component, directory_flags, dir_fd=parent_fd)
+        os.close(parent_fd)
+        parent_fd = next_fd
+    file_fd = os.open(parts[-1], os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+finally:
+    os.close(parent_fd)
+try:
+    metadata = os.fstat(file_fd)
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise SystemExit(3)
+    account = pwd.getpwnam("asterisk")
+    if os.environ.get("SLS_CONFIG_METADATA_MODE", "secure") == "secure":
+        os.fchmod(file_fd, 0o640)
+        os.fchown(file_fd, account.pw_uid, account.pw_gid)
+    verified = os.fstat(file_fd)
+    if stat.S_IMODE(verified.st_mode) != 0o640 or verified.st_uid != account.pw_uid or verified.st_gid != account.pw_gid:
+        raise SystemExit(4)
+finally:
+    os.close(file_fd)
+PY
+  then
+    log "Protected central configuration permissions or ownership could not be secured."
+    exit 1
+  fi
+}
+
+validate_ami_health_file() {
+  python3 -I - "$1" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    health = json.load(handle)
+if health.get("status") != "ok" or health.get("ami") != "authenticated" or health.get("ping") != "pong":
+    raise SystemExit("AMI health result is incomplete")
+if health.get("pjsip_show_contacts") not in {"authorized", "authorized_empty"}:
+    raise SystemExit("AMI PJSIPShowContacts authorization was not confirmed")
+if health.get("pjsip_notify") != "authorized":
+    raise SystemExit("AMI PJSIPNotify authorization was not confirmed")
+if health.get("live_paging_actions") != {
+        name: "authorized" for name in ("MuteAudio", "PlayDTMF", "Setvar", "Getvar")}:
+    raise SystemExit("AMI live-paging authorization was not confirmed for MuteAudio, PlayDTMF, Setvar and Getvar")
+PY
+}
+
+verify_ami_with_repair() (
+  local attempt probe_dir mode="${1:-repair}"
+  case "$mode" in repair|observe) ;; *) return 2 ;; esac
+  probe_dir="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-ami-check.XXXXXX")" || {
+    log "Unable to create private AMI verification storage. Check free space and /tmp permissions."
+    return 1
+  }
+  trap 'rm -f -- "$probe_dir/health.json" "$probe_dir/health.err"; rmdir -- "$probe_dir" 2>/dev/null || true' EXIT
+  for attempt in 1 2 3; do
+    if sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 15 /usr/bin/python3 /usr/local/bin/sls_mass_notify/sls_notify.py --ami-health-json \
+      >"$probe_dir/health.json" 2>"$probe_dir/health.err"; then
+      if validate_ami_health_file "$probe_dir/health.json" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+      then
+        return 0
+      fi
+    fi
+    if [ "$mode" = observe ]; then
+      log "SLL AMI authorization or readiness changed after activation. Review the loopback manager account and active Asterisk service."
+      return 1
+    fi
+    cat "$probe_dir/health.err" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>/dev/null || true
+    log "SLL AMI health check attempt $attempt failed; rebuilding the loopback manager integration."
+    refresh_module_install >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: AMI integration refresh failed. A successful authenticated AMI check is required."
+    asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || log "Warning: Asterisk manager reload failed. The authenticated AMI check will determine readiness."
+    sleep 2
+  done
+  log "SLL AMI authentication, contact/NOTIFY discovery, or caller-ready paging authorization failed after automatic repair. See $LOG_FILE."
+  return 1
+)
+
+validate_phone_collector_probe_file() {
+  python3 -I - "$1" "$2" <<'PY'
+import json
+import math
+import sys
+
+kind, path = sys.argv[1:]
+with open(path, encoding="utf-8") as handle:
+    result = json.load(handle)
+if not isinstance(result, dict) or result.get("ok") is not True:
+    raise SystemExit("Phone runtime probe failed; review the collector service and local AMI permissions.")
+if kind == "ami":
+    if result.get("ping") is not True or result.get("show_dialplan") is not True:
+        raise SystemExit("AMI Ping/ShowDialPlan authorization was not confirmed; the SLL account requires reporting permission.")
+elif kind == "health":
+    age = result.get("heartbeat_age_seconds")
+    if (result.get("connected") is not True or type(age) not in (int, float)
+            or not math.isfinite(age) or not 0 <= age <= 15
+            or any(type(result.get(key)) is not int or result[key] < 0 for key in ("active_batches", "reserved_contacts"))):
+        raise SystemExit("The phone collector has no valid current heartbeat; new phone audio admission remains blocked.")
+else:
+    raise SystemExit("Unknown phone runtime probe.")
+PY
+}
+
+verify_phone_collector() (
+  local probe_dir attempt service_ready=0
+  systemctl is-enabled --quiet sls-mass-notify-phone-events.service || {
+      log "The phone outcome collector must be enabled and active. Review systemctl status sls-mass-notify-phone-events.service, then run Repair Installation."
+      return 1
+    }
+  # A fresh Manager::add_manager account becomes usable only after FreePBX
+  # generates manager_additional.conf. Allow the existing systemd restart
+  # delay to finish; never start a disabled unit or accept status alone.
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if systemctl is-active --quiet sls-mass-notify-phone-events.service; then service_ready=1; break; fi
+    [ "$attempt" -eq 10 ] || sleep 2
+  done
+  [ "$service_ready" -eq 1 ] || {
+    log "The phone outcome collector did not become active within its bounded startup wait. Review its service journal, then run Repair Installation."
+    return 1
+  }
+  probe_dir="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-phone-collector-check.XXXXXX")" || return 1
+  trap 'rm -f -- "$probe_dir/ami.json" "$probe_dir/health.json"; rmdir -- "$probe_dir" 2>/dev/null || true' EXIT
+  if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 15 /usr/bin/python3 -I \
+      /usr/local/bin/sls_mass_notify/sls_phone_admission.py --probe-ami >"$probe_dir/ami.json" 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" \
+    || ! validate_phone_collector_probe_file ami "$probe_dir/ami.json" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+    log "The SLL phone runtime could not confirm AMI Ping and ShowDialPlan reporting authorization. Review the local AMI connection and run Repair Installation."
+    return 1
+  fi
+  for attempt in 1 2 3; do
+    if sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 5 /usr/bin/python3 -I \
+        /usr/local/bin/sls_mass_notify/sls_phone_events.py --health >"$probe_dir/health.json" 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" \
+      && validate_phone_collector_probe_file health "$probe_dir/health.json" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  log "The phone outcome collector has no fresh authenticated heartbeat. New phone audio admission remains blocked; inspect its service journal and private data permissions."
+  return 1
+)
+
+verify_pjsip_contact_inventory() (
+  local probe_dir
+  probe_dir="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-contact-check.XXXXXX")" || {
+    log "Unable to create private PJSIP verification storage. Check free space and /tmp permissions."
+    return 1
+  }
+  trap 'rm -f -- "$probe_dir/contacts.out"; rmdir -- "$probe_dir" 2>/dev/null || true' EXIT
+  if ! asterisk -rx "pjsip show contacts" >"$probe_dir/contacts.out" 2>&1; then
+    cat "$probe_dir/contacts.out" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>/dev/null || true
+    log "Asterisk could not return the PJSIP contact inventory. See $LOG_FILE."
+    return 1
+  fi
+)
+
+verify_local_api_route() (
+  local path="$1" expected_pattern="$2" expected_codes="$3" label="$4"
+  local probe_dir code
+  probe_dir="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-api-check.XXXXXX")" || {
+    log "Unable to create private API verification storage. Check free space and /tmp permissions."
+    return 1
+  }
+  trap 'rm -f -- "$probe_dir/response.out"; rmdir -- "$probe_dir" 2>/dev/null || true' EXIT
+  code="$(local_web_probe "$path" "$probe_dir/response.out" "$expected_pattern" api || true)"
+  if [[ ! "$code" =~ $expected_pattern ]]; then
+    # A failed route may return a login page or PHP exception. Do not retain
+    # that potentially sensitive response body in a shared temporary file.
+    log "$label expected HTTP $expected_codes for $path, got $code. Check routing on the detected local Apache listener ports and the application error log."
+    return 1
+  fi
+)
+
+verify_served_php_runtime() {
+  local program report category details status
+  if ! capture_local_web_probe_authority; then
+    case "${INSTALL_ERROR_CATEGORY:-}" in apache_inventory_invalid) ;; *) INSTALL_ERROR_CATEGORY=apache_inventory_unavailable ;; esac
+    INSTALL_SOLUTION="Inspect the effective Apache configuration and listener inventory."
+    log "Served PHP verification failed ($INSTALL_ERROR_CATEGORY). $INSTALL_SOLUTION"
+    return 1
+  fi
+  if [ -z "${CANDIDATE_RELEASE_VERSION:-}" ] || ! program="$(authenticated_local_web_probe_program)"; then
+    INSTALL_ERROR_CATEGORY=apache_probe_identity_mismatch
+    INSTALL_SOLUTION="Verify the publisher-authenticated installer and candidate package are paired."
+    log "Served PHP verification requires the authenticated candidate version and probe helper. $INSTALL_SOLUTION"
+    return 1
+  fi
+  # Only bounded, explicitly formatted diagnostics from the runtime UID cross
+  # into the root log. Raw PHP exception messages, headers and bodies stay private.
+  if report="$(
+    sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/bin/php -d display_errors=0 -d log_errors=0 -r "$program"'
+$authority = []; $fallback = "apache_inventory_invalid";
+try {
+    require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+    $settings = SlsConfigCrypto::decode((string)file_get_contents("/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config"));
+    $vhosts = getenv("SLS_LOCAL_WEB_VHOST_DUMP"); $config = getenv("SLS_LOCAL_WEB_CONFIG_DUMP");
+    if (!is_string($vhosts) || !is_string($config) || $config === "") { throw new \RuntimeException(); }
+    $rows = SlsLocalWebProbe::responses($settings["public_pbx_host"] ?? "", "/api/sls-mass-notify/?sls_installer_runtime=1", [], 10, $vhosts, $config, $authority);
+    $result = SlsLocalWebProbe::servedRuntimeResult($rows, $argv[1]);
+    if (!$result["attempts"] && !empty($authority["category"]) && $authority["category"] !== "ok") { $result["category"] = $authority["category"]; }
+} catch (\Throwable $e) {
+    $result = ["category"=>$authority["category"] ?? $fallback,"ports"=>[],"statuses"=>[],"attempts"=>0,"conflicting"=>false,"elapsed_ms"=>0];
+    if ($result["category"] === "ok") { $result["category"] = $fallback; }
+}
+$result["candidate_count"] = $authority["candidate_count"] ?? 0;
+if (!$result["ports"]) { $result["ports"] = $authority["candidate_ports"] ?? []; }
+echo json_encode($result, JSON_THROW_ON_ERROR);
+' "$CANDIDATE_RELEASE_VERSION" 2>/dev/null | /usr/bin/python3 -I -c '
+import json, sys
+raw = sys.stdin.buffer.read(4097)
+if not raw: sys.exit(0)
+categories = {"ok", "apache_inventory_invalid", "apache_inventory_unavailable", "apache_no_qualified_route", "apache_rewrite_unqualified", "apache_hostname_mismatch",
+              "apache_listener_unreachable", "apache_probe_redirected", "apache_probe_forbidden", "apache_probe_not_found", "apache_probe_invalid_json",
+              "apache_probe_identity_mismatch", "apache_probe_runtime_failed", "apache_probe_version_mismatch", "apache_probe_timeout", "apache_probe_invalid_schema",
+              "apache_probe_response_limit", "apache_probe_http_error"}
+try:
+    if len(raw)>4096: raise ValueError
+    d=json.loads(raw)
+    if type(d) is not dict or d["category"] not in categories or type(d["conflicting"]) is not bool: raise ValueError
+    def number(x,limit):
+        if type(x) is not int or not 0<=x<=limit: raise ValueError
+        return str(x)
+    def numbers(items,limit):
+        if type(items) is not list or len(items)>64: raise ValueError
+        return ",".join(number(i,limit) for i in items) or "none"
+    missing=d.get("missing",[])
+    allowed=set("pdo_sqlite curl dom mbstring posix openssl sodium web_runtime_must_run_as_asterisk php_8_2_or_newer php_security_floor".split())
+    allowed.update(name+"_enabled" for name in "exec proc_open posix_geteuid posix_getpwnam openssl_encrypt openssl_decrypt sodium_crypto_aead_xchacha20poly1305_ietf_encrypt sodium_crypto_pwhash_str sodium_crypto_pwhash fsync sem_get sem_acquire sem_remove".split())
+    if type(missing) is not list or len(missing)>len(allowed) or any(type(name) is not str or name not in allowed for name in missing): raise ValueError
+    print(d["category"], "missing="+(",".join(missing) or "none"), "ports="+numbers(d["ports"],65535), "http="+numbers(d["statuses"],599), "candidates="+number(d["candidate_count"],1024),
+          "attempts="+number(d["attempts"],256), "elapsed_ms="+number(d["elapsed_ms"],60000), "conflicting="+str(int(d["conflicting"])))
+except (KeyError, TypeError, ValueError, RecursionError): sys.exit(2)
+'
+  )"; then
+    if [ -z "$report" ]; then report="apache_probe_invalid_schema"; fi
+  else
+    status=$?
+    case "$status" in 124|137) report="apache_probe_timeout" ;; *) report="apache_probe_invalid_schema" ;; esac
+  fi
+  read -r category details <<<"$report"
+  if [ "$category" != ok ]; then
+    INSTALL_ERROR_CATEGORY="$category"
+    case "$category" in
+      apache_inventory_*|apache_no_qualified_route|apache_hostname_mismatch|apache_rewrite_unqualified)
+        INSTALL_SOLUTION="Review the effective admin virtual host, listener, server name, rewrites and SLL route in Apache." ;;
+      apache_listener_unreachable|apache_probe_timeout)
+        INSTALL_SOLUTION="Check the listed loopback listeners and the corresponding Apache or PHP worker health." ;;
+      apache_probe_redirected|apache_probe_forbidden|apache_probe_not_found)
+        INSTALL_SOLUTION="Review access, redirection and SLL API mapping on the listed admin listeners." ;;
+      apache_probe_runtime_failed)
+        INSTALL_SOLUTION="Review the listed prerequisites in the actual Apache PHP configuration or FPM pool and verify its runtime account." ;;
+      apache_probe_version_mismatch)
+        INSTALL_SOLUTION="Compare the served module and PHP opcode caches on all listed admin listeners against the authenticated release." ;;
+      *)
+        INSTALL_SOLUTION="Check the SLL API mapping and PHP error log on each listed admin listener." ;;
+    esac
+    log "Served PHP verification failed ($category). Expected sls_served_php_v1 for $CANDIDATE_RELEASE_VERSION. $details $INSTALL_SOLUTION"
+    return 1
+  fi
+  log "Served PHP prerequisites verified through the local API route for $CANDIDATE_RELEASE_VERSION. $details"
+}
+
+verify_dashboard_integration() {
+  local source_section="/var/www/html/admin/modules/$MODULE/dashboard/sections/SlsMassNotifyAnnouncement.class.php"
+  local source_view="/var/www/html/admin/modules/$MODULE/dashboard/views/sections/sls-mass-notify-announcement.php"
+  local dashboard_section="/var/www/html/admin/modules/dashboard/sections/SlsMassNotifyAnnouncement.class.php"
+  local dashboard_view="/var/www/html/admin/modules/dashboard/views/sections/sls-mass-notify-announcement.php"
+
+  cmp -s "$source_section" "$dashboard_section" || {
+    log "Dashboard announcement section is missing or does not match the installed module."
+    exit 1
+  }
+  cmp -s "$source_view" "$dashboard_view" || {
+    log "Dashboard announcement view is missing or does not match the installed module."
+    exit 1
+  }
+
+  if [[ "$SELECTED_ADMIN_UI" = dedicated || "$SELECTED_ADMIN_UI" = both ]]; then
+    # A paused workspace has a specific application reply, never a generic server rejection.
+    verification_operation pbx_web_verification_failed "Check /sll-admin on the qualified HTTPS site. Preserve the page settings and verify the matching optional installer asset."
+    local expected='^200$' state
+    if [ -e "$DATA_DIR/admin-workspace.json" ] || [ -L "$DATA_DIR/admin-workspace.json" ]; then
+      state="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 10 /usr/bin/php -r '
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/AdminWorkspace.php";
+echo \SLS\MassNotify\AdminWorkspace::status()["state"];')" || {
+        log 'The service account could not check the saved dedicated page settings. Preserve admin-workspace.json and check the installation log.'
+        return 1
+      }
+      case "$state" in
+        paused) expected='^403$' ;;
+        available) ;;
+        *) log 'Cannot verify dedicated page settings. Preserve the settings file and review the installation.'; return 1 ;;
+      esac
+    fi
+    local_web_probe /sll-admin '' "$expected" application >/dev/null || {
+      log 'Dedicated SLL administration did not return the expected workspace over HTTPS.'
+      return 1
+    }
+    log 'Dedicated SLL administration verified over the qualified HTTPS route.'
+    if [ "$SELECTED_ADMIN_UI" = dedicated ]; then return 0; fi
+    verification_operation dashboard_integration_failed "Check the Dashboard module, announcement widget files and native hook registration."
+  fi
+
+  php -r '
+$verified = false;
+register_shutdown_function(static function () use (&$verified) {
+    if (!$verified) { exit(1); }
+});
+require "/etc/freepbx.conf";
+$dashboard = \FreePBX::Dashboard();
+$hooks = $dashboard->getConfig("allhooks");
+$found = false;
+foreach ((array)$hooks as $page) {
+    foreach ((array)($page["entries"] ?? []) as $entry) {
+        if (($entry["rawname"] ?? "") === "SlsMassNotifyAnnouncement"
+            && ($entry["section"] ?? "") === "sls_mass_notify_announcement") {
+            $found = true;
+            break 2;
+        }
+    }
+}
+if (!$found) {
+    fwrite(STDERR, "Mass Notify announcement hook is absent from the persisted Dashboard index.\n");
+    exit(1);
+}
+require_once $argv[1];
+$section = new \FreePBX\modules\Dashboard\Sections\SlsMassNotifyAnnouncement();
+$hasControl = static function ($html, string $selector): bool {
+    $document = new DOMDocument();
+    if (!is_string($html) || $html === "" ||
+        !$document->loadHTML($html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING)) {
+        return false;
+    }
+    return (new DOMXPath($document))->evaluate("count(" . $selector . ")") === 1.0;
+};
+// The native CLI has no logged-in administrator. Exercise the real hook in
+// that state, then render both branches of the installed view with empty data.
+$restricted = "//*[contains(concat(\" \", normalize-space(@class), \" \"), \" sls-dashboard-access-restricted \")]";
+if (!$hasControl($section->getContent("sls_mass_notify_announcement"), $restricted)) {
+    fwrite(STDERR, "Mass Notify Dashboard did not render its access-restricted panel.\n");
+    exit(1);
+}
+$widget = "//*[@id=\"dashboard-sls-mass-notify-announcement\"]";
+$form = "//form[@id=\"dashboard-sls-mass-notify-announcement-form\" and @method=\"post\" and input[@name=\"slsmassnotifyserver_action\" and @value=\"send_announcement\"]]";
+foreach ([false, true] as $setupComplete) {
+    $html = load_view($argv[2], [
+        "setup_complete" => $setupComplete,
+        "source_picker_choices" => [],
+        "recipient_selection_view" => $argv[3] . "/recipient_selection.php",
+        "system_recording_options_view" => $argv[3] . "/system_recording_options.php",
+    ]);
+    $control = $setupComplete
+        ? $form . "//button[@id=\"dashboard-sls-mass-notify-announcement-submit\" and @type=\"submit\"]"
+        : "//button[@id=\"dashboard-sls-setup-open\" and @type=\"button\"]";
+    if (!$hasControl($html, $widget . $control)) {
+        fwrite(STDERR, "Mass Notify Dashboard " . ($setupComplete ? "announcement form" : "setup button") . " did not render successfully.\n");
+        exit(1);
+    }
+}
+echo "Mass Notify Dashboard restricted section, setup button and announcement form verified.\n";
+$verified = true;
+exit(0);
+' "$dashboard_section" "$dashboard_view" "/var/www/html/admin/modules/$MODULE/views" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    log "Dashboard announcement hook or panel rendering verification failed. See $LOG_FILE."
+    exit 1
+  }
+}
+
+verify_installed_payload_parity() {
+  MODULE_ROOT="/var/www/html/admin/modules/$MODULE" python3 -I - <<'PY'
+import filecmp
+import os
+import pathlib
+import stat
+
+module = pathlib.Path(os.environ["MODULE_ROOT"])
+runtime = pathlib.Path("/usr/local/bin/sls_mass_notify")
+expected_runtime = {}
+for name in (
+    "sls_mass_notify_nws_poll.sh",
+    "sls_mass_notify_weather_poll.sh",
+    "sls_mass_notify_schedule_worker.php",
+    "sls_mass_notify_announcement_worker.php",
+    "sls_mass_notify_automation_worker.php",
+    "sls_mass_notify_cluster_worker.php",
+    "sls_mass_notify_cluster_effect.php",
+    "sls_mass_notify_delivery_authorization.php",
+    "sls_mass_notify_panic.php",
+    "sls_mass_notify_live_paging.php",
+    "sls_mass_notify_weather_channels.php",
+    "sls_mass_notify_phone_agi.py",
+    "sls_mass_notify_test.sh",
+    "sls_mass_notify_update.sh",
+    "sls_mass_notify_maintenance.sh",
+    "sls_mass_notify_uninstall.sh",
+    "sls_mass_notify_install_piper_voices.sh",
+):
+    expected_runtime[pathlib.PurePosixPath(name)] = module / "bin" / name
+for source in (module / "bin" / "sls_mass_notify").rglob("*"):
+    if not source.is_file() or "__pycache__" in source.parts or source.suffix == ".pyc":
+        continue
+    relative = pathlib.PurePosixPath(source.relative_to(module / "bin" / "sls_mass_notify").as_posix())
+    expected_runtime[relative] = source
+
+actual_runtime = {
+    pathlib.PurePosixPath(path.relative_to(runtime).as_posix())
+    for path in runtime.rglob("*")
+    if path.is_file()
+    and path.relative_to(runtime).parts[:1] != ("piper",)
+    and "__pycache__" not in path.parts
+    and path.suffix != ".pyc"
+}
+if actual_runtime != set(expected_runtime):
+    missing = sorted(str(path) for path in set(expected_runtime) - actual_runtime)
+    extra = sorted(str(path) for path in actual_runtime - set(expected_runtime))
+    raise SystemExit(f"runtime manifest mismatch; missing={missing} extra={extra}")
+for relative, source in expected_runtime.items():
+    target = runtime / pathlib.Path(str(relative))
+    if not target.is_file() or not filecmp.cmp(source, target, shallow=False):
+        raise SystemExit(f"runtime file differs from packaged source: {relative}")
+
+for source_root, target_root, label in (
+    (module / "api" / "sipnotify", pathlib.Path("/var/www/html/api/sipnotify"), "desktop API"),
+    (module / "api" / "sls-mass-notify", pathlib.Path("/var/www/html/api/sls-mass-notify"), "control API"),
+    (module / "portal", pathlib.Path("/var/www/html/mass-notify"), "operator portal"),
+    (module / "assets", pathlib.Path("/var/www/html/sls_mass_notify/assets"), "public assets"),
+):
+    expected = {
+        pathlib.PurePosixPath(path.relative_to(source_root).as_posix()): path
+        for path in source_root.rglob("*")
+        if path.is_file()
+    }
+    actual = {
+        pathlib.PurePosixPath(path.relative_to(target_root).as_posix())
+        for path in target_root.rglob("*")
+        if path.is_file()
+    }
+    if actual != set(expected):
+        raise SystemExit(f"{label} manifest differs from packaged source")
+    for relative, source in expected.items():
+        target = target_root / pathlib.Path(str(relative))
+        if not target.is_file() or not filecmp.cmp(source, target, shallow=False):
+            raise SystemExit(f"{label} file differs from packaged source: {relative}")
+
+signer_source = module / "bin" / "sign_sls_mass_notify_local_sig.sh"
+signer_target = pathlib.Path("/usr/local/sbin/sign_sls_mass_notify_local_sig.sh")
+if not signer_target.is_file() or not filecmp.cmp(signer_source, signer_target, shallow=False):
+    raise SystemExit("local signer differs from packaged source")
+console_source = module / "bin" / "slsconsole"
+console_target = pathlib.Path("/usr/local/bin/slsconsole")
+console_info = console_target.lstat()
+if not stat.S_ISREG(console_info.st_mode) or console_info.st_uid != 0 or console_info.st_nlink != 1 or stat.S_IMODE(console_info.st_mode) != 0o755 or not filecmp.cmp(console_source, console_target, shallow=False):
+    raise SystemExit("SLL console differs from its protected packaged source")
+PY
+}
+
+verify_desktop_transport() {
+  local SLS_VERIFY_WEB_EPOCH=1
+  if ! capture_local_web_probe_authority; then
+    log "Desktop transport verification failed: phase=authority cause=inventory_unavailable port=0 http=0 attempts=0"
+    return 1
+  fi
+  local desktop_status=0 desktop_detail
+  desktop_detail="$(set -o pipefail
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 60 /usr/bin/php -r '
+ini_set("display_errors", "0");
+$desktopDiagnostic = static function (string $phase, string $cause, int $port, int $status, int $attempts): void {
+    printf("%s %s %d %d %d\n", $phase, $cause, $port, $status, $attempts);
+};
+$settingsFailure = static function (string $phase, string $cause) use ($desktopDiagnostic): never {
+    $desktopDiagnostic($phase, $cause, 0, 0, 0);
+    exit(1);
+};
+$path = "/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config";
+try {
+    require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+    $settings = \FreePBX\modules\SlsConfigCrypto::decode((string)file_get_contents($path));
+} catch (\Throwable $error) { $settingsFailure("config", "config_unavailable"); }
+if (!is_array($settings)) { $settingsFailure("config", "config_unavailable"); }
+if (!function_exists("openssl_decrypt")) { $settingsFailure("credentials", "credential_unavailable"); }
+$selected = null;
+foreach ((array)($settings["desktop_clients"] ?? []) as $client) {
+    if (is_array($client) && !empty($client["enabled"])) {
+        $selected = $client;
+        break;
+    }
+}
+if (!is_array($selected)) {
+    exit(3);
+}
+$key = base64_decode((string)($settings["desktop_auth_key"] ?? ""), true);
+if (!is_string($key) || strlen($key) !== 32) {
+    $settingsFailure("credentials", "credential_unavailable");
+}
+$encoded = (string)($selected["password_enc"] ?? "");
+$raw = strpos($encoded, "v1:") === 0 ? base64_decode(substr($encoded, 3), true) : false;
+if (!is_string($raw) || strlen($raw) < 29) {
+    $settingsFailure("credentials", "credential_unavailable");
+}
+$password = openssl_decrypt(
+    substr($raw, 28),
+    "aes-256-gcm",
+    $key,
+    OPENSSL_RAW_DATA,
+    substr($raw, 0, 12),
+    substr($raw, 12, 16)
+);
+$username = (string)($selected["username"] ?? "");
+if (!is_string($password) || $password === "" || $username === "") {
+    $settingsFailure("credentials", "credential_unavailable");
+}
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/LocalWebProbe.php";
+require_once "/var/www/html/admin/modules/slsmassnotifyserver/DesktopTransportProbe.php";
+$authorization = "Authorization: Basic " . base64_encode($username . ":" . $password);
+$responses = static fn(string $route, string $accept): iterable => \FreePBX\modules\SlsLocalWebProbe::responses(
+    (string)($settings["public_pbx_host"] ?? ""), $route, [$authorization, "Accept: " . $accept], 8
+);
+exit(\FreePBX\modules\SlsDesktopTransportProbe::verify($selected, $responses, $desktopDiagnostic));
+' 2>/dev/null | /usr/bin/python3 -I -c '
+# The service account can print arbitrary bytes. Bound memory and validate
+# the entire record before sending any data to the privileged installer log.
+import re, signal, sys
+signal.signal(signal.SIGALRM, lambda *_: sys.exit(0))
+signal.alarm(65)  # A stray inherited write descriptor cannot hold the installer open.
+data = sys.stdin.buffer.read(129)
+if len(data) > 128:
+    while sys.stdin.buffer.read(65536):
+        pass
+    sys.exit(0)
+record = re.fullmatch(rb"(config|credentials|stream|poll) ([a-z_]{1,32}) ([0-9]{1,5}) ([0-9]{1,3}) ([0-9]{1,3})\n", data)
+if record:
+    phase, cause = (item.decode("ascii") for item in record.groups()[:2])
+    port, status, attempts = map(int, record.groups()[2:])
+    causes = {"config_unavailable","credential_unavailable","no_qualified_route","authority_changed",
+              "transport_unavailable","connect_failed","timeout","budget_exhausted","response_limit",
+              "redirected","unauthorized","forbidden","not_found","http_error","content_type_mismatch",
+              "handshake_missing","handshake_malformed","identity_mismatch","polling_mismatch",
+              "storage_unavailable","cache_policy_mismatch","invalid_json","fallback_unavailable","unexpected_payload"}
+    if cause in causes and port <= 65535 and (status == 0 or 100 <= status <= 599) and attempts <= 256:
+        print(f"phase={phase} cause={cause} port={port} http={status} attempts={attempts}")
+')" || desktop_status=$?
+  if [ "$desktop_status" -eq 0 ]; then
+    log "Desktop live SSE authentication handshake verified."
+    return 0
+  fi
+  if [ "$desktop_status" -eq 3 ]; then
+    log "Desktop transport handshake skipped because all desktop clients are disabled."
+    return 0
+  fi
+  if [ "$desktop_status" -eq 4 ]; then
+    log "Desktop JSON polling authentication and live cursor baseline verified (stream capacity policy)."
+    return 0
+  fi
+  case "$desktop_status" in
+    124|137) desktop_detail="phase=process cause=outer_deadline port=0 http=0 attempts=0" ;;
+    *) desktop_detail="${desktop_detail:-phase=process cause=probe_process_failed port=0 http=0 attempts=0}" ;;
+  esac
+  log "Desktop transport verification failed: $desktop_detail"
+  if [ "$desktop_status" -eq 6 ]; then
+    verification_operation desktop_rate_storage_unavailable "The Desktop API reported HTTP 503 while accessing its request counters. Check free space, inodes and permissions on the SLL data directory. Preserve existing ledgers and the protected installer log."
+    log "$INSTALL_SOLUTION"
+    return 1
+  fi
+  log "Review the reported phase, HTTP status and port in the protected installer log. Check that the administrative listener serves the Desktop API and forwards the Authorization header."
+  return 1
+}

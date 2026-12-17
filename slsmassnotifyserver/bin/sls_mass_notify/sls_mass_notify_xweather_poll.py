@@ -39,7 +39,6 @@ from sls_notification_destinations import (
     dispatch_webhook_destinations,
     configured_external_destination_keys,
     external_destination_fingerprints,
-    external_delivery_uncertain,
     external_delivery_status,
     external_delivery_recorded,
     queue_external_delivery,
@@ -572,11 +571,6 @@ def _valid_time_bounds(value):
     if duration <= 0:
         return None
     return start, start + duration
-
-
-def _valid_time_overlaps(value, window_start, window_end):
-    bounds = _valid_time_bounds(value)
-    return bool(bounds and bounds[0] < window_end and bounds[1] > window_start)
 
 
 def _forecast_indicates_thunder(payload, now, horizon_seconds):
@@ -1383,31 +1377,6 @@ def submit_local_channels(recipients, desktop_clients, message, sound, is_test=F
         except Exception as exc:
             errors.append(f"audio completion: {exc}")
     return queued, errors
-
-
-def send_webhooks(config, subject, message, event_name, severity, state_label, radius, alert_id, nearest_miles=None):
-    fields = [("Storm State", state_label), ("Detection Radius", f"{radius} miles")]
-    if nearest_miles is not None:
-        fields.append(("Nearest Strike", f"{format_miles(nearest_miles)} miles"))
-    return dispatch_webhook_destinations(
-        config,
-        subject,
-        message,
-        event_name,
-        severity,
-        fields,
-        datetime.now(timezone.utc).isoformat(),
-        "xweather",
-        f"xweather-{alert_id}",
-        {
-            "storm_state": state_label,
-            "radius_miles": radius,
-            "nearest_strike_miles": round(nearest_miles, 1) if nearest_miles is not None else None,
-        },
-        live=True,
-        test=False,
-        dry_run=False,
-    )
 
 
 def quiet_hours_active(xweather):

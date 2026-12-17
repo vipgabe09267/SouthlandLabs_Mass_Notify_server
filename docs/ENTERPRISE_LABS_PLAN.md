@@ -30,17 +30,19 @@ Managed mustering, native mobile app push, dynamic geofencing, temporary visitor
 
 Use the following exact text for features whose activation can cause catastrophic duplication or physical/public action. Other Labs integrations have ordinary experimental notices.
 
-**Title:** DANGER! DO NOT USE ON PRODUCTION READY SERVERS!
+**Title:** Keep Enterprise Labs off production systems
 
-**Body:** THIS FEATURE IS DANGEROUSLY EXPEREMENTAL AND HAS NOT BEEN THOROUGHLY TESTED OR EXAMINED AND IS STRONGLY DISCOURAGED TO BE USED IN SERIOUS ENVIROMENTS. ONLY USE THIS FOR NON-PRODUCTION READY HOME LAB / NON-MISSION CRITICAL SETUPS.
+**Body:** These experimental tools can send real messages and operate connected devices. Use them only in an isolated test environment.
 
-**Checkbox:** I UNDERSTAND THE DANGEROUS RISKS AND AM WILLING TO ACCEPT THEM AND PROCEED ANYWAY.
+**Checkbox:** I understand and accept the risks of using experimental features.
 
-The checkbox remains disabled for five seconds and displays the remaining time. The server independently enforces the delay, administrator authority, session binding and warning revision. Acceptance is recorded once for the current warning revision in the encrypted configuration. It does not enable a feature automatically.
+The checkbox remains disabled for five seconds and displays the remaining time. The server independently enforces the delay, administrator authority, session binding and warning revision. The PBX records acceptance in encrypted settings. Accepting leaves feature settings unchanged.
+
+Version 0.2.5-beta keeps existing acknowledgments for the same risks. An administrator with an older, unsaved dialog must reload it. A new risk notice requires a new acknowledgment. The beta notice is separate and applies to each FreePBX administrator individually.
 
 ## Completion evidence
 
-Current candidate: **0.1.7-beta**, under review. The following describes available software checks, not provider/hardware qualification or a production SLA. Every new master and subordinate feature remains disabled until explicitly configured and enabled.
+The checks below cover software behavior. Hardware, providers and site operations need separate validation. Each new feature starts disabled.
 
 | Area | Implemented behavior and isolated checks | Remaining qualification |
 | --- | --- | --- |

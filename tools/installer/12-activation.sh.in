@@ -1,0 +1,619 @@
+module_registry_state() {
+  SLS_NATIVE_REGISTRY_MODULE="$1" php -r '
+$bootstrap_settings = ["freepbx_auth" => false, "skip_astman" => true];
+require "/etc/freepbx.conf";
+$module = getenv("SLS_NATIVE_REGISTRY_MODULE");
+if (!in_array($module, ["slsmassnotifyserver", "framework", "core", "dashboard", "backup", "recordings"], true)) { exit(2); }
+$statement = \FreePBX::Database()->prepare("SELECT version, enabled FROM modules WHERE modulename = ?");
+$statement->execute([$module]); $rows = $statement->fetchAll(\PDO::FETCH_ASSOC);
+if (count($rows) === 0) { echo "absent\n"; exit(0); }
+if (count($rows) !== 1 || !is_string($rows[0]["version"] ?? null)
+    || !preg_match("/^[A-Za-z0-9_.+-]{1,64}$/D", $rows[0]["version"])
+    || !in_array($rows[0]["enabled"] ?? null, [0, 1, "0", "1"], true)) { exit(3); }
+echo (in_array($rows[0]["enabled"], [1, "1"], true) ? "enabled" : "disabled") . "\t" . $rows[0]["version"] . "\n";
+// A native bootstrap can leave a nonzero ambient CLI status. Return success
+// explicitly, only after the registry shape and values above were verified.
+exit(0);
+'
+}
+
+native_admin_pair() {
+  case "$1/$2" in
+    17.0.35/17.0.5) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The signed installer pins a separate, non-executable HTTPS view. The
+# default FreePBX installation never requests or stages this file.
+stage_admin_ui_asset() {
+  ADMIN_UI_ASSET=""
+  case "$SELECTED_ADMIN_UI" in
+    freepbx) return 0 ;;
+    both|dedicated) ;;
+    *) return 1 ;;
+  esac
+  local source="${SLS_MASS_NOTIFY_ADMIN_UI_ASSET:-}" target="$DOWNLOAD_DIR/sll-admin.html"
+  local current=/etc/sls-mass-notify/admin-ui.html
+  if [ -z "$source" ] && [ -f "$current" ] && [ ! -L "$current" ] &&
+      [ "$(stat -c '%u:%g:%a:%h' "$current")" = "0:0:644:1" ] &&
+      [ "$(stat -c %s "$current")" -le 14336 ] && [ "$(sha256sum "$current" | awk '{print $1}')" = "$ADMIN_UI_SHA256" ]; then
+    source="$current"
+  fi
+  local base="${SLS_MASS_NOTIFY_UPDATE_ASSET_BASE:-}"
+  if [ -n "$URL" ]; then base="${URL%/*}"; fi
+  if [ -z "$source" ] && [ -n "$base" ]; then
+    fetch_release_asset "$base/sll-admin.html" "$target" 14336 || {
+      log 'Cannot download the optional administration page for this release. No interface changes were applied.'
+      return 1
+    }
+  else
+    if ! copy_private_release_asset "${source:-$OFFLINE_ASSET_DIR/sll-admin.html}" "$target" 14336; then
+      log 'Place the matching sll-admin.html beside the signed package or supply SLS_MASS_NOTIFY_ADMIN_UI_ASSET.'
+      return 1
+    fi
+  fi
+  if [ "$(sha256sum "$target" | awk '{print $1}')" != "$ADMIN_UI_SHA256" ]; then
+    log 'The optional sll-admin.html does not match this signed installer. Obtain the matching file and retry.'
+    return 1
+  fi
+  ADMIN_UI_ASSET="$target"
+}
+
+choose_admin_ui() {
+  local framework dashboard suggested=freepbx choice answer compatible=0
+  local managed=/etc/apache2/conf-available/sls-mass-notify.conf
+  framework="$(module_registry_state framework)" || return 1
+  dashboard="$(module_registry_state dashboard)" || return 1
+  framework="${framework#*$'\t'}"
+  dashboard="${dashboard#*$'\t'}"
+  if [ "$dashboard" = absent ]; then dashboard="${SLS_MASS_NOTIFY_BOOTSTRAP_DASHBOARD_VERSION:-17.0.5}"; fi
+  if native_admin_pair "$framework" "$dashboard"; then compatible=1; fi
+  if [ -f "$managed" ] && [ ! -L "$managed" ] && grep -Fxq 'AliasMatch "^/sll-admin/?$" "/var/www/html/mass-notify/index.php"' "$managed"; then
+    suggested=dedicated
+    if grep -Fxq '# SLL admin UI: both' "$managed"; then suggested=both; fi
+  fi
+  choice="$REQUESTED_ADMIN_UI"
+  if [ -z "$choice" ] && [ -t 0 ]; then
+    printf '\nSLL administration on Framework %s and Dashboard %s\n' "$framework" "$dashboard"
+    if [ "$compatible" = 1 ]; then
+      printf '  1. FreePBX with the Dashboard announcement widget\n'
+      printf '  2. Dedicated /sll-admin only (hides the Dashboard widget)\n'
+      printf '  3. Both FreePBX and /sll-admin (keeps the Dashboard widget)\n'
+    else
+      printf '  The Dashboard widget requires Framework 17.0.35 and Dashboard 17.0.5.\n'
+      printf '  2. Dedicated /sll-admin only (hides the Dashboard widget)\n'
+      printf '  3. Review native module updates in FreePBX Module Admin\n'
+      # An implicit answer must never enable a new HTTPS endpoint or remove a widget.
+      if [ "$suggested" != dedicated ]; then suggested=""; fi
+    fi
+    printf '  Only Dedicated and Both install the optional /sll-admin page. It requires HTTPS and FreePBX sign-in.\n'
+    printf '  Manage it in Mass Notify > General Settings > Administration.\n'
+    while [ -z "$choice" ]; do
+      if [ -n "$suggested" ]; then printf 'Choose an interface [%s], or q to quit: ' "$suggested"
+      else printf 'Choose 2 or 3, or q to quit: '; fi
+      IFS= read -r answer || return 1
+      case "$answer" in
+        '') choice="$suggested" ;;
+        1|freepbx)
+          if [ "$compatible" = 1 ]; then choice=freepbx
+          else printf 'This pair is outside the tested FreePBX UI versions. Choose 2 for dedicated administration or 3 to review native updates.\n'; fi ;;
+        2|dedicated) choice=dedicated ;;
+        3|both)
+          if [ "$compatible" = 1 ]; then
+            choice=both
+          elif [ "$answer" = 3 ]; then
+            log 'Open /admin/config.php?display=modules over HTTPS on this PBX. In Module Admin, select the module and review the proposed version. Back up local overlays before applying an update. Rerun the installer after the update.'
+            return 1
+          else
+            printf 'Using both interfaces requires a compatible Dashboard. Choose 2 for dedicated administration or 3 to review native updates.\n'
+          fi
+          ;;
+        q|Q) return 1 ;;
+        *) printf 'Enter a listed choice or q to quit.\n' ;;
+      esac
+    done
+  fi
+  choice="${choice:-$suggested}"
+  if [[ "$choice" = freepbx || "$choice" = both ]] && [ "$compatible" = 0 ]; then
+    log "FreePBX UI requires Framework 17.0.35 with Dashboard 17.0.5. Found $framework and $dashboard. Review updates at /admin/config.php?display=modules or retry with --admin-ui dedicated. Preserve newer installed modules."
+    return 1
+  fi
+  if [[ "$choice" = dedicated || "$choice" = both ]]; then
+    if [ -e /var/www/html/sll-admin ] || [ -L /var/www/html/sll-admin ]; then log 'An existing site owns /var/www/html/sll-admin. Resolve that path before selecting dedicated administration.'; return 1; fi
+    local auth_mode
+    if ! auth_mode="$(php -r '$bootstrap_settings=["freepbx_auth"=>false,"skip_astman"=>true]; require "/etc/freepbx.conf"; $mode=strtolower((string)\FreePBX::Config()->get("AUTHTYPE")); if (in_array($mode,["database","usermanager"],true)) { echo "sll-auth-".$mode; exit(0); } exit(1);')" \
+      || [[ "$auth_mode" != sll-auth-database && "$auth_mode" != sll-auth-usermanager ]]; then
+      log 'Dedicated administration requires native database or User Manager authentication. Review Authentication Type in FreePBX Advanced Settings.'; return 1
+    fi
+  fi
+  SELECTED_ADMIN_UI="$choice"
+  log "Selected SLL administration interface: $choice."
+}
+
+preflight_native_dependency_versions() {
+  local module floor state version failed=0
+  for module in framework core dashboard backup recordings; do
+    case "$module" in
+      framework) floor=17.0.35 ;;
+      core) floor=17.0.19 ;;
+      dashboard) floor=17.0.5 ;;
+      backup) floor=17.0.13 ;;
+      recordings) floor=17.0.6 ;;
+    esac
+    state="$(module_registry_state "$module")" || {
+      log "The native $module registration could not be verified; no SLL transaction was started."
+      return 1
+    }
+    # Missing optional prerequisites follow the authenticated installation path;
+    # Framework and Core must be active on the existing FreePBX host.
+    case "$module" in
+      framework|core)
+        if [[ "$state" != enabled$'\t'* ]]; then
+          log "Enable or restore FreePBX $module in Module Admin, then rerun the SLL installer."
+          failed=1
+          continue
+        fi ;;
+      *) [ "$state" != absent ] || continue ;;
+    esac
+    if [[ "$state" != enabled$'\t'* && "$state" != disabled$'\t'* ]]; then
+      log "The native $module registration is missing or invalid; no SLL transaction was started."
+      return 1
+    fi
+    version="${state#*$'\t'}"
+    if [[ ! "$version" =~ ^17\.[0-9]+(\.[0-9]+){1,3}$ ]] \
+      || ! /usr/bin/dpkg --compare-versions "$version" ge "$floor"; then
+      log "FreePBX $module $version does not meet the reviewed $floor requirement. Both SLL interfaces require supported native dependencies."
+      printf 'Update %s using FreePBX Module Admin on this PBX. Open /admin/config.php?display=modules over HTTPS, select %s, choose Upgrade, review the proposed changes, then apply and rerun this installer.\n' "$module" "$module" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+module_known() {
+  local state
+  state="$(module_registry_state "$1")" || return $?
+  [[ "$state" == enabled$'\t'* || "$state" == disabled$'\t'* ]]
+}
+
+module_enabled() {
+  local state
+  state="$(module_registry_state "$1")" || return $?
+  [[ "$state" == enabled$'\t'* ]]
+}
+
+lint_staged_module_php() {
+  local source_root="$1" script php_version_id
+  php_version_id="$(/usr/bin/php -n -r 'echo PHP_VERSION_ID;')" || return 1
+  if [ "$php_version_id" -lt 80500 ] && [ -e "$source_root/passkey-libs/vendor/symfony/polyfill-uuid/bootstrap85.php" ]; then
+    # The authenticated archive contains one upstream branch gated to PHP 8.5.
+    # Match both its exact bytes and its exact version-gated loader before any
+    # parser exception; unrelated PHP files always receive normal syntax checks.
+    /usr/bin/python3 -I - "$source_root" <<'PYPHP_COMPATIBILITY' || return 1
+from pathlib import Path
+import hashlib, os, stat, sys
+root = Path(sys.argv[1])
+expected = {
+    'bootstrap80.php': 'f5fb564b3680b4c79c14697e2e92053b620b90207fe30684ce4b809bd309f07e',
+    'bootstrap85.php': 'ac3e2f020892721841f0083ef34c6794992e6db06b6379969a245f51066e5a85',
+}
+identity = lambda m: (m.st_dev, m.st_ino, m.st_uid, m.st_mode, m.st_nlink,
+    m.st_size, m.st_mtime_ns, m.st_ctime_ns)
+for name, digest in expected.items():
+    path = root / 'passkey-libs/vendor/symfony/polyfill-uuid' / name
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, 'rb') as source:
+            before = os.fstat(source.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or before.st_uid != 0 or before.st_mode & 0o022 or before.st_size > 65536):
+                raise ValueError('unsafe file metadata')
+            body = source.read(65537)
+            after = os.fstat(source.fileno())
+        if (len(body) != before.st_size or identity(before) != identity(after)
+                or identity(after) != identity(path.lstat())
+                or hashlib.sha256(body).hexdigest() != digest):
+            raise ValueError('unexpected file contents')
+    except (OSError, ValueError):
+        raise SystemExit('The reviewed PHP 8.5 compatibility profile differs at ' + name
+            + '. Preserve the package and use its matching verified installer; no PHP checks were bypassed.') from None
+PYPHP_COMPATIBILITY
+  fi
+  find "$source_root" -type f -name '*.php' -print0 | while IFS= read -r -d '' script; do
+    if [ "$php_version_id" -lt 80500 ] && [ "$script" = "$source_root/passkey-libs/vendor/symfony/polyfill-uuid/bootstrap85.php" ]; then continue; fi
+    /usr/bin/php -n -l "$script" >/dev/null || {
+      log "The staged module contains an invalid PHP file: $script"
+      return 1
+    }
+  done || { log 'The staged PHP inventory or its syntax check failed.'; return 1; }
+}
+
+stage_module_directory() {
+  local state inventory_status
+  INITIAL_NATIVE_MODULE_REGISTRY_STATE=unknown
+  case "${1:-}" in
+    ''|--source-only) ;;
+    *) log 'Unknown module staging mode; no source was extracted.'; return 2 ;;
+  esac
+  # Inspection and retained-source review need only the already authenticated
+  # payload. They must not bootstrap mutable FreePBX PHP to query its registry.
+  if [ "${1:-}" != --source-only ]; then
+    state="$(module_registry_state "$MODULE")" || {
+      inventory_status=$?
+      log 'FreePBX could not return its native module registration. Installation stopped before staging; no existing module was classified as absent.'
+      return "$inventory_status"
+    }
+    case "$state" in
+      enabled$'\t'*) HAD_EXISTING_MODULE=1; MODULE_WAS_ENABLED=1; INITIAL_NATIVE_MODULE_REGISTRY_STATE=established ;;
+      disabled$'\t'*) HAD_EXISTING_MODULE=1; MODULE_WAS_ENABLED=0; INITIAL_NATIVE_MODULE_REGISTRY_STATE=established ;;
+      absent) HAD_EXISTING_MODULE=0; MODULE_WAS_ENABLED=0; INITIAL_NATIVE_MODULE_REGISTRY_STATE=known_absent ;;
+      *) log 'FreePBX returned an invalid native module registration; no module was staged.'; return 1 ;;
+    esac
+    if [ "$HAD_EXISTING_MODULE" -eq 1 ]; then
+      [ -e "$CONFIG_FILE" ] || { log "An existing SLL module is missing its protected configuration. Restore a configuration backup before upgrading."; return 1; }
+      log "Existing SLL Mass Notify Server module detected; preserving config and preparing a recoverable upgrade."
+    fi
+  fi
+  STAGING_DIR="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-stage.XXXXXX")" || return 1
+  tar -xzf "$TGZ" -C "$STAGING_DIR" || return 1
+  if [ ! -d "$STAGING_DIR/$MODULE" ] || [ ! -r "$STAGING_DIR/$MODULE/module.xml" ]; then
+    log "The staged module tree is incomplete."
+    return 1
+  fi
+  lint_staged_module_php "$STAGING_DIR/$MODULE" || return 1
+  find "$STAGING_DIR/$MODULE" -type f -name '*.sh' -print0 | while IFS= read -r -d '' script; do
+    bash -n "$script" || {
+      log "The staged module contains an invalid shell script: $script"
+      return 1
+    }
+  done || { log 'The staged shell inventory or its syntax check failed.'; return 1; }
+  find "$STAGING_DIR/$MODULE" -type f -name '*.py' -print0 | while IFS= read -r -d '' script; do
+    python3 -I -c 'import pathlib,sys; compile(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), sys.argv[1], "exec")' "$script" || {
+      log "The staged module contains an invalid Python script: $script"
+      return 1
+    }
+  done || { log 'The staged Python inventory or its syntax check failed.'; return 1; }
+}
+
+create_module_recovery_directory() {
+  /usr/bin/python3 -I - <<'PYMODULEBACKUP'
+import os, pwd, stat
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+account = pwd.getpwnam('asterisk')
+if account.pw_uid == 0: raise RuntimeError('Asterisk UID must be nonzero')
+public = '/var/www/html/admin/modules'
+parent = os.open('/', flags)
+anchor = -1
+try:
+    for part in public.split('/')[1:]:
+        child = os.open(part, flags, dir_fd=parent)
+        os.close(parent); parent = child
+    info = os.fstat(parent)
+    if (info.st_uid not in (0, account.pw_uid) or info.st_gid not in (0, account.pw_gid)
+            or info.st_mode & 0o4002):
+        raise RuntimeError('Unsafe public module directory')
+    name = '.sls-mass-notify-recovery'
+    try: os.mkdir(name, 0o700, dir_fd=parent)
+    except FileExistsError: pass
+    anchor = os.open(name, flags, dir_fd=parent)
+    opened = os.fstat(anchor)
+    named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    def mount_id(fd):
+        with open('/proc/self/fdinfo/' + str(fd), encoding='ascii') as source:
+            for line in source:
+                if line.startswith('mnt_id:'): return int(line.split(':', 1)[1])
+        raise RuntimeError('Module backup mount identity is unavailable')
+    if ((opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+            or opened.st_dev != info.st_dev or mount_id(anchor) != mount_id(parent)):
+        raise RuntimeError('Unsafe module recovery anchor; preserve it for review')
+    if (opened.st_uid, opened.st_gid, stat.S_IMODE(opened.st_mode)) != (0, 0, 0o700):
+        # mkdir inherits a setgid parent. Only an empty, root-created private
+        # inode can finish that interrupted initialization; existing contents
+        # or service ownership never become trusted through normalization.
+        if (opened.st_uid != 0 or opened.st_gid not in (0, account.pw_gid)
+                or stat.S_IMODE(opened.st_mode) not in (0o700, 0o2700) or os.listdir(anchor)):
+            raise RuntimeError('Unsafe module recovery anchor; preserve it for review')
+        os.fchown(anchor, 0, 0); os.fchmod(anchor, 0o700)
+        os.fsync(anchor)
+    child_name = 'transaction.' + os.urandom(12).hex()
+    os.mkdir(child_name, 0o700, dir_fd=anchor)
+    child = os.open(child_name, flags, dir_fd=anchor)
+    try:
+        current = os.fstat(child)
+        if current.st_uid != 0 or current.st_gid != 0 or stat.S_IMODE(current.st_mode) != 0o700:
+            raise RuntimeError('New module recovery directory changed during creation')
+        os.fsync(child)
+    finally: os.close(child)
+    os.fsync(anchor); os.fsync(parent)
+    if (os.stat(name, dir_fd=parent, follow_symlinks=False).st_dev,
+            os.stat(name, dir_fd=parent, follow_symlinks=False).st_ino) != (opened.st_dev, opened.st_ino):
+        raise RuntimeError('Module recovery anchor changed during creation')
+    print(public + '/.sls-mass-notify-recovery/' + child_name)
+finally:
+    if anchor >= 0: os.close(anchor)
+    os.close(parent)
+PYMODULEBACKUP
+}
+
+activate_staged_module() {
+  MODULE_BACKUP_DIR="$(create_module_recovery_directory)" || return 1
+  persist_install_transaction mutating || return 1
+  # Activate by descriptor-relative renames: a replaced public pathname must
+  # never redirect privileged copying or ownership changes to another tree.
+  /usr/bin/python3 -I - "$STAGING_DIR" "$MODULE_BACKUP_DIR" <<'PYACTIVATE' || return 1
+import os, pwd, stat, sys
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+account = pwd.getpwnam('asterisk')
+if account.pw_uid == 0: raise RuntimeError('Asterisk UID must be nonzero')
+def directory(path):
+    fd = os.open('/', flags)
+    try:
+        for part in path.split('/'):
+            if not part: continue
+            if part in ('.', '..'): raise RuntimeError('unsafe module directory')
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd); fd = child
+        return fd
+    except BaseException:
+        os.close(fd); raise
+stage, backup, web = (directory(path) for path in (*sys.argv[1:], '/var/www/html/admin/modules'))
+try:
+    for fd in (stage, backup):
+        info = os.fstat(fd)
+        if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o700: raise RuntimeError('unsafe private module directory')
+    if os.fstat(backup).st_dev != os.fstat(web).st_dev:
+        raise RuntimeError('module recovery must share the installed module filesystem')
+    os.mkdir('candidate', 0o700, dir_fd=backup)
+    tree = os.open('candidate', flags, dir_fd=backup)
+    source = os.open('slsmassnotifyserver', flags, dir_fd=stage)
+    def copy_tree(src, dst):
+        for name in os.listdir(src):
+            before = os.stat(name, dir_fd=src, follow_symlinks=False)
+            if before.st_uid != 0 or before.st_mode & 0o022:
+                raise RuntimeError('unprotected staged module source')
+            if stat.S_ISDIR(before.st_mode):
+                os.mkdir(name, 0o700, dir_fd=dst)
+                child = os.open(name, flags, dir_fd=src)
+                target = os.open(name, flags, dir_fd=dst)
+                try: copy_tree(child, target)
+                finally: os.close(child); os.close(target)
+            elif stat.S_ISREG(before.st_mode) and before.st_nlink == 1:
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src)
+                target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dst)
+                try:
+                    opened = os.fstat(child)
+                    if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                        raise RuntimeError('staged module changed before copy')
+                    while True:
+                        block = os.read(child, 65536)
+                        if not block: break
+                        view = memoryview(block)
+                        while view:
+                            count = os.write(target, view)
+                            if count <= 0: raise RuntimeError('short module activation copy')
+                            view = view[count:]
+                    after = os.fstat(child)
+                    if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                        raise RuntimeError('staged module changed during copy')
+                    os.fchmod(target, 0o755 if before.st_mode & 0o111 else 0o644)
+                    os.fsync(target)
+                finally: os.close(child); os.close(target)
+            else: raise RuntimeError('unsafe staged module entry')
+        os.fsync(dst)
+    try: copy_tree(source, tree)
+    except BaseException: os.close(tree); raise
+    finally: os.close(source)
+    def prepare(fd):
+        for name in os.listdir(fd):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, flags, dir_fd=fd)
+                try: prepare(child)
+                finally: os.close(child)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    opened = os.fstat(child)
+                    if (info.st_dev,info.st_ino)!=(opened.st_dev,opened.st_ino): raise RuntimeError('staged source changed')
+                    os.fchown(child,account.pw_uid,account.pw_gid)
+                    os.fchmod(child,0o755 if info.st_mode & 0o111 else 0o644)
+                    os.fsync(child)
+                finally: os.close(child)
+            else: raise RuntimeError('unsafe staged module entry')
+        os.fchown(fd,account.pw_uid,account.pw_gid); os.fchmod(fd,0o755)
+        os.fsync(fd)
+    try: prepare(tree)
+    finally: os.close(tree)
+    os.fsync(backup)
+    prior=False
+    try: info=os.stat('slsmassnotifyserver',dir_fd=web,follow_symlinks=False)
+    except FileNotFoundError: pass
+    else:
+        if not stat.S_ISDIR(info.st_mode): raise RuntimeError('installed module directory is unsafe')
+        os.rename('slsmassnotifyserver','slsmassnotifyserver',src_dir_fd=web,dst_dir_fd=backup)
+        prior=True
+        os.fsync(backup); os.fsync(web)
+    try: os.rename('candidate','slsmassnotifyserver',src_dir_fd=backup,dst_dir_fd=web)
+    except BaseException:
+        if prior:
+            os.rename('slsmassnotifyserver','slsmassnotifyserver',src_dir_fd=backup,dst_dir_fd=web)
+            os.fsync(web); os.fsync(backup)
+        raise
+    os.fsync(web); os.fsync(backup)
+    marker = os.open('module-swap-complete', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=backup)
+    os.fsync(marker); os.close(marker)
+    os.fsync(web); os.fsync(backup)
+finally:
+    for fd in (stage,backup,web): os.close(fd)
+PYACTIVATE
+  MODULE_ACTIVATED=1
+}
+
+sync_module_version() {
+  # Retain the old internal entrypoint for transaction compatibility. Native
+  # installation owns registration; writing a version here could disguise a
+  # refused hook, especially when repairing the same already-installed version.
+  module_registered_at_expected_version
+}
+
+module_registered_at_expected_version() {
+  [ -n "$CANDIDATE_RELEASE_VERSION" ] || return 1
+  SLS_MASS_NOTIFY_MODULE="$MODULE" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+require "/etc/freepbx.conf";
+$module = getenv("SLS_MASS_NOTIFY_MODULE") ?: "slsmassnotifyserver";
+$stmt = \FreePBX::Database()->prepare("SELECT version, enabled FROM modules WHERE modulename = ?");
+$stmt->execute([$module]);
+$rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+$sllStatus = count($rows) === 1 && ($rows[0]["version"] ?? null) === $argv[1]
+    && in_array($rows[0]["enabled"] ?? null, [1, "1"], true) ? 0 : 1;
+exit($sllStatus);
+' "$CANDIDATE_RELEASE_VERSION" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+}
+
+install_native_module() {
+  SLS_NATIVE_INSTALL_MODULE="$1" SLS_NATIVE_INSTALL_ACTION="${2:-install}" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+require "/etc/freepbx.conf";
+$module = getenv("SLS_NATIVE_INSTALL_MODULE");
+if (!in_array($module, ["slsmassnotifyserver", "framework", "dashboard", "backup", "recordings"], true)) { exit($sllStatus = 2); }
+$action = getenv("SLS_NATIVE_INSTALL_ACTION");
+if (!in_array($action, ["install", "enable"], true)) { exit($sllStatus = 2); }
+$report = static function ($result) {
+    if (!is_array($result)) { return; }
+    foreach (array_slice($result, 0, 10) as $message) {
+        if (!is_string($message)) { continue; }
+        $message = preg_replace("/[\x00-\x1f\x7f]/", " ", substr($message, 0, 2048));
+        fwrite(STDERR, "  " . $message . "\n");
+    }
+};
+// Moduleadmin CLI can exit zero after doInstall returns false. Consume the
+// native result directly so errors cannot be hidden by console exit semantics.
+$freepbx = \FreePBX::Create();
+$freepbx->Modules->loadAllFunctionsInc();
+$modules = \module_functions::create();
+$info = $modules->getinfo($module);
+$record = $info[$module] ?? null;
+if (!is_array($record) || !is_string($record["version"] ?? null) || $record["version"] === "") { exit($sllStatus = 3); }
+$expected = $record["version"];
+if (($record["status"] ?? null) === MODULE_STATUS_DISABLED) {
+    $result = $modules->enable($module, false, false);
+    if ($result !== true) {
+        fwrite(STDERR, "Native FreePBX module enable was refused.\n"); $report($result); exit($sllStatus = 4);
+    }
+    $info = $modules->getinfo($module); $record = $info[$module] ?? null;
+}
+if (!is_array($record) || !in_array($record["status"] ?? null,
+    [MODULE_STATUS_ENABLED, MODULE_STATUS_NOTINSTALLED, MODULE_STATUS_NEEDUPGRADE], true)) {
+    fwrite(STDERR, "Native FreePBX module status cannot enter installation.\n"); exit($sllStatus = 5);
+}
+if ($action === "enable" && ($record["status"] ?? null) !== MODULE_STATUS_ENABLED) {
+    fwrite(STDERR, "The existing module needs administrator-managed installation before it can be enabled.\n"); exit($sllStatus = 5);
+}
+if ($action === "install") {
+    $result = $modules->install($module, false, false);
+    if ($result !== true) {
+        fwrite(STDERR, "Native FreePBX module installation was refused. Preserve the installer log and recovery evidence.\n");
+        $report($result); exit($sllStatus = 6);
+    }
+}
+$statement = \FreePBX::Database()->prepare("SELECT version, enabled FROM modules WHERE modulename = ?");
+$statement->execute([$module]); $rows = $statement->fetchAll(\PDO::FETCH_ASSOC);
+if (count($rows) !== 1 || ($rows[0]["version"] ?? null) !== $expected
+    || !in_array($rows[0]["enabled"] ?? null, [1, "1"], true)) {
+    fwrite(STDERR, "Native FreePBX module registration did not match the completed installation.\n"); exit($sllStatus = 7);
+}
+echo "Native FreePBX module installation and registration verified.\n";
+$sllStatus = 0;
+exit(0);
+' || return $?
+  if [[ $1 = slsmassnotifyserver && ${2:-install} = install ]]; then
+    /usr/bin/python3 -I "${RECOVERY_TOOL:?}" --cron-action install-user
+  fi
+}
+
+enable_native_module() {
+  install_native_module "$1" enable
+}
+
+refresh_module_install() {
+  log "Refreshing SLL Mass Notify Server runtime integration through native Module Admin."
+  SLS_MASS_NOTIFY_DEFER_SIGNING=1 install_native_module "$MODULE" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    log "Native runtime refresh failed. See $LOG_FILE."
+    return 1
+  }
+}
+
+runtime_install_postconditions_available() {
+  local executable
+  for executable in \
+    /usr/local/bin/slsconsole \
+    /usr/local/bin/sls_mass_notify/sls_mass_notify_install_piper_voices.sh \
+    /usr/local/bin/sls_mass_notify/sls_notify.py \
+    /usr/local/bin/sls_mass_notify/sls_config.py \
+    /usr/local/bin/sls_mass_notify/piper/venv/bin/piper \
+    /usr/local/bin/piper \
+    "$DATA_DIR/piper/venv/bin/piper"; do
+    if [ ! -x "$executable" ]; then
+      log "Runtime prerequisite is missing or not executable: $executable"
+      return 1
+    fi
+  done
+  MODULE_ROOT="/var/www/html/admin/modules/$MODULE" python3 -I - <<'PY'
+import filecmp
+import os
+import pathlib
+
+module = pathlib.Path(os.environ["MODULE_ROOT"])
+runtime = pathlib.Path("/usr/local/bin/sls_mass_notify")
+expected = {}
+for name in (
+    "sls_mass_notify_nws_poll.sh",
+    "sls_mass_notify_weather_poll.sh",
+    "sls_mass_notify_schedule_worker.php",
+    "sls_mass_notify_announcement_worker.php",
+    "sls_mass_notify_automation_worker.php",
+    "sls_mass_notify_cluster_worker.php",
+    "sls_mass_notify_cluster_effect.php",
+    "sls_mass_notify_delivery_authorization.php",
+    "sls_mass_notify_panic.php",
+    "sls_mass_notify_live_paging.php",
+    "sls_mass_notify_weather_channels.php",
+    "sls_mass_notify_phone_agi.py",
+    "sls_mass_notify_test.sh",
+    "sls_mass_notify_update.sh",
+    "sls_mass_notify_maintenance.sh",
+    "sls_mass_notify_uninstall.sh",
+    "sls_mass_notify_install_piper_voices.sh",
+):
+    expected[pathlib.PurePosixPath(name)] = module / "bin" / name
+source_root = module / "bin" / "sls_mass_notify"
+if not source_root.is_dir():
+    print("Runtime source directory is missing: bin/sls_mass_notify")
+    raise SystemExit(1)
+for source in source_root.rglob("*"):
+    if source.is_file() and "__pycache__" not in source.parts and source.suffix != ".pyc":
+        expected[pathlib.PurePosixPath(source.relative_to(source_root).as_posix())] = source
+actual = {
+    pathlib.PurePosixPath(path.relative_to(runtime).as_posix())
+    for path in runtime.rglob("*")
+    if path.is_file()
+    and path.relative_to(runtime).parts[:1] != ("piper",)
+    and "__pycache__" not in path.parts
+    and path.suffix != ".pyc"
+}
+if actual != set(expected):
+    for label, paths in (("missing", set(expected) - actual), ("unexpected", actual - set(expected))):
+        for path in sorted(paths)[:12]:
+            print(f"Runtime inventory {label}: {str(path)!r}")
+    raise SystemExit(1)
+for relative, source in expected.items():
+    target = runtime / pathlib.Path(str(relative))
+    if not target.is_file() or not filecmp.cmp(source, target, shallow=False):
+        print(f"Runtime file does not match the installed package: {str(relative)!r}")
+        raise SystemExit(1)
+PY
+}

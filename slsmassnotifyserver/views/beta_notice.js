@@ -72,7 +72,7 @@
         document.addEventListener('visibilitychange', resetTick);
         window.addEventListener('focus', resetTick);
         window.addEventListener('blur', resetTick);
-        status.textContent = 'Read this warning before agreeing. SLL is for noncritical testing only.';
+        status.textContent = 'Read this warning before agreeing. The button unlocks after five seconds.';
         const timer = setInterval(() => {
             const now = performance.now();
             if (document.visibilityState === 'visible' && document.hasFocus() && dialog.open) {
@@ -87,13 +87,17 @@
                 window.removeEventListener('focus', resetTick);
                 window.removeEventListener('blur', resetTick);
                 button.disabled = false;
+                status.textContent = 'You can now agree and continue.';
             }
         }, 100);
         button.addEventListener('click', async () => {
             if (button.disabled || visibleMilliseconds < 5000) return;
             button.disabled = true;
             try {
-                await request('beta_notice_accept', {challenge, agree: '1'});
+                const result = await request('beta_notice_accept', {challenge, agree: '1'});
+                if (result.acknowledged !== true) {
+                    throw new Error('FreePBX did not confirm your acknowledgment.');
+                }
                 finish();
             } catch (error) {
                 status.textContent = `${error.message} Reload this page before trying again.`;

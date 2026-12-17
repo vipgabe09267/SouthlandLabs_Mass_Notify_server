@@ -1,0 +1,1002 @@
+remove_phone_collector_service() {
+  local unit="/etc/systemd/system/sls-mass-notify-phone-events.service" active_state
+  [ -e "$unit" ] || [ -L "$unit" ] || return 0
+  python3 -I - "$unit" <<'PY'
+import os
+import stat
+import sys
+path = sys.argv[1]
+metadata = os.lstat(path)
+if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+        or metadata.st_uid != 0 or metadata.st_mode & 0o022):
+    raise SystemExit("Refusing to remove an unsafe phone collector service file.")
+with open(path, encoding="utf-8") as handle:
+    if handle.read(128).splitlines()[:2] != ["# Managed by SLS Mass Notify Server", "[Unit]"]:
+        raise SystemExit("Refusing to remove an unrelated phone collector service.")
+PY
+  [ "$?" -eq 0 ] || return 1
+  /usr/bin/timeout --kill-after=2 20 systemctl disable --now sls-mass-notify-phone-events.service || return 1
+  active_state="$(/usr/bin/timeout --kill-after=2 10 systemctl show --property=ActiveState --value sls-mass-notify-phone-events.service)" || return 1
+  case "$active_state" in inactive|failed) ;; *) log "The phone collector has not stopped; its service file was preserved."; return 1 ;; esac
+  rm -- "$unit" || return 1
+  /usr/bin/timeout --kill-after=2 10 systemctl daemon-reload || return 1
+}
+
+repair_restored_api_directory_access() {
+  # Legacy installers create root-owned directories under umask027. Repair
+  # only the two public API trees after proving they match the restored module.
+  python3 -I - "/var/www/html/admin/modules/$MODULE" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+import time
+
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+directories = []
+entries = 0
+total_bytes = 0
+started = time.monotonic()
+
+def open_directory(path):
+    current = os.open('/', flags)
+    try:
+        for component in path.split('/')[1:]:
+            if component in {'', '.', '..'}:
+                raise RuntimeError('invalid API directory')
+            following = os.open(component, flags, dir_fd=current)
+            os.close(current)
+            current = following
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+def digest(directory, name):
+    global total_bytes
+    descriptor = os.open(name, file_flags, dir_fd=directory)
+    with os.fdopen(descriptor, 'rb') as handle:
+        metadata = os.fstat(handle.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise RuntimeError('unsafe API file')
+        total_bytes += metadata.st_size
+        if total_bytes > 32 * 1024 * 1024:
+            raise RuntimeError('API source comparison exceeds its limit')
+        result = hashlib.sha256()
+        read_bytes = 0
+        while True:
+            if time.monotonic() - started > 5:
+                raise RuntimeError('API source comparison exceeds its limit')
+            block = handle.read(65536)
+            if not block:
+                return result.digest()
+            read_bytes += len(block)
+            if read_bytes > metadata.st_size:
+                raise RuntimeError('API file changed during source comparison')
+            result.update(block)
+
+def verify(source, target):
+    global entries
+    names = sorted(os.listdir(source))
+    if names != sorted(os.listdir(target)):
+        raise RuntimeError('API inventory differs from the restored source')
+    directories.append(os.dup(target))
+    for name in names:
+        entries += 1
+        if entries > 512 or time.monotonic() - started > 5:
+            raise RuntimeError('API source comparison exceeds its limit')
+        source_meta = os.stat(name, dir_fd=source, follow_symlinks=False)
+        target_meta = os.stat(name, dir_fd=target, follow_symlinks=False)
+        if stat.S_ISDIR(source_meta.st_mode) and stat.S_ISDIR(target_meta.st_mode):
+            child_source = os.open(name, flags, dir_fd=source)
+            try:
+                child_target = os.open(name, flags, dir_fd=target)
+                try:
+                    verify(child_source, child_target)
+                finally:
+                    os.close(child_target)
+            finally:
+                os.close(child_source)
+        elif stat.S_ISREG(source_meta.st_mode) and stat.S_ISREG(target_meta.st_mode):
+            if digest(source, name) != digest(target, name):
+                raise RuntimeError('API file differs from the restored source')
+        else:
+            raise RuntimeError('unsafe API entry')
+
+try:
+    for name, source_path, target_path in (('sipnotify', '/api/sipnotify', '/var/www/html/api/sipnotify'), ('sls-mass-notify', '/api/sls-mass-notify', '/var/www/html/api/sls-mass-notify'), ('operator-portal', '/portal', '/var/www/html/mass-notify')):
+        try:
+            source = open_directory(sys.argv[1] + source_path)
+        except FileNotFoundError:
+            # Signed releases from before the separate operator portal have
+            # no portal tree. Their two API trees still require verification.
+            if name == 'operator-portal':
+                continue
+            raise
+        try:
+            target = open_directory(target_path)
+            try:
+                if 'index.php' not in os.listdir(source):
+                    raise RuntimeError('restored API source is incomplete')
+                verify(source, target)
+            finally:
+                os.close(target)
+        finally:
+            os.close(source)
+    # Every restored inventory must verify before any permission changes. Held directory
+    # descriptors prevent symlink traversal if a pathname changes afterward.
+    for descriptor in directories:
+        os.fchmod(descriptor, 0o755)
+        os.fsync(descriptor)
+except (OSError, ValueError, RuntimeError):
+    raise SystemExit('Unable to verify and restore public API directory access; recovery files were retained.') from None
+finally:
+    for descriptor in directories:
+        os.close(descriptor)
+PY
+}
+
+prepare_install_recovery() {
+  RECOVERY_DIR="$(mktemp -d "${INSTALL_TRANSACTION_DIR:-$INSTALL_TEMP_ROOT}/sls-mass-notify-recovery.XXXXXX")" || return 1
+  chmod 0700 "$RECOVERY_DIR" || return 1
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" preflight-services || return 1
+  local idle_status pending_baseline="$RECOVERY_DIR/.idle-before.pending"
+  if /usr/bin/python3 -I "$IDLE_TOOL" --data "$DATA_DIR" inspect --repair-collector >"$pending_baseline"; then
+    if ! chmod 0600 "$pending_baseline" || ! mv -T -- "$pending_baseline" "$RECOVERY_DIR/idle-before.json"; then
+      verification_operation notification_idle_snapshot_failed "The protected idle baseline could not be published. Check storage and preserve the private transaction directory."
+      return 1
+    fi
+  else
+    idle_status=$?
+    if [ "$idle_status" -eq 75 ]; then
+      verification_operation enterprise_worker_active "An enterprise worker is still active. Allow the cluster, edge or incident-response work to finish before retrying installation."
+    else
+      verification_operation notification_idle_snapshot_failed "SLL could not establish notification idleness. Check active paging, pending work and phone history, then retry when idle."
+    fi
+    rm -f -- "$pending_baseline" || log "An incomplete private idle snapshot remains in the transaction directory."
+    return "$idle_status"
+  fi
+  # Complete closed rows remain private evidence only. They can prove a later
+  # retention expiry even on an old collector; no recovery operation restores
+  # this copy over live admissions, reservations or delivery outcomes.
+  /usr/bin/python3 -I "$IDLE_TOOL" --data "$DATA_DIR" snapshot-history-evidence \
+    --baseline "$RECOVERY_DIR/idle-before.json" \
+    --retained-history-evidence "$RECOVERY_DIR/history-evidence.json" || return 1
+  RECOVERY_HISTORY_EVIDENCE="$RECOVERY_DIR/history-evidence.json"
+  # Preserve only module-owned registration, the configured/legacy AMI names,
+  # eight recording identities and enrollment in existing backup jobs.
+  # Operational ledgers remain live and are never part of this restoration.
+  local ami_names
+  ami_names="$(/usr/bin/python3 -I - "$INSTALL_BOOTSTRAP_DIR/sls_config_crypto.py" "$CONFIG_FILE" <<'PYAMINAMES'
+import json, pathlib, re, sys, types
+path = pathlib.Path(sys.argv[1]); crypto = types.ModuleType('snapshot_config_crypto'); crypto.__file__ = str(path)
+exec(compile(path.read_bytes(), str(path), 'exec'), crypto.__dict__)
+config = pathlib.Path(sys.argv[2])
+name = crypto.read_config(config).get('ami', {}).get('username') if config.exists() else 'slsmassnotify'
+if isinstance(name, str): name = name.strip(" \t\r\n\x00\x0b")
+if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9_.-]{1,64}', name):
+    raise SystemExit('The configured AMI identity cannot be snapshotted safely')
+print(json.dumps(list(dict.fromkeys((name, 'sls_mass_notify')))))
+PYAMINAMES
+)" || return 1
+  SLS_RECOVERY_AMI_NAMES="$ami_names" php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+require "/etc/freepbx.conf";
+$stmt = \FreePBX::Database()->prepare("SELECT * FROM modules WHERE modulename = ?");
+$stmt->execute(["slsmassnotifyserver"]);
+$row = $stmt->fetch(\PDO::FETCH_ASSOC);
+$amiNames = json_decode((string)getenv("SLS_RECOVERY_AMI_NAMES"), true, 8, JSON_THROW_ON_ERROR);
+if (!is_array($amiNames) || !array_is_list($amiNames) || count($amiNames) < 1 || count($amiNames) > 2
+    || count(array_unique($amiNames)) !== count($amiNames) || !in_array("sls_mass_notify", $amiNames, true)) {
+    throw new \RuntimeException("Invalid scoped AMI snapshot identities");
+}
+foreach ($amiNames as $name) { if (!is_string($name) || !preg_match("/^[a-z0-9_.-]{1,64}$/D", $name)) { throw new \RuntimeException("Invalid AMI snapshot identity"); } }
+$amiTable = \FreePBX::Database()->prepare("SHOW TABLES LIKE ?"); $amiTable->execute(["manager"]);
+$amiTablePresent = $amiTable->fetchColumn() !== false;
+$amiRows = [];
+$amiLookup = $amiTablePresent ? \FreePBX::Database()->prepare("SELECT * FROM manager WHERE name = ?") : null;
+$amiColumns = ["manager_id", "name", "secret", "deny", "permit", "read", "write", "writetimeout"];
+foreach ($amiNames as $name) {
+    $rows = [];
+    if ($amiLookup) { $amiLookup->execute([$name]); $rows = $amiLookup->fetchAll(\PDO::FETCH_ASSOC); }
+    if (count($rows) > 1) { throw new \RuntimeException("The scoped AMI account is ambiguous"); }
+    foreach ($rows as $entry) {
+        if (count($entry) !== count($amiColumns) || array_diff(array_keys($entry), $amiColumns)
+            || ($entry["name"] ?? null) !== $name) { throw new \RuntimeException("Unsupported native Manager schema; no SLL integration was changed"); }
+        foreach ($entry as $value) { if (!(is_string($value) || is_int($value) || $value === null) || is_string($value) && strlen($value) > 4096) { throw new \RuntimeException("Invalid native Manager recovery value"); } }
+    }
+    $amiRows[$name] = $rows;
+}
+$filenames = ["custom/SLS_Mass_Notify_Paging_Tone_Opening", "custom/SLS_Mass_Notify_Paging_Tone_Closing", "custom/SLS_Mass_Notify_NWS_Alert", "custom/SLS_Mass_Notify_Lightning_Alert", "custom/Paging_Tone_Opening", "custom/Paging_Tone_Closing", "custom/NWS_alert", "custom/Lightning_alert"];
+$recordings = [];
+$exists = \FreePBX::Database()->prepare("SHOW TABLES LIKE ?"); $exists->execute(["recordings"]);
+$lookup = $exists->fetchColumn() !== false ? \FreePBX::Database()->prepare("SELECT * FROM recordings WHERE filename = ? ORDER BY id") : null;
+foreach ($filenames as $filename) { $recordings[$filename] = []; if ($lookup) { $lookup->execute([$filename]); $recordings[$filename] = $lookup->fetchAll(\PDO::FETCH_ASSOC); } if (count($recordings[$filename]) > 100) { throw new \RuntimeException("Too many rows use a reserved SLL recording name"); } }
+// Current installs never edit job selections. Keep the field for historical rollback.
+$enrollment = [];
+$asset = "/var/www/html/admin/assets/slsmassnotifyserver";
+$encoded = json_encode(["schema" => 3, "row" => $row ?: null, "asset_present" => is_link($asset) || file_exists($asset), "recordings" => $recordings, "backup_enrollment" => $enrollment,
+    "ami_names" => $amiNames, "ami_rows" => $amiRows, "ami_table_present" => $amiTablePresent], JSON_THROW_ON_ERROR);
+if (strlen($encoded) > 1044480) { throw new \RuntimeException("Scoped installation recovery metadata exceeds its bounded private snapshot; no integration was changed"); }
+echo $encoded;
+$sllStatus = 0;
+exit(0);
+' >"$RECOVERY_DIR/module-registration.json" || return 1
+  chmod 0600 "$RECOVERY_DIR/module-registration.json" || return 1
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" --approval "$UPGRADE_TRUST_DIR/previous-root-approval.json" snapshot || return 1
+  seal_install_recovery_inputs || return 1
+}
+
+prepare_module_ami_intent() {
+  /usr/bin/python3 -I - "$INSTALL_BOOTSTRAP_DIR/sls_config_crypto.py" "$TRANSACTION_TOOL" "$CONFIG_FILE" "$RECOVERY_DIR" <<'PYAMIINTENT'
+import hashlib, pathlib, re, sys, types
+def helper(path, name):
+    path = pathlib.Path(path); module = types.ModuleType(name); module.__file__ = str(path)
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+    return module
+crypto = helper(sys.argv[1], 'intent_config_crypto')
+journal = helper(sys.argv[2], 'intent_transaction')
+root = pathlib.Path(sys.argv[4])
+saved = journal.decode_json(journal.read(root / 'module-registration.json', 1048576))
+settings = crypto.read_config(pathlib.Path(sys.argv[3]))
+ami = settings.get('ami', {})
+name, secret = ami.get('username'), ami.get('password')
+if isinstance(name, str): name = name.strip(" \t\r\n\x00\x0b")
+if isinstance(secret, str): secret = secret.strip(" \t\r\n\x00\x0b")
+if (saved.get('schema') != 3 or not isinstance(name, str) or not re.fullmatch(r'[a-z0-9_.-]{1,64}', name)
+        or name not in saved.get('ami_names', []) or not isinstance(secret, str)
+        or not re.fullmatch(r'[\x21-\x7e]{1,128}', secret)):
+    raise SystemExit('AMI registration intent does not match the protected snapshot and configuration')
+value = {'schema': 1, 'username': name, 'secret_sha256': hashlib.sha256(secret.encode()).hexdigest()}
+path = root / 'module-ami-intent.json'
+try: previous = journal.decode_json(journal.read(path))
+except FileNotFoundError: previous = None
+if previous is not None and previous != value:
+    raise SystemExit('The protected AMI registration intent already contains different evidence')
+if previous is None: journal.atomic(path, value)
+print('Protected AMI registration intent retained; no credential was logged.')
+PYAMIINTENT
+}
+
+registration_recovery_input() {
+  /usr/bin/python3 -I - "$TRANSACTION_TOOL" "$RECOVERY_DIR" <<'PYREGISTRATION'
+import json, pathlib, sys, types
+path = pathlib.Path(sys.argv[1]); journal = types.ModuleType('registration_transaction'); journal.__file__ = str(path)
+exec(compile(path.read_bytes(), str(path), 'exec'), journal.__dict__)
+root = pathlib.Path(sys.argv[2])
+value = journal.decode_json(journal.read(root / 'module-registration.json', 1048576))
+if value.get('schema') == 3:
+    try: intent = journal.decode_json(journal.read(root / 'module-ami-intent.json'))
+    except FileNotFoundError: intent = None
+    value['ami_intent'] = intent
+body = json.dumps(value, separators=(',', ':'), allow_nan=False)
+if len(body.encode()) > 1048576:
+    raise SystemExit('Scoped recovery input exceeds its private bound')
+print(body)
+PYREGISTRATION
+}
+
+verify_install_idle_history() {
+  assert_worker_coordination || {
+    log 'The installer worker guard exited unexpectedly; preserve recovery evidence.'
+    return 1
+  }
+  local attempt maximum=10
+  local -a inspection=(--data "$DATA_DIR" inspect --baseline "$RECOVERY_DIR/idle-before.json")
+  if [ -n "$RECOVERY_HISTORY_EVIDENCE" ]; then inspection+=(--history-evidence "$RECOVERY_HISTORY_EVIDENCE"); fi
+  if [ -n "$RECOVERY_HISTORY_LOSS_APPROVAL" ]; then inspection+=(--history-loss-approval "$RECOVERY_HISTORY_LOSS_APPROVAL"); fi
+  # Repair inspection is for the pre-install baseline only. A completed
+  # installation or rollback must have its ledger and a fresh collector
+  # heartbeat. Cron can briefly launch a worker which exits at the held guard;
+  # require the complete strict check after that process has exited as well.
+  for ((attempt=1; attempt<=maximum; attempt++)); do
+    assert_worker_coordination || return 1
+    if /usr/bin/python3 -I "$IDLE_TOOL" "${inspection[@]}" >/dev/null; then
+      assert_worker_coordination || return 1
+      return 0
+    fi
+    assert_worker_coordination || return 1
+    if [ "$attempt" -lt "$maximum" ]; then sleep 1; fi
+  done
+  return 1
+}
+
+restore_module_registration() {
+  [ -n "$RECOVERY_DIR" ] && [ -f "$RECOVERY_DIR/module-registration.json" ] || return 1
+  # Root supplies a read-only stdin descriptor; PHP runs as asterisk and never
+  # receives access to the private recovery directory or executable snapshots.
+  php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+require "/etc/freepbx.conf";
+$raw = stream_get_contents(STDIN, 1048577);
+if (strlen($raw) > 1048576) { throw new \RuntimeException("Oversized registration snapshot"); }
+$data = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+if (!in_array($data["schema"] ?? null, [2, 3], true) || !array_key_exists("row", $data)) { throw new \RuntimeException("Invalid registration snapshot"); }
+$row = $data["row"];
+if ($row !== null && (!is_array($row) || ($row["modulename"] ?? "") !== "slsmassnotifyserver")) { throw new \RuntimeException("Invalid module registration identity"); }
+foreach (($row ?? []) as $column => $value) {
+    if (!preg_match("/^[A-Za-z_][A-Za-z0-9_]*$/D", $column) || !(is_scalar($value) || $value === null)) { throw new \RuntimeException("Invalid registration column"); }
+}
+$filenames = ["custom/SLS_Mass_Notify_Paging_Tone_Opening", "custom/SLS_Mass_Notify_Paging_Tone_Closing", "custom/SLS_Mass_Notify_NWS_Alert", "custom/SLS_Mass_Notify_Lightning_Alert", "custom/Paging_Tone_Opening", "custom/Paging_Tone_Closing", "custom/NWS_alert", "custom/Lightning_alert"];
+if (!is_array($data["recordings"] ?? null) || array_keys($data["recordings"]) !== $filenames || !is_array($data["backup_enrollment"] ?? null)) { throw new \RuntimeException("Invalid scoped integration snapshot"); }
+$validateRow = static function ($candidate) {
+    if (!is_array($candidate) || !$candidate) { throw new \RuntimeException("Invalid recovery row"); }
+    foreach ($candidate as $column => $value) {
+        if (!preg_match("/^[A-Za-z_][A-Za-z0-9_]*$/D", $column) || !(is_scalar($value) || $value === null)) { throw new \RuntimeException("Invalid recovery column"); }
+    }
+};
+foreach ($data["recordings"] as $filename => $rows) {
+    if (!is_array($rows) || count($rows) > 100) { throw new \RuntimeException("Invalid recording recovery rows"); }
+    foreach ($rows as $recording) { $validateRow($recording); if (($recording["filename"] ?? "") !== $filename) { throw new \RuntimeException("Recording recovery identity mismatch"); } }
+}
+foreach ($data["backup_enrollment"] as $entry) {
+    if (!is_array($entry) || !is_string($entry["job"] ?? null) || $entry["job"] === "" || strlen($entry["job"]) > 128 || preg_match("/[\x00-\x1f\x7f]/", $entry["job"]) || !is_bool($entry["present"] ?? null) || !(is_scalar($entry["value"] ?? null) || ($entry["value"] ?? null) === null)) { throw new \RuntimeException("Invalid backup enrollment recovery entry"); }
+}
+$amiNames = []; $amiRows = []; $amiIntent = null; $amiRender = false;
+$amiColumns = ["manager_id", "name", "secret", "deny", "permit", "read", "write", "writetimeout"];
+$validateAmiRow = static function ($entry, $name) use ($amiColumns) {
+    if (!is_array($entry) || count($entry) !== count($amiColumns) || array_diff(array_keys($entry), $amiColumns)
+        || ($entry["name"] ?? null) !== $name || !preg_match("/^[1-9][0-9]{0,19}$/D", (string)($entry["manager_id"] ?? ""))) {
+        throw new \RuntimeException("Invalid scoped native AMI recovery row");
+    }
+    foreach ($entry as $value) {
+        if (!(is_string($value) || is_int($value) || $value === null) || is_string($value) && strlen($value) > 4096) {
+            throw new \RuntimeException("Invalid native AMI recovery value");
+        }
+    }
+};
+$ownedAmiRow = static function ($entry, $name, $secretHash, $canonical) {
+    if (($entry["name"] ?? null) !== $name || !is_string($entry["secret"] ?? null) || $entry["secret"] === ""
+        || !hash_equals($secretHash, hash("sha256", $entry["secret"]))
+        || !in_array($entry["writetimeout"] ?? null, [1000, "1000"], true)
+        || !is_string($entry["read"] ?? null) || ($entry["write"] ?? null) !== $entry["read"]
+        || !in_array($entry["read"], ["system,call,originate", "system,call,originate,reporting"], true)
+        || !is_string($entry["permit"] ?? null) || !is_string($entry["deny"] ?? null)) { return false; }
+    if ($canonical) {
+        return $entry["read"] === "system,call,originate,reporting"
+            && $entry["permit"] === "127.0.0.1/255.255.255.255&::1/128"
+            && $entry["deny"] === "0.0.0.0/0.0.0.0&::/0";
+    }
+    $permit = explode("&", $entry["permit"]); $deny = explode("&", $entry["deny"]);
+    return $permit !== [] && !array_diff($permit, ["127.0.0.1/255.255.255.255", "127.0.0.1/32", "::1/128"])
+        && (in_array("0.0.0.0/0.0.0.0", $deny, true) || in_array("0.0.0.0/0", $deny, true))
+        && (!in_array("::1/128", $permit, true) || in_array("::/0", $deny, true));
+};
+if ($data["schema"] === 3) {
+    $amiNames = $data["ami_names"] ?? null; $amiRows = $data["ami_rows"] ?? null;
+    if (!is_array($amiNames) || !array_is_list($amiNames) || count($amiNames) < 1 || count($amiNames) > 2
+        || count(array_unique($amiNames)) !== count($amiNames) || !in_array("sls_mass_notify", $amiNames, true)
+        || !is_array($amiRows) || count($amiRows) !== count($amiNames) || array_diff(array_keys($amiRows), $amiNames)
+        || !is_bool($data["ami_table_present"] ?? null)) { throw new \RuntimeException("Invalid scoped AMI recovery snapshot"); }
+    $priorIds = [];
+    foreach ($amiNames as $name) {
+        if (!is_string($name) || !preg_match("/^[a-z0-9_.-]{1,64}$/D", $name)
+            || !is_array($amiRows[$name]) || !array_is_list($amiRows[$name]) || count($amiRows[$name]) > 1
+            || !$data["ami_table_present"] && $amiRows[$name]) { throw new \RuntimeException("Invalid scoped AMI recovery identity"); }
+        foreach ($amiRows[$name] as $entry) {
+            $validateAmiRow($entry, $name);
+            $id = (string)$entry["manager_id"];
+            if (isset($priorIds[$id])) { throw new \RuntimeException("Ambiguous prior AMI account identifier"); }
+            $priorIds[$id] = true;
+        }
+    }
+    $amiIntent = $data["ami_intent"] ?? null;
+    if ($amiIntent !== null) {
+        if (!is_array($amiIntent) || count($amiIntent) !== 3 || ($amiIntent["schema"] ?? null) !== 1
+            || !is_string($amiIntent["username"] ?? null) || !in_array($amiIntent["username"], $amiNames, true)
+            || !is_string($amiIntent["secret_sha256"] ?? null) || !preg_match("/^[a-f0-9]{64}$/D", $amiIntent["secret_sha256"])) {
+            throw new \RuntimeException("Invalid protected AMI registration intent");
+        }
+        $expectedNames = array_values(array_unique([$amiIntent["username"], "sls_mass_notify"]));
+        if (count($expectedNames) !== count($amiNames) || array_diff($amiNames, $expectedNames)) {
+            throw new \RuntimeException("AMI snapshot identities differ from the protected registration intent");
+        }
+    }
+}
+$db = \FreePBX::Database();
+$db->beginTransaction();
+try {
+    $amiPlan = [];
+    if ($data["schema"] === 3) {
+        $table = $db->prepare("SHOW TABLES LIKE ?"); $table->execute(["manager"]);
+        $tablePresent = $table->fetchColumn() !== false;
+        if (!$tablePresent && $data["ami_table_present"]) { throw new \RuntimeException("The prior native Manager table is missing; preserve recovery evidence"); }
+        $lookup = $tablePresent ? $db->prepare("SELECT * FROM manager WHERE name = ? FOR UPDATE") : null;
+        foreach ($amiNames as $name) {
+            $current = [];
+            if ($lookup) { $lookup->execute([$name]); $current = $lookup->fetchAll(\PDO::FETCH_ASSOC); }
+            if (count($current) > 1) { throw new \RuntimeException("The current scoped AMI account is ambiguous"); }
+            foreach ($current as $entry) { $validateAmiRow($entry, $name); }
+            $before = $amiRows[$name];
+            if ($current === $before) { continue; }
+            if ($amiIntent === null
+                || $before && !$ownedAmiRow($before[0], $name, $amiIntent["secret_sha256"], false)
+                || $current && !$ownedAmiRow($current[0], $name, $amiIntent["secret_sha256"], true)) {
+                throw new \RuntimeException("Native AMI account changed independently; it was not overwritten");
+            }
+            $amiPlan[$name] = ["before" => $before, "current" => $current];
+        }
+        $willDelete = [];
+        foreach ($amiPlan as $name => $plan) { if ($plan["current"]) { $willDelete[(string)$plan["current"][0]["manager_id"]] = $name; } }
+        foreach ($amiPlan as $name => $plan) {
+            if (!$plan["before"]) { continue; }
+            $id = (string)$plan["before"][0]["manager_id"];
+            $collision = $db->prepare("SELECT * FROM manager WHERE manager_id = ? FOR UPDATE"); $collision->execute([$id]);
+            foreach ($collision->fetchAll(\PDO::FETCH_ASSOC) as $entry) {
+                if (!isset($willDelete[$id]) || ($entry["name"] ?? null) !== $willDelete[$id]) {
+                    throw new \RuntimeException("A prior AMI identifier is now owned by another account; it was not overwritten");
+                }
+            }
+        }
+        // Delete only the exact candidate-owned row inspected above. This also
+        // detects a concurrent native Manager edit before a scoped replacement.
+        foreach ($amiPlan as $plan) {
+            if (!$plan["current"]) { continue; }
+            $entry = $plan["current"][0];
+            $delete = $db->prepare("DELETE FROM manager WHERE manager_id = ? AND name = ? AND secret = ? AND deny = ? AND permit = ? AND `read` = ? AND `write` = ? AND writetimeout = ?");
+            $delete->execute(array_map(static function ($key) use ($entry) { return $entry[$key]; }, $amiColumns));
+            if ($delete->rowCount() !== 1) { throw new \RuntimeException("The scoped AMI account changed during restoration"); }
+        }
+        foreach ($amiPlan as $plan) {
+            foreach ($plan["before"] as $entry) {
+                $columns = implode(",", array_map(static function ($value) { return "`" . $value . "`"; }, array_keys($entry)));
+                $marks = implode(",", array_fill(0, count($entry), "?"));
+                $db->prepare("INSERT INTO manager (" . $columns . ") VALUES (" . $marks . ")")->execute(array_values($entry));
+            }
+        }
+        $amiRender = $tablePresent && $amiIntent !== null;
+    }
+    $db->prepare("DELETE FROM modules WHERE modulename = ?")->execute(["slsmassnotifyserver"]);
+    if ($row !== null) {
+        $columns = implode(",", array_map(static function ($value) { return "`" . $value . "`"; }, array_keys($row)));
+        $marks = implode(",", array_fill(0, count($row), "?"));
+        $db->prepare("INSERT INTO modules (" . $columns . ") VALUES (" . $marks . ")")->execute(array_values($row));
+    }
+    $exists = $db->prepare("SHOW TABLES LIKE ?"); $exists->execute(["recordings"]);
+    $recordingsPresent = (bool)$exists->fetchColumn();
+    if (!$recordingsPresent && array_filter($data["recordings"])) { throw new \RuntimeException("Saved System Recordings cannot be restored because their table is unavailable"); }
+    $sameRecording = static function ($left, $right) {
+        if (count($left) !== count($right) || array_diff_key($left, $right) || array_diff_key($right, $left)) { return false; }
+        foreach ($right as $key => $value) {
+            if ($key === "id" ? (string)$left[$key] !== (string)$value : $left[$key] !== $value) { return false; }
+        }
+        return true;
+    };
+    $recordingPlan = []; $retainedAdditionalRecordings = 0; $requiredRecordingIds = [];
+    if ($recordingsPresent) {
+        $lookup = $db->prepare("SELECT * FROM recordings WHERE filename = ? ORDER BY id");
+        $lookupId = $db->prepare("SELECT * FROM recordings WHERE id = ?");
+    }
+    foreach ($recordingsPresent ? $data["recordings"] : [] as $filename => $rows) {
+        $lookup->execute([$filename]); $current = $lookup->fetchAll(\PDO::FETCH_ASSOC);
+        if (count($current) > 100) { throw new \RuntimeException("Current System Recordings exceed the bounded recovery inventory"); }
+        $byId = [];
+        foreach ($current as $recording) {
+            $validateRow($recording);
+            $id = (string)($recording["id"] ?? "");
+            if (!preg_match("/^[1-9][0-9]{0,19}$/D", $id) || isset($byId[$id])) { throw new \RuntimeException("Ambiguous native System Recording identifier"); }
+            $byId[$id] = $recording;
+        }
+        $originalIds = [];
+        foreach ($rows as $before) {
+            $id = (string)($before["id"] ?? "");
+            if (!preg_match("/^[1-9][0-9]{0,19}$/D", $id) || isset($requiredRecordingIds[$id])) { throw new \RuntimeException("Invalid or duplicate saved System Recording identifier"); }
+            $requiredRecordingIds[$id] = true; $originalIds[$id] = true;
+            if (!isset($byId[$id])) {
+                $lookupId->execute([$id]);
+                if ($lookupId->fetchAll(\PDO::FETCH_ASSOC)) { throw new \RuntimeException("A saved System Recording ID is now owned independently; it was not replaced"); }
+                $recordingPlan[] = ["before" => $before, "current" => null];
+                continue;
+            }
+            $observed = $byId[$id];
+            if ($sameRecording($observed, $before)) { continue; }
+            $authored = $before;
+            if (strpos($filename, "custom/SLS_Mass_Notify_") !== 0
+                || strpos((string)($before["displayname"] ?? ""), "SLS Mass Notify - ") !== 0
+                || strpos((string)($before["description"] ?? ""), "Default Southland Servers ") !== 0) {
+                throw new \RuntimeException("Required System Recording changed independently; it was preserved");
+            }
+            $authored["displayname"] = str_replace("SLS Mass Notify - ", "SLL Mass Notify Server - ", $before["displayname"]);
+            $authored["description"] = str_replace("Default Southland Servers ", "Default Southland Labs ", $before["description"]);
+            if (!$sameRecording($observed, $authored)) { throw new \RuntimeException("Required System Recording changed beyond the authored label transition; it was preserved"); }
+            $recordingPlan[] = ["before" => $before, "current" => $observed];
+        }
+        // A later native IVR, ring group, compound recording or other module
+        // may already reference a new ID. Absence from the old snapshot never
+        // authorizes deleting additional rows or their shared sound files.
+        $retainedAdditionalRecordings += count(array_diff_key($byId, $originalIds));
+    }
+    foreach ($recordingPlan as $plan) {
+        $before = $plan["before"];
+        if ($plan["current"] === null) {
+            $columns = implode(",", array_map(static function ($value) { return "`" . $value . "`"; }, array_keys($before)));
+            $marks = implode(",", array_fill(0, count($before), "?"));
+            $db->prepare("INSERT INTO recordings (" . $columns . ") VALUES (" . $marks . ")")->execute(array_values($before));
+        } else {
+            $where = []; $parameters = [$before["displayname"], $before["description"]];
+            foreach ($plan["current"] as $column => $value) {
+                $where[] = "(`" . $column . "` = ? OR (`" . $column . "` IS NULL AND ? IS NULL))";
+                $parameters[] = $value; $parameters[] = $value;
+            }
+            $update = $db->prepare("UPDATE recordings SET displayname = ?, description = ? WHERE " . implode(" AND ", $where));
+            $update->execute($parameters);
+            if ($update->rowCount() !== 1) { throw new \RuntimeException("Required System Recording changed during exact-row restoration"); }
+        }
+    }
+    foreach ($recordingsPresent ? $data["recordings"] : [] as $filename => $rows) {
+        $lookup->execute([$filename]); $verified = $lookup->fetchAll(\PDO::FETCH_ASSOC);
+        foreach ($rows as $before) {
+            $matches = array_values(array_filter($verified, static function ($entry) use ($before) { return (string)($entry["id"] ?? "") === (string)$before["id"]; }));
+            if (count($matches) !== 1 || !$sameRecording($matches[0], $before)) { throw new \RuntimeException("A required prior System Recording could not be verified; preserve recovery evidence"); }
+        }
+    }
+    $db->commit();
+    if ($retainedAdditionalRecordings > 0) {
+        fwrite(STDERR, "Recovery retained " . $retainedAdditionalRecordings . " additional native System Recording row(s) to preserve external references; required prior IDs were verified.\n");
+    }
+} catch (\Throwable $error) { if ($db->inTransaction()) { $db->rollBack(); } throw $error; }
+if ($amiRender) {
+    // Render only native Manager configuration from its recovered database.
+    // Retry this even when a previous attempt committed rows but file output
+    // failed. No SLL install/uninstall or general reload hooks are invoked.
+    $manager = \FreePBX::Manager();
+    $configuration = $manager->genConfig();
+    if (!is_array($configuration) || !is_array($configuration["manager_additional.conf"] ?? null)) {
+        throw new \RuntimeException("Native Manager configuration generation failed during recovery");
+    }
+    $manager->writeConfig(["manager_additional.conf" => $configuration["manager_additional.conf"]]);
+}
+if ($data["backup_enrollment"]) {
+    $class = "\\FreePBX\\modules\\Slsmassnotifyserver";
+    if (class_exists($class, false) && method_exists($class, "restoreFreePbxBackupEnrollment")) {
+        // An already loaded current class supplies the same checked contract.
+        // Do not force-load it: recovery may just have restored an older or
+        // disabled public module which predates this method.
+        $module = new $class(\FreePBX::Create());
+        $module->restoreFreePbxBackupEnrollment($data["backup_enrollment"]);
+    } else {
+        $backup = \FreePBX::Create()->Backup;
+        $jobs = (array)$backup->getAll("backupList");
+        $enabled = static function ($value) { return in_array(strtolower(trim((string)$value)), ["1", "true", "yes", "on"], true); };
+        foreach ($data["backup_enrollment"] as $entry) {
+            if (!array_key_exists("value", $entry) || !$entry["present"] && $entry["value"] !== null) {
+                throw new \RuntimeException("Invalid original backup enrollment value");
+            }
+            $job = $entry["job"];
+            if (!array_key_exists($job, $jobs) || $entry["present"] && $enabled($entry["value"])) { continue; }
+            $selected = (array)$backup->getAll("modules_" . $job);
+            // A native fresh DB_Helper/PDO read returns the authored true as
+            // string1; its same-process cache can retain booltrue or integer1.
+            // Other spellings remain independently authored selections.
+            if (!in_array($selected["slsmassnotifyserver"] ?? null, [true, 1, "1"], true)) { continue; }
+            if ($entry["present"]) { $backup->setConfig("slsmassnotifyserver", $entry["value"], "modules_" . $job); }
+            else { $backup->delConfig("slsmassnotifyserver", "modules_" . $job); }
+        }
+    }
+}
+require_once "/var/www/html/admin/modules/dashboard/classes/DashboardHooks.class.php";
+$dashboard = \FreePBX::Dashboard();
+$order = $dashboard->getConfig("visualorder");
+$dashboard->setConfig("allhooks", \DashboardHooks::genHooks(is_array($order) ? $order : []));
+$sllStatus = 0;
+exit(0);
+' < <(registration_recovery_input) >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+}
+
+# The module list can outlive the removed module. Rebuild native hooks in a
+# new PHP process after invalidation so in-process caches are empty too.
+refresh_fresh_module_hooks() {
+  php -r '
+$failed = true;
+register_shutdown_function(static function () use (&$failed) { if ($failed) { exit(1); } });
+require "/etc/freepbx.conf";
+\FreePBX::Create()->Modulelist->invalidate();
+$failed = false;
+exit(0);
+' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || return 1
+  php -r '
+$failed = true;
+register_shutdown_function(static function () use (&$failed) { if ($failed) { exit(1); } });
+require "/etc/freepbx.conf";
+$prior = json_decode(stream_get_contents(STDIN, 1048577), true, 32, JSON_THROW_ON_ERROR);
+$module = "/var/www/html/admin/modules/slsmassnotifyserver";
+$asset = "/var/www/html/admin/assets/slsmassnotifyserver";
+$pbx = \FreePBX::Create();
+$enabled = $pbx->Modules->getActiveModules(false);
+if (!is_array($enabled) || !$enabled || isset($enabled["slsmassnotifyserver"]) ||
+    !array_key_exists("row", $prior) || $prior["row"] !== null || file_exists($module) || is_link($module)) {
+    throw new RuntimeException("Fresh installation removal is incomplete");
+}
+$hooks = $pbx->Hooks->updateBMOHooks();
+if (!is_array($hooks) || !$hooks || stripos(json_encode($hooks, JSON_THROW_ON_ERROR), "slsmassnotifyserver") !== false) {
+    throw new RuntimeException("FreePBX module hooks still need recovery");
+}
+// Only remove the new exact dangling module link.
+if (($prior["asset_present"] ?? true) === false && (is_link($asset) || file_exists($asset))) {
+    if (realpath(dirname($asset)) !== dirname($asset) || !is_link($asset) || file_exists($asset)
+        || readlink($asset) !== $module . "/assets" || !unlink($asset)) {
+        throw new RuntimeException("Review the unexpected SLL asset entry");
+    }
+}
+$failed = false;
+exit(0);
+' <"$RECOVERY_DIR/module-registration.json" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1
+}
+
+restore_previous_module_tree() {
+  /usr/bin/python3 -I "${RECOVERY_PROGRAM_DIR:-$INSTALL_BOOTSTRAP_DIR}/sls_upgrade_trust.py" \
+    --workspace "$UPGRADE_TRUST_DIR" --restore-previous-module \
+    --module-backup "$MODULE_BACKUP_DIR" --had-existing-module "$HAD_EXISTING_MODULE"
+}
+
+legacy_recovery_rotation_days() {
+  # The corrected carrier has already authenticated the original transaction.
+  # A legacy afterimage is proven only against that protected original snapshot.
+  if [ -z "$CONFIG_HASH_BEFORE" ] && [ -z "$CONFIG_SNAPSHOT" ]; then printf '90\n'; return 0; fi
+  [ -n "$CONFIG_SNAPSHOT" ] && [[ "$CONFIG_HASH_BEFORE" =~ ^[0-9a-f]{64}$ ]] || return 1
+  /usr/bin/python3 -I - "$RECOVERY_PROGRAM_DIR/sls_config_crypto.py" "$CONFIG_SNAPSHOT" "$CONFIG_HASH_BEFORE" <<'PYLEGACYROTATION'
+import hashlib, pathlib, re, sys, types
+helper, snapshot, expected = sys.argv[1:]
+module=types.ModuleType('authenticated_rotation_reader')
+module.__file__=helper
+exec(compile(pathlib.Path(helper).read_bytes(),helper,'exec'),module.__dict__)
+raw=module._read_protected(pathlib.Path(snapshot),module.MAX_FILE_BYTES)
+if hashlib.sha256(raw).hexdigest()!=expected: raise SystemExit(1)
+settings=module.decode_config(raw)
+value=settings.get('log_retention_days',90)
+if type(value) not in (str,int) or not re.fullmatch(r'[0-9]{1,4}',str(value)) or not 1<=int(value)<=365:
+    raise SystemExit(1)
+print(int(value))
+PYLEGACYROTATION
+}
+
+rollback_module_install() {
+  ROLLBACK_ATTEMPTED=1
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || {
+    rollback_failure 'worker leases were lost before static recovery'; return 1;
+  }
+  log "Restoring preserved static integration and module registration without running previous install/uninstall hooks."
+  if [ -z "$RECOVERY_TOOL" ] || [ -z "$RECOVERY_DIR" ]; then
+    rollback_failure "the authenticated recovery helper or snapshot is unavailable"
+    return 1
+  fi
+  # A power loss can occur after the fresh candidate rename but before its
+  # completion marker. The staged source is copied and may still be present.
+  # Idempotent restoration verifies either the prior tree or prior absence, so
+  # every recorded private backup must be inspected, even without that marker.
+  if [ "$MODULE_ACTIVATED" -eq 1 ] || [ -n "$MODULE_BACKUP_DIR" ]; then
+    restore_previous_module_tree || rollback_failure "the previous module directory could not be restored"
+  fi
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during module recovery'; return 1; }
+  local historical_days
+  local -a restore_options=()
+  if [ "$RECOVERY_REQUEST_MODE" -eq 1 ] && [ -n "$RECOVERY_PROGRAM_DIR" ] && [ "$RECOVERY_PROGRAM_DIR" != "$INSTALL_TRANSACTION_DIR/bootstrap" ]; then
+    if historical_days="$(legacy_recovery_rotation_days 2>/dev/null)"; then
+      restore_options+=(--legacy-rotation-days "$historical_days")
+    else
+      log 'Original rotation settings could not be established. A changed legacy logrotate file requires review.'
+    fi
+  fi
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" "${restore_options[@]}" restore >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+    || rollback_failure "the static integration snapshot could not be fully restored"
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during static recovery'; return 1; }
+  if ! restore_module_registration; then
+    rollback_failure "the original module/AMI registration and Dashboard hook index could not be restored"
+  elif [ "$HAD_EXISTING_MODULE" -eq 0 ] && [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    refresh_fresh_module_hooks || rollback_failure "the FreePBX module list, hook index or asset link needs recovery"
+  fi
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during native registration recovery'; return 1; }
+  asterisk -rx "manager reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || rollback_failure "restored Asterisk manager configuration did not reload"
+  asterisk -rx "dialplan reload" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || rollback_failure "restored Asterisk dialplan did not reload"
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" restore-services >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+    || rollback_failure "the prior collector/Apache process state could not be restored safely"
+  refresh_served_php_workers || rollback_failure "the restored PHP-FPM serving processes could not be refreshed safely"
+  [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost during service recovery'; return 1; }
+  /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" verify >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+    || rollback_failure "restored static integration differs from its preserved snapshot"
+  if [ "$HAD_EXISTING_MODULE" -eq 1 ] && [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    verify_local_api_route /api/sipnotify/desktop '^(401|429)$' '401/429' 'Recovered Desktop API' \
+      || rollback_failure "the recovered Desktop API did not pass its read-only route check"
+    verify_local_api_route /api/sls-mass-notify/ '^(401|403|405|429)$' '401/403/405/429' 'Recovered Control API' \
+      || rollback_failure "the recovered Control API did not pass its read-only route check"
+  fi
+  verify_install_idle_history || rollback_failure "recovered notification idleness or retained phone history could not be verified"
+  if [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    [ "$WORKER_COORDINATION_REQUIRED" != 1 ] || assert_worker_coordination || { rollback_failure 'worker leases were lost before maintenance recovery'; return 1; }
+    /usr/bin/python3 -I "${RECOVERY_PROGRAM_DIR:-$INSTALL_BOOTSTRAP_DIR}/sls_upgrade_trust.py" --workspace "$UPGRADE_TRUST_DIR" --verify-previous >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+      || rollback_failure "the recovered SLS, Dashboard or Framework files differ from their pre-install authenticated approvals"
+  fi
+  if [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    /usr/bin/python3 -I "$RECOVERY_TOOL" --snapshot "$RECOVERY_DIR/static" restore-maintenance >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+      || rollback_failure "previous root maintenance could not be restored against its pre-install authenticated approval; root maintenance remains disabled"
+  fi
+  if [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    ROLLBACK_VERIFIED=1
+    if [ -n "$RECOVERY_HISTORY_LOSS_APPROVAL" ]; then
+      log 'Rollback completed. The authenticated previous runtime and maintenance schedule were restored. Active/pending settings and remaining history were preserved; the administrator-accepted historical loss and original evidence are retained in this transaction.'
+    else
+      log 'Rollback completed. The authenticated previous runtime and its maintenance schedule were restored; active/pending settings and delivery history were preserved.'
+    fi
+    log 'Review any FreePBX Apply Config reminder before continuing. Module registration can set this PBX-wide flag. Rollback leaves it intact to protect unrelated changes.'
+    return 0
+  fi
+  return 1
+}
+
+
+verify_recovery_configuration() {
+  [ -n "$CONFIG_HASH_BEFORE" ] || [ -n "$PENDING_CONFIG_STATE" ] || return 0
+  local targets
+  local -a values=()
+  targets="$(/usr/bin/python3 -I - "$TRANSACTION_TOOL" "$RECOVERY_DIR" "$CONFIG_HASH_BEFORE" \
+      "$CONFIG_SNAPSHOT" "$CONFIG_FILE" "$PENDING_CONFIG_STATE" "$PENDING_CONFIG_HASH" \
+      "$PENDING_CONFIG_SNAPSHOT" "$PENDING_CONFIG_PATH" <<'PYCONFIGRECOVERY'
+import pathlib, sys, types
+helper = pathlib.Path(sys.argv[1])
+module = types.ModuleType('sll_configuration_recovery'); module.__file__ = str(helper)
+exec(compile(helper.read_bytes(), str(helper), 'exec'), module.__dict__)
+targets = module.prepare_configuration_recovery(*sys.argv[2:])
+for name in ('active_snapshot', 'active_sha256', 'pending_snapshot', 'pending_sha256'):
+    print(targets[name])
+PYCONFIGRECOVERY
+  )" || return 1
+  mapfile -t values <<<"$targets"
+  [ "${#values[@]}" -eq 4 ] || return 1
+  CONFIG_RECOVERY_SNAPSHOT="${values[0]}"; CONFIG_RECOVERY_HASH="${values[1]}"
+  PENDING_RECOVERY_SNAPSHOT="${values[2]}"; PENDING_RECOVERY_HASH="${values[3]}"
+}
+
+restore_configuration_under_keeper() {
+  [ -n "$CONFIG_HASH_BEFORE" ] || [ -n "$PENDING_CONFIG_STATE" ] || return 0
+  local request response targets
+  local -a values=()
+  # Reacquire after independent keeper loss before interpreting current settings.
+  # Only this actual lease owner may derive and publish recovery targets.
+  if ! assert_worker_coordination; then
+    # Keep the root caller's shared descriptions leased while replacing a
+    # dead coordinator. Closing them here would create an exclusion gap.
+    stop_worker_guard
+    [ -n "$WORKER_GUARD_TOOL" ] || WORKER_GUARD_TOOL="${TRANSACTION_TOOL%/*}/sls_install_guard.py"
+    DATA_DIR="${CONFIG_FILE%/*}"
+    acquire_worker_coordination || return 1
+    acquire_settings_coordination || return 1
+  fi
+  request="$(/usr/bin/python3 -I - "$RECOVERY_DIR" "$CONFIG_HASH_BEFORE" "$CONFIG_SNAPSHOT" "$CONFIG_FILE" \
+      "$PENDING_CONFIG_STATE" "$PENDING_CONFIG_HASH" "$PENDING_CONFIG_SNAPSHOT" \
+      "${PENDING_CONFIG_PATH:-${CONFIG_FILE%/*}/mass-notifications.pending.config}" <<'PYRESTOREREQUEST'
+import json, sys
+print(json.dumps(sys.argv[1:], separators=(',', ':')))
+PYRESTOREREQUEST
+  )" || return 1
+  ( trap '' PIPE; printf 'restore-settings %s\n' "$request" >&"$WORKER_LOCK_KEEPALIVE_FD" ) 2>/dev/null || return 1
+  IFS= read -r -t 120 response <&"$WORKER_LOCK_RESPONSE_FD" || return 1
+  if [[ "$response" == 'rejected-settings '* ]]; then
+    log "Protected configuration recovery refused: ${response#rejected-settings }"
+    return 1
+  fi
+  [[ "$response" == 'restored-settings '* ]] || return 1
+  targets="$(/usr/bin/python3 -I - "${response#restored-settings }" <<'PYRESTORERESPONSE'
+import json, sys
+value=json.loads(sys.argv[1])
+names=('active_snapshot','active_sha256','pending_snapshot','pending_sha256')
+if type(value) is not dict or set(value)!=set(names) or any(type(value[name]) is not str or '\n' in value[name] for name in names):
+    raise SystemExit('Invalid guarded configuration recovery response')
+for name in names: print(value[name])
+PYRESTORERESPONSE
+  )" || return 1
+  mapfile -t values <<<"$targets"
+  [ "${#values[@]}" -eq 4 ] || return 1
+  CONFIG_RECOVERY_SNAPSHOT="${values[0]}"; CONFIG_RECOVERY_HASH="${values[1]}"
+  PENDING_RECOVERY_SNAPSHOT="${values[2]}"; PENDING_RECOVERY_HASH="${values[3]}"
+  assert_worker_coordination
+}
+
+guard_config_on_exit() {
+  local status=$? current_hash
+  INSTALL_EXIT_CODE="$status"
+  trap - EXIT
+  # Finish the bounded journal decision and cleanup as one EXIT operation.
+  # A hard stop remains recoverable from the last durable journal state.
+  trap '' TERM INT HUP
+  # A failed recovery command must not interrupt later config restoration or
+  # delete the only recovery copy. Preserve the original install exit status.
+  set +e
+  if [ "$status" -ne 0 ]; then
+    # main requests a commit only after successful checks. A signal before
+    # finalization still refers to an uncommitted transaction.
+    INSTALL_COMMITTED=0
+    if [ "$RECOVERY_REQUEST_MODE" -eq 0 ]; then record_transaction_incident "$status"; fi
+  fi
+  if [ "$INSTALL_COMMITTED" -eq 0 ] && ! restore_configuration_under_keeper; then
+    log 'CRITICAL: coordinated configuration recovery stopped. Preserve live settings, durable targets and original transaction evidence; no further runtime restoration was started.'
+    persist_install_transaction recovery_failed || true
+    INSTALL_EXIT_CODE=1
+    INSTALL_ERROR_CATEGORY="install_recovery_config_conflict"
+    INSTALL_SOLUTION="Preserve the current active/pending settings and original protected snapshots. Review their differences before retrying authenticated recovery; recovery will not overwrite an unrecognized administrator edit."
+    record_transaction_incident 1 recovery-incident
+    record_install_failure
+    release_worker_coordination
+    exit 1
+  fi
+  # EXIT status alone is not a commit marker. A premature successful exit or
+  # a signal observed after a successful child must still restore changed state.
+  if { [ "$STATIC_MUTATION_STARTED" -eq 1 ] || [ -n "$INSTALL_TRANSACTION_DIR" ]; } \
+    && [ "$INSTALL_COMMITTED" -eq 0 ] && [ "$status" -eq 0 ]; then
+    status=1
+    if [ "$RECOVERY_REQUEST_MODE" -eq 0 ]; then record_transaction_incident "$status"; fi
+  fi
+
+  if [ "$status" -ne 0 ] && [ "$SYSTEM_TIMEZONE_CHANGED" -eq 1 ] && [ -n "$ORIGINAL_SYSTEM_TIMEZONE" ]; then
+    if set_system_timezone "$ORIGINAL_SYSTEM_TIMEZONE" \
+      && timezone_names_equivalent "$(detect_system_timezone 2>/dev/null || true)" "$ORIGINAL_SYSTEM_TIMEZONE"; then
+      log "The installer restored the original system timezone after the failed installation."
+      SYSTEM_TIMEZONE_CHANGED=0
+    else
+      log "CRITICAL: the installer could not restore the original system timezone '$ORIGINAL_SYSTEM_TIMEZONE'."
+      log "Run: timedatectl set-timezone $ORIGINAL_SYSTEM_TIMEZONE"
+      rollback_failure "the original system timezone could not be restored"
+    fi
+  fi
+
+  if [ -n "$CONFIG_SNAPSHOT" ] && [ -f "$CONFIG_SNAPSHOT" ]; then
+    current_hash="$(safe_config_hash "$CONFIG_FILE" 2>/dev/null || true)"
+    if [ "$INSTALL_COMMITTED" -eq 1 ]; then
+      if [ "$current_hash" != "${CONFIG_RECOVERY_HASH:-${CONFIG_HASH_EXPECTED:-$CONFIG_HASH_BEFORE}}" ]; then
+        log 'CRITICAL: the protected central config changed after post-install verification. Preserve the installer log and configuration backups for review.'
+        [ "$status" -ne 0 ] || status=1
+      fi
+    elif [ "$current_hash" != "${CONFIG_RECOVERY_HASH:-$CONFIG_HASH_BEFORE}" ]; then
+      rollback_failure "the guarded central configuration changed after recovery; live settings were preserved"
+      [ "$status" -ne 0 ] || status=1
+    fi
+  fi
+
+  if [ "$PENDING_CONFIG_STATE" = present ] && ! verify_pending_config_unchanged; then
+    rollback_failure "pending settings changed after guarded recovery; live pending settings were preserved"
+    [ "$status" -ne 0 ] || status=1
+  elif [ "$PENDING_CONFIG_STATE" = absent ] && ! verify_pending_config_unchanged; then
+    rollback_failure "unexpected pending settings were preserved for administrator review"
+    [ "$status" -ne 0 ] || status=1
+  fi
+
+  if [ "$INSTALL_COMMITTED" -eq 1 ] && [ "$status" -ne 0 ]; then
+    # A verified activation acquired a conflicting live settings change.
+    # Keep both sides intact for the authenticated recovery conflict check.
+    INSTALL_EXIT_CODE="$status"
+    verification_operation install_commit_requires_review "Activation completed, but settings changed before commit. Preserve live settings and this transaction for authenticated recovery review."
+    record_transaction_incident "$status"
+    persist_install_transaction recovery_failed || log 'The final review state could not be written. Preserve the existing transaction for authenticated recovery.'
+    record_install_failure
+    release_worker_coordination
+    exit "$status"
+  fi
+  if [ "$status" -ne 0 ] && [ "$STATIC_MUTATION_STARTED" -eq 1 ] && [ "$INSTALL_COMMITTED" -eq 0 ]; then
+    persist_install_transaction recovering || rollback_failure 'the persistent recovery journal could not be updated'
+    rollback_module_install
+  fi
+
+  if [ "$ROLLBACK_ATTEMPTED" -eq 1 ] && [ -n "$CONFIG_HASH_BEFORE" ] && [ "$(safe_config_hash "$CONFIG_FILE" 2>/dev/null)" != "${CONFIG_RECOVERY_HASH:-$CONFIG_HASH_BEFORE}" ]; then
+    rollback_failure "restoration changed the protected configuration"
+  fi
+  if [ "$ROLLBACK_ATTEMPTED" -eq 1 ] && ! verify_pending_config_unchanged; then
+    rollback_failure 'restoration changed the protected pending configuration'
+  fi
+
+  if [ "$INSTALL_COMMITTED" -eq 0 ] && ! restore_freepbx_chown_permissions; then
+    rollback_failure 'the original FreePBX chown configuration could not be restored; preserve the permission snapshot and review administrator changes'
+    [ "$status" -ne 0 ] || status=1
+  fi
+  if [ "$RECOVERY_REQUEST_MODE" -eq 1 ] && [ "$STATIC_MUTATION_STARTED" -eq 0 ] && [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    # A crash during approved metadata preparation has no module/runtime
+    # snapshot to restore. The bounded native configuration restoration above
+    # completes this transaction without inventing absent central settings.
+    ROLLBACK_VERIFIED=1
+  fi
+
+  # Snapshots are disposable only after an explicit commit, verified rollback,
+  # or a transaction which never began changing protected state.
+  if [ "$ROLLBACK_FAILED" -eq 0 ] && { [ "$INSTALL_COMMITTED" -eq 1 ] || [ "$ROLLBACK_VERIFIED" -eq 1 ] || [ "$STATIC_MUTATION_STARTED" -eq 0 ]; }; then
+    local finish_phase=abandoned
+    if [ "$INSTALL_COMMITTED" -eq 1 ]; then finish_phase=committed; elif [ "$ROLLBACK_VERIFIED" -eq 1 ]; then finish_phase=rolled_back; fi
+    if ! persist_install_transaction "$finish_phase"; then
+      if [ "$finish_phase" = committed ]; then
+        if [ -z "$INSTALL_TRANSACTION_DIR" ] || ! /usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" --transaction "$INSTALL_TRANSACTION_DIR" acknowledge-commit; then
+          INSTALL_EXIT_CODE=1
+          verification_operation install_commit_requires_review "Commit durability could not be established. Preserve the complete transaction and determine its journal state before recovery."
+          log "Installer outcome requires review: category=$INSTALL_ERROR_CATEGORY. $INSTALL_SOLUTION"
+          # The rename may already have published the terminal record. Never
+          # overwrite an uncertain commit with a rollback or remove its inputs.
+          record_install_failure
+          release_worker_coordination
+          exit 1
+        fi
+      else
+        rollback_failure 'verified completion could not be recorded durably; evidence remains protected'
+      fi
+    fi
+  fi
+  local retain_review_evidence=0 evidence_status=3
+  if [ "$ROLLBACK_FAILED" -eq 0 ] && [ -n "$INSTALL_TRANSACTION_DIR" ]; then
+    /usr/bin/python3 -I "$TRANSACTION_TOOL" --root "$INSTALL_TRANSACTION_ROOT" \
+      --transaction "$INSTALL_TRANSACTION_DIR" preserve-evidence >/dev/null
+    evidence_status=$?
+    case "$evidence_status" in
+      0) retain_review_evidence=1 ;;
+      3) : ;;
+      *)
+        if [ "$INSTALL_COMMITTED" -eq 1 ]; then
+          retain_review_evidence=1
+          log 'Installation is committed. Evidence cleanup could not verify its retention policy. Keep this protected transaction for review.'
+        else
+          rollback_failure 'recovery evidence could not be authenticated for retention; preserve this entire transaction'
+        fi ;;
+    esac
+  fi
+  if [ "$ROLLBACK_FAILED" -eq 0 ] && { [ "$INSTALL_COMMITTED" -eq 1 ] || [ "$ROLLBACK_VERIFIED" -eq 1 ] || [ "$STATIC_MUTATION_STARTED" -eq 0 ]; }; then
+    if [ "$retain_review_evidence" -eq 1 ]; then
+      if [ -n "$RECOVERY_HISTORY_LOSS_APPROVAL" ]; then
+        log "Administrator-accepted historical loss: all original recovery evidence and the approval receipt are retained at $INSTALL_TRANSACTION_DIR. Archive privately; they are never restored over live delivery state."
+      elif [ -n "$CONFIG_RECOVERY_HASH" ] && [ -f "$RECOVERY_DIR/configuration-mfa-recovery.json" ]; then
+        log "Monotonic MFA consumption was preserved. Original configuration snapshots, installer intentions, recovery targets and authenticated carrier evidence are retained at $INSTALL_TRANSACTION_DIR."
+      elif [ "$INSTALL_COMMITTED" -eq 1 ]; then
+        log "Protected installation evidence remains at $INSTALL_TRANSACTION_DIR."
+      else
+        log "Authenticated manual recovery completed. Original configuration snapshots and publisher authentication evidence are retained at $INSTALL_TRANSACTION_DIR."
+      fi
+    else
+    if [ -n "$CONFIG_SNAPSHOT" ] && [ -f "$CONFIG_SNAPSHOT" ]; then
+      rm -f "$CONFIG_SNAPSHOT"
+      CONFIG_SNAPSHOT=""
+    fi
+    if [ -n "$CONFIG_EXPECTED_SNAPSHOT" ] && [ -f "$CONFIG_EXPECTED_SNAPSHOT" ]; then
+      rm -f "$CONFIG_EXPECTED_SNAPSHOT"
+      CONFIG_EXPECTED_SNAPSHOT=""
+    fi
+    [ -z "$PENDING_CONFIG_SNAPSHOT" ] || rm -f -- "$PENDING_CONFIG_SNAPSHOT"
+    [ -z "$STAGING_DIR" ] || rm -rf -- "$STAGING_DIR"
+    [ -z "$MODULE_BACKUP_DIR" ] || rm -rf -- "$MODULE_BACKUP_DIR"
+    [ -z "$RECOVERY_DIR" ] || rm -rf -- "$RECOVERY_DIR"
+    [ -z "$INSTALL_BOOTSTRAP_DIR" ] || rm -rf -- "$INSTALL_BOOTSTRAP_DIR"
+    if [ -n "$INSTALL_TRANSACTION_DIR" ]; then
+      rm -f -- "$INSTALL_TRANSACTION_DIR/package.tgz" "$INSTALL_TRANSACTION_DIR/installer.sh" "$INSTALL_TRANSACTION_DIR/release-manifest.json" "$INSTALL_TRANSACTION_DIR/release-manifest.sig"
+      [ -z "$UPGRADE_TRUST_DIR" ] || rm -rf -- "$UPGRADE_TRUST_DIR"
+      # Only a small durable completion marker survives successful finalization.
+      # Unfinished transactions retain all authentication and approval evidence.
+    fi
+    fi
+  else
+    persist_install_transaction recovery_failed || true
+    [ "$status" -ne 0 ] || status=1
+    log "Recovery locations: module=${MODULE_BACKUP_DIR:-none}; config=${CONFIG_SNAPSHOT:-none}; pending=${PENDING_CONFIG_SNAPSHOT:-none}; stage=${STAGING_DIR:-none}; static=${RECOVERY_DIR:-none}; helper=${INSTALL_BOOTSTRAP_DIR:-none}; approvals=${UPGRADE_TRUST_DIR:-none}."
+    INSTALL_ERROR_CATEGORY="install_rollback_failed"
+    if [ "$ROLLBACK_ATTEMPTED" -eq 1 ]; then
+      INSTALL_SOLUTION="Recovery requires review: SLL root update/maintenance jobs remain disabled if prior authenticated execution approval or restoration could not be verified. Preserve the module, config, static-state and helper locations in the log; resolve any additional restoration failures before retrying."
+    else
+      INSTALL_SOLUTION="Protected preflight recovery was incomplete. Preserve the recovery locations printed in the installer log and correct the specified configuration or timezone restoration failure before retrying."
+    fi
+    record_transaction_incident "$status" recovery-incident
+  fi
+  [ -z "$DOWNLOAD_DIR" ] || rm -rf -- "$DOWNLOAD_DIR"
+
+  if [ "$status" -ne 0 ]; then
+    if [ "$RECOVERY_REQUEST_MODE" -eq 1 ] && [ "$ROLLBACK_VERIFIED" -eq 1 ] && [ "$ROLLBACK_FAILED" -eq 0 ]; then
+      clear_install_failure
+      log 'Interrupted installation recovered. Rerun the normal installer to install the candidate.'
+      status=0
+    fi
+  fi
+  if [ "$status" -ne 0 ]; then
+    INSTALL_EXIT_CODE="$status"
+    record_install_failure
+  elif [ "$INSTALL_COMMITTED" -eq 1 ]; then
+    clear_install_failure
+    log "SLL Mass Notify Server install finished."
+  fi
+
+  cleanup_install_temp_root
+  release_worker_coordination
+  exit "$status"
+}

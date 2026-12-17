@@ -1,0 +1,245 @@
+capture_local_web_probe_authority() {
+  local authority rc
+  authority="$(/usr/bin/timeout --signal=TERM --kill-after=1 8 /usr/sbin/apache2ctl -t \
+    -D DUMP_VHOSTS -D DUMP_CONFIG -C 'LoadModule info_module /usr/lib/apache2/modules/mod_info.so' \
+    2>/dev/null | /usr/bin/python3 -I -c '
+@@APACHE_INVENTORY@@
+')" || {
+    rc=$?
+    case "$rc" in 67|124|137) INSTALL_ERROR_CATEGORY=apache_inventory_unavailable ;; *) INSTALL_ERROR_CATEGORY=apache_inventory_invalid ;; esac
+    log "The native Apache route authority could not be captured ($INSTALL_ERROR_CATEGORY); no authenticated local probe was sent."
+    return 1
+  }
+  SLS_LOCAL_WEB_AUTHORITY_DIGEST="$(printf '%s' "$authority" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["digest"])')" || return 1
+  SLS_LOCAL_WEB_VHOST_DUMP="$(printf '%s' "$authority" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["vhosts"])')" || return 1
+  SLS_LOCAL_WEB_CONFIG_DUMP="$(printf '%s' "$authority" | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["config"])')" || return 1
+}
+
+authenticated_local_web_probe_program() {
+  # The restored module can predate route qualification. Every normal install,
+  # rollback and corrected recovery has its own authenticated, private archive.
+  local bootstrap="${RECOVERY_PROGRAM_DIR:-$INSTALL_BOOTSTRAP_DIR}"
+  [ -n "$bootstrap" ] || return 1
+  /usr/bin/timeout --signal=TERM --kill-after=1 8 /usr/bin/python3 -I - "$bootstrap" "${1:-}" <<'PYCURRENTPROBE'
+import hashlib, os, stat, sys, tarfile
+from pathlib import Path
+
+try:
+    path = Path(sys.argv[2]) if sys.argv[2] else Path(sys.argv[1]).parent / 'package.tgz'
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_nlink != 1
+                or info.st_mode & 0o077 or not 0 < info.st_size <= 54525952):
+            raise ValueError('unprotected package')
+        with tarfile.open(fileobj=stream, mode='r|gz') as archive:
+            for index, member in enumerate(archive):
+                if index >= 10000 or member.offset_data + member.size > 256 * 1024 * 1024:
+                    raise ValueError('package inspection bound exceeded')
+                if member.name != 'slsmassnotifyserver/LocalWebProbe.php':
+                    continue
+                if not member.isfile() or not 0 < member.size <= 65536:
+                    raise ValueError('unrecognized probe')
+                source = archive.extractfile(member).read(65537)
+                if (len(source) != member.size or not source.startswith(b'<?php\n')
+                        or hashlib.sha256(source).hexdigest() != '5c23b3490b4146b690ef46e5911314d84328a576e47978e90e08b9b1f3b244d9'):
+                    raise ValueError('unrecognized probe')
+                # php -r consumes source without its opening tag. Only the
+                # publisher-pinned public helper leaves the private carrier.
+                sys.stdout.buffer.write(source[6:])
+                break
+            else:
+                raise ValueError('missing probe')
+except (OSError, EOFError, ValueError, tarfile.TarError):
+    sys.exit('Current signed local web probe is unavailable in the protected installer package.')
+PYCURRENTPROBE
+}
+
+preflight_local_web_authority() {
+  # The authenticated archive is private here; the projected route check
+  # does not need active SLL files, workers, sockets or credentials.
+  local program overlay="" host="" portal=0 authority_hint crypto result category ports mode="${1:-proposed}" decoder
+  local reason route_path observed_ports codes detail first_category=""
+  capture_local_web_probe_authority || return 1
+  if [ "$mode" = proposed ]; then
+    program="$(authenticated_local_web_probe_program "$TGZ")" || return 1
+    decoder="$STAGING_DIR/$MODULE/api/sls-mass-notify/config-crypto.php"
+    overlay="$(/usr/bin/python3 -I - "$PRIVILEGED_INSTALL_BOOTSTRAP" "$SELECTED_ADMIN_UI" <<'PYSLLROUTES'
+import ast, sys
+from pathlib import Path
+tree=ast.parse(Path(sys.argv[1]).read_bytes())
+values=[ast.literal_eval(row.value) for row in tree.body if isinstance(row,ast.Assign)
+        and any(isinstance(name,ast.Name) and name.id=="APACHE" for name in row.targets)]
+if len(values)!=1 or not isinstance(values[0],str) or not 0<len(values[0])<=16384: sys.exit(1)
+print(values[0],end="")
+if sys.argv[2] in ("dedicated", "both"):
+    alias=next(ast.literal_eval(row.value) for row in tree.body if isinstance(row,ast.Assign)
+               and any(isinstance(name,ast.Name) and name.id=="ADMIN_ALIAS" for name in row.targets))
+    print(alias,end="")
+PYSLLROUTES
+)" || return 1
+  elif [ "$mode" = active ]; then
+    program="$(authenticated_local_web_probe_program)" || return 1
+    decoder="/usr/local/bin/sls_mass_notify/sls_config_crypto.php"
+  else
+    return 1
+  fi
+  # Some upgrades repair legacy file permissions after admission. In that
+  # case preflight proves an eligible listener exists; post-activation still
+  # requires the actual saved hostname. Run the pinned decoder as asterisk.
+  if [ -e "$CONFIG_FILE" ]; then
+    if ! crypto="$(/usr/bin/python3 -I - "$decoder" "$CONFIG_CRYPTO_PHP_SHA256" <<'PYSLLROUTEHOST'
+import hashlib, os, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 6 < info.st_size <= 262144:
+            sys.exit(1)
+        data = source.read(info.st_size + 1)
+except OSError:
+    sys.exit(1)
+if len(data) != info.st_size or not data.startswith(b"<?php\n") or hashlib.sha256(data).hexdigest() != sys.argv[2]:
+    sys.exit(1)
+sys.stdout.buffer.write(data[6:])
+PYSLLROUTEHOST
+)"; then
+      verification_operation apache_config_reader_unverified "Use the matching publisher-authenticated installer and release package. Preserve the installer log for review."
+      log 'The Apache route configuration reader could not be verified against the installer hash.'
+      return 1
+    fi
+    if ! authority_hint="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 6 /usr/bin/php -r "$crypto"'
+try {
+    $path=$argv[1];
+    if (!is_file($path) || is_link($path) || filesize($path)>4194304) { exit(1); }
+    $cfg=SlsConfigCrypto::decode((string)file_get_contents($path));
+    $name=$cfg["public_pbx_host"] ?? "";
+    if (!is_string($name) || strlen($name)>253 || preg_match("~[^a-zA-Z0-9.-]~", $name)) { exit(1); }
+    echo (($cfg["operator_access"]["portal_enabled"] ?? false) === true ? "1" : "0"),":",$name;
+} catch (\Throwable $error) { exit(1); }' "$CONFIG_FILE" 2>/dev/null)"; then
+      if [ "$mode" = active ]; then
+        INSTALL_ERROR_CATEGORY=apache_hostname_mismatch
+        log 'Apache route verification could not authenticate the saved hostname after activation.'
+        return 1
+      fi
+      host=""
+      log 'The saved hostname is unavailable before permission repair; the post-activation check will verify its identity.'
+    else
+      portal="${authority_hint%%:*}"
+      host="${authority_hint#*:}"
+      [[ "$portal" =~ ^[01]$ ]] || return 1
+    fi
+  fi
+  local SLS_LOCAL_WEB_CONFIG_DUMP="$SLS_LOCAL_WEB_CONFIG_DUMP"$'\n'"$overlay"
+  if ! result="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 12 /usr/bin/php -r "$program"'
+try {
+    $admin=[]; $failures=[];
+    $paths=["/admin/config.php", "/api/sls-mass-notify/", "/api/sipnotify/desktop/stream", "/api/sipnotify/desktop",
+            "/api/sls-mass-notify/sms-callback.php", "/sls_mass_notify/installer-probe.png"];
+    if ($argv[2]==="1") { $paths[]="/mass-notify/"; }
+    if (in_array($argv[3], ["dedicated", "both"], true)) { $paths[]="/sll-admin"; }
+    foreach ($paths as $path) {
+        $host=$argv[1];
+        if ($host==="" && $path==="/mass-notify/" && $admin) { $host=$admin[0][3]; }
+        $routes=SlsLocalWebProbe::targets($host,null,null,$path,$diag);
+        if ($path==="/sll-admin") {
+            $routes=array_filter($routes,static fn($r)=>str_starts_with($r["connect_url"],"https://")
+                && in_array(["https",trim(parse_url($r["connect_url"],PHP_URL_HOST),"[]"),parse_url($r["connect_url"],PHP_URL_PORT),$r["host"]],$admin,true));
+            if (!$routes && $diag["category"]==="qualified") { $diag["category"]="apache_no_qualified_route"; }
+        }
+        if (!$routes) {
+            $failures[]=implode("|",[$diag["category"],$path,implode(",",$diag["candidate_ports"]),implode(",",$diag["rejection_codes"] ?? [])]);
+            continue;
+        }
+        if ($path === "/admin/config.php") {
+            foreach ($routes as $route) {
+                $connect=parse_url($route["connect_url"]);
+                $admin[]=[$connect["scheme"],trim($connect["host"],"[]"),$connect["port"],$route["host"]];
+            }
+        }
+    }
+    if ($failures) { echo implode("\n",$failures); exit(1); }
+    echo json_encode($admin,JSON_THROW_ON_ERROR);
+} catch (\Throwable $error) { echo "apache_inventory_invalid"; exit(1); }' "$host" "$portal" "$SELECTED_ADMIN_UI" 2>/dev/null)"; then
+    while IFS='|' read -r reason route_path observed_ports codes; do
+      case "$reason" in apache_inventory_invalid|apache_rewrite_unqualified|apache_hostname_mismatch|apache_no_qualified_route) category="$reason" ;; *) category=apache_inventory_unavailable ;; esac
+      first_category="${first_category:-$category}"
+      detail=""
+      case "$route_path" in
+        /admin/config.php|/api/sls-mass-notify/|/api/sipnotify/desktop/stream|/api/sipnotify/desktop|/api/sls-mass-notify/sms-callback.php|/sls_mass_notify/installer-probe.png|/mass-notify/|/sll-admin)
+          detail=" path=$route_path"
+          if [ -z "$observed_ports" ]; then detail+=" candidate_ports=none"
+          elif [[ "$observed_ports" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4}){0,31}$ ]]; then detail+=" candidate_ports=$observed_ports"; fi
+          local reason_pattern='(document_root|directory_override|directory_access|routing_directive|reverse_mapping|request_header)'
+          if [[ "$codes" =~ ^$reason_pattern(,$reason_pattern){0,5}$ ]]; then detail+=" rejected=$codes"; fi ;;
+      esac
+      log "Apache route preflight failed ($category)$detail. Review the active admin virtual host, API and generated-media paths."
+    done <<< "$result"
+    INSTALL_ERROR_CATEGORY="${first_category:-apache_inventory_unavailable}"
+    return 1
+  fi
+  ports="$(printf '%s' "$result" | /usr/bin/python3 -I -c 'import json,sys; rows=json.load(sys.stdin); print(",".join(str(i) for i in sorted({r[2] for r in rows})))')" || return 1
+  [[ "$ports" =~ ^[0-9]{1,5}(,[0-9]{1,5}){0,15}$ ]] || return 1
+  SLS_ADMIN_WEB_ROUTES="$result"
+  SLS_ADMIN_WEB_AUTHORITY_DIGEST="$SLS_LOCAL_WEB_AUTHORITY_DIGEST"
+  log "Apache route qualification ($mode) found administrative listener ports $ports."
+}
+
+local_web_probe() {
+  local path="$1" output="$2" expected_pattern="$3" response_kind="${4:-transport}" media_digest="${5:-}" program code
+  if ! capture_local_web_probe_authority >&2 || ! program="$(authenticated_local_web_probe_program)"; then
+    printf '000\n'; return 1
+  fi
+  # The account can read its protected settings without opening the carrier
+  # or the root-private output. The whole request, including the local socket,
+  # uses the same path-specific bounded transport as authenticated UI checks.
+  if ! code="$(
+    sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=2 30 /usr/bin/php -r "$program"'
+require_once "/usr/local/bin/sls_mass_notify/sls_config_crypto.php";
+$settings = SlsConfigCrypto::decode((string)file_get_contents(
+    "/var/lib/asterisk/SLS_Mass_Notifications_Plugin/mass-notifications.config"
+));
+$vhosts = getenv("SLS_LOCAL_WEB_VHOST_DUMP");
+$config = getenv("SLS_LOCAL_WEB_CONFIG_DUMP");
+if (!is_string($vhosts) || !is_string($config) || $config === "") { exit(1); }
+$code = 0; $body = "";
+foreach (SlsLocalWebProbe::responses($settings["public_pbx_host"] ?? "", $argv[1], [], 10, $vhosts, $config) as $response) {
+    $code = $response["status"];
+    if ($code && preg_match("~" . $argv[2] . "~D", (string)$code) === 1) {
+        if ($argv[3] !== "transport" && !SlsLocalWebProbe::installerResponseMatches($argv[1],$code,$response["body"],$argv[4])) {
+            $code = 0; continue;
+        }
+        $body = $response["body"]; break;
+    }
+}
+printf("%03d\n", $code);
+if ($argv[5] === "capture") { echo $body; }
+' "$path" "$expected_pattern" "$response_kind" "$media_digest" "${output:+capture}" 2>/dev/null | /usr/bin/python3 -I -c '
+import os, re, stat, sys
+frame = sys.stdin.buffer.read(262149)
+if (len(frame) > 262148 or not re.fullmatch(rb"(?:000|[1-5][0-9]{2})\n", frame[:4])):
+    sys.exit(1)
+if sys.argv[1]:
+    try:
+        fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_nlink != 1 or info.st_mode & 0o077:
+                sys.exit(1)
+            os.ftruncate(fd, 0)
+            stream.write(frame[4:])
+    except OSError:
+        sys.exit(1)
+elif sys.argv[2] != "application" or len(frame) != 4:
+    sys.exit(1)
+print(frame[:3].decode("ascii"))
+' "$output" "$response_kind"
+  )"; then printf '000\n'; return 1; fi
+  printf '%s\n' "$code"
+  [[ "$code" =~ $expected_pattern ]]
+}
+
+rollback_failure() {
+  ROLLBACK_FAILED=1
+  log "CRITICAL: rollback could not complete: $1. Recovery files will be preserved."
+}

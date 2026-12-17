@@ -918,6 +918,32 @@ class Idle(unittest.TestCase):
                 self.assertEqual((self.data / 'phone-admission.json').read_bytes(), state)
         self.process(['php', '/tmp/unrelated.php', '--watch'])
         self.assertTrue(self.check.inspect()['ok'])
+    def test_idle_inventory_accepts_12500_completed_jobs_and_companion_locks(self):
+        jobs = self.data / 'announcement-jobs'
+        jobs.mkdir()
+        for number in range(12500):
+            record = jobs / ('job_%032x.json' % number)
+            record.touch()
+            record.with_suffix('.json.lock').touch()
+        self.check.no_pending()
+        marker = jobs / ('pending_job_' + '8' * 32 + '.mark')
+        marker.touch()
+        with self.assertRaisesRegex(m.IdleError, 'queued'):
+            self.check.no_pending()
+        self.assertTrue(marker.exists())
+
+    def test_pending_index_survives_missing_marker_and_stops_installation(self):
+        jobs = self.data / 'announcement-jobs'
+        jobs.mkdir()
+        index = jobs / 'pending-index.json'
+        for value in ({'schema': 1, 'ids': ['job_' + 'f' * 32]}, {'schema': 1, 'ids': False}, {}):
+            index.write_text(json.dumps(value))
+            with self.assertRaises(m.IdleError):
+                self.check.inspect()
+            self.assertEqual(json.loads(index.read_text()), value)
+        index.write_text(json.dumps({'schema': 1, 'ids': []}))
+        self.assertTrue(self.check.inspect()['ok'])
+
     def test_pending_jobs_and_call_spools_are_not_deleted_to_make_idle(self):
         jobs=self.data/'announcement-jobs';jobs.mkdir();marker=jobs/('pending_job_'+'e'*32+'.mark');marker.touch()
         with self.assertRaisesRegex(m.IdleError,'queued'):self.check.inspect()

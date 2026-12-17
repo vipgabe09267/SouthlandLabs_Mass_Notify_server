@@ -53,16 +53,18 @@ namespace {
     $GLOBALS['native_crypto_keyring'] = ['format' => \FreePBX\modules\SlsConfigCrypto::KEYRING_FORMAT, 'active' => $keyId,
         'keys' => [$keyId => ['created_at' => time(), 'key' => base64_encode(random_bytes(32))]]];
     $reflection = new ReflectionClass(FreePBX\modules\Slsmassnotifyserver::class);
-    $lines = file($reflection->getFileName()); $methods = '';
+    $methods = '';
 	foreach (['commitNativeRestorePayload', 'backupNativeRestoreTargets', 'restoreNativeRestoreTargets',
 		'writeNativeSnapshotFile', 'syncNativeDirectory', 'setNativeFileMetadata', 'nativeRestoreTargetLimit',
 		'activateNativeRestoreFile', 'removeNativeRestoreTarget', 'readNativeBackupFile', 'removeNativeBackupDirectory',
 		'unlinkNamedFileIfIdentity', 'normalizeDeploymentProfile', 'assertDeploymentProfileUnchanged'] as $name) {
         $method = $reflection->getMethod($name);
+        $lines = file($method->getFileName());
         $methods .= implode('', array_slice($lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
     }
     foreach (['nativeRestoreStagingDirectory', 'writePrivateAtomicFile', 'setPrivateOwnership'] as $name) {
         $method = $reflection->getMethod($name);
+        $lines = file($method->getFileName());
         $definition = implode('', array_slice($lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
         $methods .= $name === 'writePrivateAtomicFile'
             ? str_replace('function writePrivateAtomicFile(', 'function publishPrivateMarker(', $definition)

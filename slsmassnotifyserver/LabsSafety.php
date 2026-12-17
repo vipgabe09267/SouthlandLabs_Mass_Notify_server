@@ -5,14 +5,25 @@ namespace SLS\MassNotify;
 /** Administrator acknowledgment, separate from feature activation. */
 final class LabsSafety
 {
-    public const TITLE = 'DANGER! DO NOT USE ON PRODUCTION READY SERVERS!';
-    public const BODY = 'THIS FEATURE IS DANGEROUSLY EXPEREMENTAL AND HAS NOT BEEN THOROUGHLY TESTED OR EXAMINED AND IS STRONGLY DISCOURAGED TO BE USED IN SERIOUS ENVIROMENTS. ONLY USE THIS FOR NON-PRODUCTION READY HOME LAB / NON-MISSION CRITICAL SETUPS.';
-    public const AGREEMENT = 'I UNDERSTAND THE DANGEROUS RISKS AND AM WILLING TO ACCEPT THEM AND PROCEED ANYWAY.';
+    public const TITLE = 'Keep Enterprise Labs off production systems';
+    public const BODY = 'These experimental tools can send real messages and operate connected devices. Use them only in an isolated test environment.';
+    public const AGREEMENT = 'I understand and accept the risks of using experimental features.';
     public const DELAY_SECONDS = 5;
     public const PAGE_FEATURE = 'enterprise_labs';
     public const FEATURES = [self::PAGE_FEATURE, 'enterprise_cluster', 'enterprise_identity', 'access_control_actuation', 'public_warning_origination'];
 
     public static function revision(): string { return hash('sha256', self::TITLE . "\n" . self::BODY . "\n" . self::AGREEMENT); }
+    // Carry previously saved decisions across this wording-only change.
+    // A future change to the risks requires its own review. New challenges
+    // and feature-manager submissions always require the current revision.
+    private static function acceptedRevision(string $revision): bool
+    {
+        $current = self::revision();
+        return hash_equals($current, $revision)
+            || ($current === 'a90e619a049582ded09dff34893249e91f05289b4439047e0a6c87374c1b3151'
+                && $revision === '8567406f630587256db2ff3a7530629c7fea5e2aa8bcb124b552b5097cb0f214');
+    }
+
     public static function defaults(): array { return ['schema' => 1, 'receipts' => []]; }
     private static function feature(string $feature): void
     {
@@ -49,7 +60,7 @@ final class LabsSafety
         $receipts = self::normalize($settings['labs_safety'] ?? [])['receipts'];
         foreach (array_unique([$feature, self::PAGE_FEATURE]) as $key) {
             $receipt = $receipts[$key] ?? null;
-            if (is_array($receipt) && hash_equals(self::revision(), $receipt['revision']) && $receipt['accepted_at'] <= time()) { return true; }
+            if (is_array($receipt) && self::acceptedRevision($receipt['revision']) && $receipt['accepted_at'] <= time()) { return true; }
         }
         return false;
     }

@@ -1,0 +1,504 @@
+timezone_zoneinfo_path() {
+  local timezone_name="$1"
+
+  TIMEZONE_NAME="$timezone_name" /usr/bin/python3 -I - <<'PY'
+import os
+import pathlib
+import re
+
+name = os.environ.get("TIMEZONE_NAME", "")
+if not name or len(name) > 128 or "\x00" in name:
+    raise SystemExit(1)
+if name.startswith("/") or "//" in name or any(part in {"", ".", ".."} for part in name.split("/")):
+    raise SystemExit(1)
+if not re.fullmatch(r"[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+-]+)*", name):
+    raise SystemExit(1)
+
+base = pathlib.Path("/usr/share/zoneinfo").resolve(strict=True)
+candidate = base.joinpath(*name.split("/"))
+resolved = candidate.resolve(strict=True)
+try:
+    resolved.relative_to(base)
+except ValueError:
+    raise SystemExit(1)
+if not resolved.is_file():
+    raise SystemExit(1)
+print(resolved)
+PY
+}
+
+validate_system_timezone() {
+  local timezone_name="$1"
+  local listed_timezones
+
+  timezone_zoneinfo_path "$timezone_name" >/dev/null 2>&1 || return 1
+  [ -x /usr/bin/timedatectl ] || return 1
+  listed_timezones="$(/usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/timedatectl list-timezones --no-pager 2>/dev/null || true)"
+  [ -n "$listed_timezones" ] || return 1
+  LC_ALL=C grep -Fxq -- "$timezone_name" <<<"$listed_timezones"
+}
+
+detect_system_timezone() {
+  local timezone_name=""
+
+  if [ -x /usr/bin/timedatectl ]; then
+    timezone_name="$(/usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/timedatectl show --property=Timezone --value 2>/dev/null || true)"
+  fi
+  if ! timezone_zoneinfo_path "$timezone_name" >/dev/null 2>&1; then
+    if [ -r /etc/timezone ] && [ ! -L /etc/timezone ]; then
+      timezone_name="$(sed -n '1{s/[[:space:]]*$//;p;q;}' /etc/timezone)"
+    fi
+  fi
+  timezone_zoneinfo_path "$timezone_name" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$timezone_name"
+}
+
+timezone_names_equivalent() {
+  local left="$1"
+  local right="$2"
+  local left_path right_path
+
+  [ -n "$left" ] && [ -n "$right" ] || return 1
+  left_path="$(timezone_zoneinfo_path "$left" 2>/dev/null || true)"
+  right_path="$(timezone_zoneinfo_path "$right" 2>/dev/null || true)"
+  [ -n "$left_path" ] && [ "$left_path" = "$right_path" ]
+}
+
+set_system_timezone() {
+  local timezone_name="$1"
+
+  /usr/bin/timeout --signal=TERM --kill-after=2 20 /usr/bin/timedatectl set-timezone "$timezone_name"
+}
+
+configure_system_timezone() {
+  local detected_timezone requested_timezone confirmed_timezone
+
+  detected_timezone="$(detect_system_timezone 2>/dev/null || true)"
+  [ -n "$detected_timezone" ] || {
+    log "The installer could not detect a valid IANA system timezone through timedatectl and /usr/share/zoneinfo."
+    return 1
+  }
+  ORIGINAL_SYSTEM_TIMEZONE="$detected_timezone"
+  log "Detected system timezone: $detected_timezone"
+
+  requested_timezone="$REQUESTED_SYSTEM_TIMEZONE"
+
+  if [ -z "$requested_timezone" ]; then
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+      log "Noninteractive install: keeping $detected_timezone. Set SLS_MASS_NOTIFY_TIMEZONE to a listed IANA timezone to change it explicitly."
+    else
+      log "System timezone confirmed: $detected_timezone"
+    fi
+    CONFIRMED_SYSTEM_TIMEZONE="$detected_timezone"
+    return 0
+  fi
+
+  if ! validate_system_timezone "$requested_timezone"; then
+    log "The requested system timezone is not a valid listed IANA timezone."
+    log "Choose an exact value from: timedatectl list-timezones"
+    return 1
+  fi
+  if timezone_names_equivalent "$detected_timezone" "$requested_timezone"; then
+    log "System timezone confirmed: $detected_timezone"
+    CONFIRMED_SYSTEM_TIMEZONE="$detected_timezone"
+    return 0
+  fi
+
+  log "Changing system timezone from $detected_timezone to $requested_timezone."
+  SYSTEM_TIMEZONE_CHANGED=1
+  persist_install_transaction mutating || return 1
+  set_system_timezone "$requested_timezone" || {
+    log "timedatectl could not set the requested system timezone."
+    return 1
+  }
+  confirmed_timezone="$(detect_system_timezone 2>/dev/null || true)"
+  if ! timezone_names_equivalent "$confirmed_timezone" "$requested_timezone"; then
+    log "System timezone verification failed after timedatectl returned success."
+    if set_system_timezone "$detected_timezone" >/dev/null 2>&1 \
+      && timezone_names_equivalent "$(detect_system_timezone 2>/dev/null || true)" "$detected_timezone"; then
+      SYSTEM_TIMEZONE_CHANGED=0
+    fi
+    return 1
+  fi
+  CONFIRMED_SYSTEM_TIMEZONE="$confirmed_timezone"
+  log "System timezone is now: $confirmed_timezone"
+}
+
+verify_confirmed_system_timezone() {
+  local current_timezone
+
+  [ -n "$CONFIRMED_SYSTEM_TIMEZONE" ] || return 1
+  current_timezone="$(detect_system_timezone 2>/dev/null || true)"
+  if ! timezone_names_equivalent "$current_timezone" "$CONFIRMED_SYSTEM_TIMEZONE"; then
+    log "The system timezone changed unexpectedly during installation."
+    return 1
+  fi
+  log "System timezone verified: $current_timezone"
+}
+
+require_freepbx() {
+  local bootstrap_utility
+  [ "${EUID:-$(id -u)}" -eq 0 ] || {
+    log "Run the installer as root."
+    exit 1
+  }
+  case "$REPAIR_ASTERISK_PACKAGES" in
+    0|1) ;;
+    *)
+      log "SLS_MASS_NOTIFY_REPAIR_ASTERISK_PACKAGES must be 0 or 1."
+      exit 1
+      ;;
+  esac
+  [ -x /usr/sbin/fwconsole ] || {
+    log "The required FreePBX CLI is unavailable at /usr/sbin/fwconsole. This runtime cannot activate safely on a nonstandard FreePBX path."
+    exit 1
+  }
+  [ -d /var/www/html/admin/modules ] || {
+    log "/var/www/html/admin/modules not found. This does not look like a FreePBX server."
+    exit 1
+  }
+  [ -x /usr/sbin/asterisk ] || {
+    log "The required Asterisk CLI is unavailable at /usr/sbin/asterisk. This runtime cannot activate safely on a nonstandard Asterisk path."
+    exit 1
+  }
+  [ -r /etc/freepbx.conf ] || {
+    log "/etc/freepbx.conf is missing or unreadable."
+    exit 1
+  }
+  FREEPBX_CONFIRMED=1
+  # A minimal FreePBX image may not yet have the locking/process utilities or
+  # PHP features needed by the coordination and bootstrap checks below. Repair
+  # those only after the target has been identified as a FreePBX host, but
+  # before trying to use them.
+  install_bootstrap_dependencies
+  for bootstrap_utility in /usr/bin/flock /usr/bin/readlink /usr/bin/timeout /usr/sbin/runuser; do
+    [ -x "$bootstrap_utility" ] || {
+      log "Required installation coordination utility is unavailable: $bootstrap_utility"
+      exit 1
+    }
+  done
+  php -r '
+$sllStatus = 1;
+register_shutdown_function(static function () use (&$sllStatus) { if ($sllStatus !== 0) { exit($sllStatus); } });
+$bootstrap_settings = ["freepbx_auth" => false, "skip_astman" => true];
+require "/etc/freepbx.conf";
+\FreePBX::Database()->query("SELECT 1");
+$managerHost = strtolower(trim((string)\FreePBX::Config()->get("ASTMANAGERHOST")));
+$managerPort = (int)\FreePBX::Config()->get("ASTMANAGERPORT");
+if ($managerHost === "") {
+    $managerHost = "localhost";
+}
+if (!in_array($managerHost, ["localhost", "127.0.0.1", "::1"], true)) {
+    fwrite(STDERR, "SLL Mass Notify Server requires FreePBX AMI to use a loopback host; configured ASTMANAGERHOST is unsupported.\n");
+    exit(1);
+}
+if ($managerPort < 1 || $managerPort > 65535) {
+    fwrite(STDERR, "FreePBX ASTMANAGERPORT is invalid.\n");
+    exit(1);
+}
+$sllStatus = 0;
+exit(0);
+' >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+    log "FreePBX bootstrap or database access failed. See $LOG_FILE."
+    exit 1
+  }
+  local freepbx_version
+  freepbx_version="$(fwconsole --version 2>/dev/null)" || {
+    log "FreePBX could not report its version. Resolve that CLI failure before installing."
+    exit 1
+  }
+  grep -Eq '(^|[[:space:]])17\.' <<<"$freepbx_version" || {
+    log "This release requires FreePBX 17."
+    exit 1
+  }
+  /usr/bin/php -r 'exit(function_exists("openssl_encrypt") && function_exists("openssl_decrypt") ? 0 : 1);' || {
+    log "The PHP OpenSSL extension is required for protected desktop credentials."
+    exit 1
+  }
+}
+
+acquire_maintenance_coordination() {
+  local lock_file="${SLS_MASS_NOTIFY_MAINTENANCE_LOCK:-/run/lock/sls-mass-notify-maintenance.lock}"
+  local descriptor descriptor_path descriptor_target
+
+  [[ "$lock_file" = /* ]] && [ "$lock_file" != "/" ] || {
+    log "Unsafe maintenance lock path."
+    exit 1
+  }
+  mkdir -p "$(dirname "$lock_file")"
+  [ ! -L "$lock_file" ] || {
+    log "Refusing a symbolic-link maintenance lock: $lock_file"
+    exit 1
+  }
+
+  # A UI-triggered update is launched by the maintenance worker while it holds
+  # this lock. Reuse that inherited lock instead of deadlocking the child
+  # installer; direct CLI installs acquire their own lock and keep the minute
+  # maintenance job out of the module/signing transaction.
+  for descriptor_path in "/proc/${BASHPID}/fd/"*; do
+    [ -e "$descriptor_path" ] || continue
+    descriptor_target="$(readlink -f -- "$descriptor_path" 2>/dev/null || true)"
+    [ "$descriptor_target" = "$lock_file" ] || continue
+    descriptor="${descriptor_path##*/}"
+    if [[ "$descriptor" =~ ^[0-9]+$ ]] && flock -n "$descriptor"; then
+      log "Using the maintenance worker's inherited installation lock."
+      INSTALL_MAINTENANCE_LOCK_FD="$descriptor"
+      return 0
+    fi
+  done
+
+  open_root_owned_file INSTALL_MAINTENANCE_LOCK_FD "$lock_file" || {
+    log "The protected maintenance lock could not be opened safely."
+    exit 1
+  }
+  flock -w 120 "$INSTALL_MAINTENANCE_LOCK_FD" || {
+    log "Another Mass Notify maintenance or update operation is still running."
+    log "Wait for it to finish, then rerun the installer."
+    exit 1
+  }
+}
+
+acquire_update_coordination() {
+  local lock_file=/run/lock/sls-mass-notify-update.lock descriptor target
+  for target in "/proc/${BASHPID}/fd/"*; do
+    [ "$(readlink -f -- "$target" 2>/dev/null || true)" = "$lock_file" ] || continue
+    descriptor="${target##*/}"
+    if [[ "$descriptor" =~ ^[0-9]+$ ]] && flock -n "$descriptor"; then return 0; fi
+  done
+  open_root_owned_file INSTALL_UPDATE_LOCK_FD "$lock_file" || return 1
+  flock -w 120 "$INSTALL_UPDATE_LOCK_FD" || { log 'Another SLL update is still running; no release files were changed.'; return 1; }
+}
+
+prepare_worker_descriptors() {
+  local prepare_pid prepare_input prepare_output response mapping descriptor remote status=0
+  local -a remote_fds=()
+  coproc SLS_INSTALL_WORKER_PREPARE {
+    exec /usr/bin/python3 -I "$WORKER_GUARD_TOOL" --data "$DATA_DIR" --timeout 120 prepare
+  }
+  prepare_pid="${SLS_INSTALL_WORKER_PREPARE_PID:-}"
+  prepare_input="${SLS_INSTALL_WORKER_PREPARE[1]:-}"; prepare_output="${SLS_INSTALL_WORKER_PREPARE[0]:-}"
+  if [ -z "$prepare_pid" ] || [ -z "$prepare_input" ] || [ -z "$prepare_output" ] \
+    || ! exec {prepare_input}>&"$prepare_input" || ! exec {prepare_output}<&"$prepare_output"; then
+    status=1
+  elif ! IFS= read -r -t 120 response <&"$prepare_output" || [[ "$response" != 'prepared '* ]]; then
+    status=1
+  else
+    mapping="$(/usr/bin/python3 -I - "$prepare_pid" "${response#prepared }" <<'PYPREPAREDFDS'
+import json, sys
+if len(sys.argv[2]) > 16384: raise SystemExit('Prepared descriptor response exceeds bound')
+value=json.loads(sys.argv[2])
+if (type(value) is not dict or set(value)!={'schema','pid','fds'} or type(value['schema']) is not int or value['schema']!=1
+        or type(value['pid']) is not int or value['pid']!=int(sys.argv[1]) or type(value['fds']) is not list
+        or not 1<=len(value['fds'])<=1100 or any(type(fd) is not int or not 3<=fd<=9999999 for fd in value['fds'])
+        or len(set(value['fds']))!=len(value['fds'])):
+    raise SystemExit('Invalid prepared worker descriptor inventory')
+for fd in value['fds']: print(fd)
+PYPREPAREDFDS
+    )" || status=1
+    if [ "$status" -eq 0 ]; then
+      mapfile -t remote_fds <<<"$mapping"
+      for remote in "${remote_fds[@]}"; do
+        # The helper pins each safe regular anchor. Bash never creates or
+        # opens a mutable data pathname, including a substituted FIFO.
+        if ! exec {descriptor}<"/proc/$prepare_pid/fd/$remote"; then status=1; break; fi
+        WORKER_LEASE_FDS+=("$descriptor")
+      done
+    fi
+  fi
+  if [ -n "$prepare_input" ]; then
+    ( trap '' PIPE; printf 'release\n' >&"$prepare_input" ) 2>/dev/null || true
+    exec {prepare_input}>&-
+  fi
+  if [ -n "$prepare_output" ]; then exec {prepare_output}<&-; fi
+  [ -z "$prepare_pid" ] || wait "$prepare_pid" 2>/dev/null || status=1
+  if [ "$status" -ne 0 ]; then
+    close_inherited_worker_lock_fds
+    log 'The authenticated guard could not prepare retained worker descriptors; an older or unsafe helper is not a fencing fallback.'
+    return 1
+  fi
+}
+
+acquire_worker_coordination() {
+  ensure_data_directory || return 1
+  # The root caller and keeper share the same open-file descriptions. Keeper
+  # death cannot release leases while the caller or a root native waiter lives.
+  [ -n "$WORKER_GUARD_TOOL" ] && [ -f "$WORKER_GUARD_TOOL" ] && [ ! -L "$WORKER_GUARD_TOOL" ] || {
+    log 'The authenticated worker guard helper has not been staged.'
+    return 1
+  }
+  if [ "${#WORKER_LEASE_FDS[@]}" -eq 0 ]; then prepare_worker_descriptors || return 1; fi
+  local inherited
+  inherited="$(IFS=,; printf '%s' "${WORKER_LEASE_FDS[*]}")"
+  coproc SLS_INSTALL_WORKER_GUARD {
+    exec /usr/bin/python3 -I "$WORKER_GUARD_TOOL" --data "$DATA_DIR" --timeout 120 --inherited-fds "$inherited" hold
+  }
+  WORKER_LOCK_PID="${SLS_INSTALL_WORKER_GUARD_PID:-}"
+  local guard_input="${SLS_INSTALL_WORKER_GUARD[1]:-}" guard_output="${SLS_INSTALL_WORKER_GUARD[0]:-}" status
+  # Bash removes a coprocess's array/PID when an immediately rejected child
+  # exits. Treat that race as the same controlled readiness failure.
+  if [ -z "$WORKER_LOCK_PID" ] || [ -z "$guard_input" ] || [ -z "$guard_output" ] \
+    || ! exec {WORKER_LOCK_KEEPALIVE_FD}>&"$guard_input" \
+    || ! exec {WORKER_LOCK_RESPONSE_FD}<&"$guard_output"; then
+    log 'Unable to pause active notification workers safely. No release files were activated.'
+    release_worker_coordination
+    return 1
+  fi
+  if ! IFS= read -r status <&"$WORKER_LOCK_RESPONSE_FD" || [ "$status" != ready ]; then
+    log 'Unable to pause active notification workers safely. No release files were activated.'
+    release_worker_coordination
+    return 1
+  fi
+  WORKER_COORDINATION_REQUIRED=1
+}
+
+assert_worker_coordination() {
+  local status
+  [ -n "${WORKER_LOCK_PID:-}" ] && [ -n "${WORKER_LOCK_KEEPALIVE_FD:-}" ] \
+    && [ -n "${WORKER_LOCK_RESPONSE_FD:-}" ] && kill -0 "$WORKER_LOCK_PID" 2>/dev/null \
+    && ( trap '' PIPE; printf 'check\n' >&"$WORKER_LOCK_KEEPALIVE_FD" ) 2>/dev/null \
+    && IFS= read -r -t 5 status <&"$WORKER_LOCK_RESPONSE_FD" && [ "$status" = checked ] || {
+      log 'The installer worker lease could not be confirmed; protected mutation and commit were stopped.'
+      return 1
+    }
+}
+
+stop_worker_guard() {
+  if [ -n "${WORKER_LOCK_KEEPALIVE_FD:-}" ]; then
+    # A guard rejected before readiness may have already closed its pipe.
+    # Isolate SIGPIPE so cleanup cannot kill the installer with exit 141.
+    (printf 'release\n' >&"$WORKER_LOCK_KEEPALIVE_FD") 2>/dev/null || true
+    exec {WORKER_LOCK_KEEPALIVE_FD}>&-
+    WORKER_LOCK_KEEPALIVE_FD=""
+  fi
+  [ -z "${WORKER_LOCK_PID:-}" ] || wait "$WORKER_LOCK_PID" 2>/dev/null || true
+  WORKER_LOCK_PID=""
+  if [ -n "${WORKER_LOCK_RESPONSE_FD:-}" ]; then
+    exec {WORKER_LOCK_RESPONSE_FD}<&-
+    WORKER_LOCK_RESPONSE_FD=""
+  fi
+}
+
+close_inherited_worker_lock_fds() {
+  local descriptor
+  for descriptor in "${WORKER_LEASE_FDS[@]}"; do exec {descriptor}>&-; done
+  WORKER_LEASE_FDS=()
+}
+
+release_worker_coordination() {
+  stop_worker_guard
+  # No LOCK_UN: closing only this process's shared descriptions leaves any
+  # still-running root native waiter fenced until its actual child finishes.
+  close_inherited_worker_lock_fds
+}
+
+close_inherited_maintenance_lock_fds() {
+  local lock_file="${SLS_MASS_NOTIFY_MAINTENANCE_LOCK:-/run/lock/sls-mass-notify-maintenance.lock}"
+  local descriptor descriptor_path descriptor_target close_fd
+
+  for descriptor_path in "/proc/${BASHPID}/fd/"*; do
+    [ -e "$descriptor_path" ] || continue
+    descriptor="${descriptor_path##*/}"
+    [[ "$descriptor" =~ ^[0-9]+$ ]] && [ "$descriptor" -gt 2 ] || continue
+    descriptor_target="$(readlink -f -- "$descriptor_path" 2>/dev/null || true)"
+    [ "$descriptor_target" = "$lock_file" ] || [ "$descriptor_target" = /run/lock/sls-mass-notify-update.lock ] || [ "$descriptor_target" = "$SETTINGS_LOCK" ] || continue
+    close_fd="$descriptor"
+    exec {close_fd}>&-
+  done
+}
+
+run_without_install_maintenance_lock() (
+  # This root waiter retains the shared worker descriptions until the actual
+  # child is reaped. Mutable PHP/native children receive no unlock capability.
+  # Explicit stdin redirection preserves heredoc/pipeline input for async jobs.
+  local native_completion_directory="" native_completion_nonce="" native_cancel_signal=0
+  if [ "${1:-}" = sls_bounded_native_command ]; then
+    local details
+    local -a completion_fields=()
+    trap 'sls_cancel_native_scope 15' TERM
+    trap 'sls_cancel_native_scope 2' INT
+    trap 'sls_cancel_native_scope 1' HUP
+    details="$(sls_native_completion_record prepare)" || return 1
+    mapfile -t completion_fields <<<"$details"
+    [ "${#completion_fields[@]}" -eq 2 ] || return 1
+    native_completion_directory="${completion_fields[0]}"
+    native_completion_nonce="${completion_fields[1]}"
+    if [ "$native_cancel_signal" -ne 0 ]; then sls_cancel_native_scope "$native_cancel_signal"; fi
+  else
+    trap ':' TERM INT HUP
+  fi
+  (
+    trap - TERM INT HUP
+    if [ -z "$native_completion_directory" ]; then
+      close_inherited_maintenance_lock_fds
+      close_inherited_worker_lock_fds
+    fi
+    if [ -n "${WORKER_LOCK_KEEPALIVE_FD:-}" ]; then exec {WORKER_LOCK_KEEPALIVE_FD}>&-; fi
+    if [ -n "${WORKER_LOCK_RESPONSE_FD:-}" ]; then exec {WORKER_LOCK_RESPONSE_FD}<&-; fi
+    "$@"
+  ) <&0 &
+  child=$!
+  status=0
+  while true; do
+    if wait "$child"; then status=0; break; else status=$?; fi
+    # A trapped interruption must not release the fence while the child is
+    # still running. An actual child failure is returned after it is reaped.
+    kill -0 "$child" 2>/dev/null || break
+  done
+  if [ -n "$native_completion_directory" ]; then
+    local completed_status warned=0
+    while true; do
+      if completed_status="$(sls_native_completion_record verify "$native_completion_directory" "$native_completion_nonce")"; then
+        # Semantic completion, not an intermediate waiter's exit, governs
+        # progress. A dead root waiter must not start rollback prematurely.
+        status="$completed_status"
+        rm -f -- "$native_completion_directory/completed.json" "$native_completion_directory/scope.json" "$native_completion_directory/cancel.json" \
+          "$native_completion_directory/pending.supervisor" "$native_completion_directory/pending.waiter"
+        rmdir -- "$native_completion_directory" 2>/dev/null || true
+        break
+      fi
+      if [ "$warned" -eq 0 ]; then
+        printf 'CRITICAL: Native completion is unverified; root waiter PID %s retains leases and will not begin recovery. Preserve %s and transaction/log evidence.\n' "$BASHPID" "$native_completion_directory" >&2
+        warned=1
+      fi
+      sleep .05
+    done
+  fi
+  exit "$status"
+)
+
+ensure_freepbx_prerequisites() {
+  local prerequisite state
+  for prerequisite in framework dashboard backup recordings; do
+    state="$(module_registry_state "$prerequisite")" || {
+      log "The native FreePBX registration could not be read for $prerequisite; no dependency change was authorized."
+      return 1
+    }
+    if [ "$state" = absent ]; then
+      log "Installing required FreePBX module: $prerequisite"
+      fwconsole ma --no-interaction --ignorecache download "$prerequisite" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+        && install_native_module "$prerequisite" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+        log "Required FreePBX module could not be installed: $prerequisite. See $LOG_FILE."
+        return 1
+      }
+    elif [[ "$state" == disabled$'\t'* ]]; then
+      log "Enabling required FreePBX module: $prerequisite"
+      enable_native_module "$prerequisite" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 || {
+        log "Required FreePBX module could not be enabled without an administrator-managed upgrade: $prerequisite. See $LOG_FILE."
+        return 1
+      }
+    elif [[ "$state" != enabled$'\t'* ]]; then
+      log "The native FreePBX registration is invalid for $prerequisite; existing modules were preserved."
+      return 1
+    fi
+    if ! module_enabled "$prerequisite"; then
+      log "Required FreePBX module has no verified enabled registration: $prerequisite. See $LOG_FILE."
+      return 1
+    fi
+  done
+}
+
+strip_asterisk_ansi() {
+  # Asterisk can emit terminal color/control sequences even when invoked from
+  # a noninteractive installer. Remove CSI sequences before parsing headings.
+  LC_ALL=C sed -E $'s/\033\\[[0-?]*[ -\\/]*[@-~]//g'
+}

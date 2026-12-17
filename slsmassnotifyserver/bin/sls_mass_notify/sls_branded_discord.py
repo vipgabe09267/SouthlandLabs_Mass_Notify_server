@@ -16,11 +16,12 @@ _cluster_spec = importlib.util.spec_from_file_location('sls_cluster_guard', Path
 _cluster_guard = importlib.util.module_from_spec(_cluster_spec)
 _cluster_spec.loader.exec_module(_cluster_guard)
 
+# Explicit re-exports preserve the original import paths for site integrations.
 from sls_notification_destinations import (
-    alert_profile,
+    alert_profile as alert_profile,
     build_discord_payload,
     dispatch_discord_destinations,
-    public_logo_url,
+    public_logo_url as public_logo_url,
 )
 
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Maintainer-only: freeze PyPI wheel hashes for the existing exact release pins."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re

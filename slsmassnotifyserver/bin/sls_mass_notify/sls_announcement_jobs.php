@@ -5,6 +5,7 @@ final class SlsAnnouncementJobStore
 {
     const DATA = '/var/lib/asterisk/SLS_Mass_Notifications_Plugin/announcement-jobs';
     const LIMIT = 2097152;
+    private const INDEX = 'pending-index.json';
     const PENDING = ['prepared', 'queued', 'worker_starting', 'running'];
     const REASONS = [
         'worker_start_failed' => 'The announcement worker did not start or claim its job. Run the general announcement worker health check.',
@@ -220,12 +221,17 @@ final class SlsAnnouncementJobStore
      * read without retrying its transaction or any external action. */
     public function admissionLock(int $waitMilliseconds = 0)
     {
+        return $this->timedServiceLock('announcement-send.lock', $waitMilliseconds);
+    }
+
+    private function timedServiceLock(string $name, int $waitMilliseconds)
+    {
         if ($waitMilliseconds < 0 || $waitMilliseconds > 1000) {
             throw new InvalidArgumentException('Invalid journal lock wait.');
         }
         $deadline = hrtime(true) + $waitMilliseconds * 1000000;
         do {
-            $lock = $this->serviceLock('announcement-send.lock');
+            $lock = $this->serviceLock($name);
             if ($lock || !$waitMilliseconds) { return $lock; }
             $remaining = $deadline - hrtime(true);
             if ($remaining < 1000) { return null; }
@@ -289,6 +295,9 @@ final class SlsAnnouncementJobStore
             if ($meta['uid'] !== fileowner($this->directory) || ($meta['mode'] & 07022) || $meta['size'] > 64) {
                 throw new RuntimeException('Unsafe announcement admission lock.');
             }
+            // The index mutex has no on-disk payload. The durable job and
+            // index replacements synchronize the directory on publication.
+            if ($name === 'pending-index.lock') { return $handle; }
             $this->ownership($path);
             if (!fsync($handle)) { throw new RuntimeException('Cannot synchronize announcement admission lock.'); }
             $directory = @fopen($this->directory, 'r');
@@ -401,18 +410,7 @@ final class SlsAnnouncementJobStore
     public function write(array $job)
     {
         self::validateScheduledJob($job);
-        $path = $this->path($job['id'] ?? null);
-        $this->atomic(basename($path), $job);
-        $marker = $this->directory . '/pending_' . $job['id'] . '.mark';
-        if (is_link($marker)) { throw new RuntimeException('Unsafe announcement queue marker.'); }
-        if (in_array($job['state'] ?? '', self::PENDING, true)) {
-            if (!file_exists($marker)) {
-                $old = umask(0027);
-                try { $handle = $this->openChecked($marker, 'x+b'); }
-                finally { umask($old); }
-                fclose($handle); $this->ownership($marker);
-            }
-        } elseif (file_exists($marker)) { unlink($marker); }
+        $this->commitJob($job['id'] ?? null, $job);
         $health = ['state' => $job['state'] ?? 'failed', 'updated_at' => gmdate('c'), 'job_id' => $job['id'],
             'finished_at' => $job['finished_at'] ?? '',
             'failure_category' => $job['failure_category'] ?? '',
@@ -461,12 +459,12 @@ final class SlsAnnouncementJobStore
         try {
             try { $job = $this->read($id); }
             catch (\Throwable $error) {
-                $this->removePending($id);
+                $this->commitJob($id, null);
                 $this->atomic('worker-state.json', ['state' => 'failed', 'updated_at' => gmdate('c'), 'failure_category' => 'worker_runtime_failed']);
                 error_log('SLL announcement ' . $id . ': job_state_unreadable');
                 return;
             }
-            if (!$job || !in_array($job['state'] ?? '', self::PENDING, true)) { $this->removePending($id); return; }
+            if (!$job || !in_array($job['state'] ?? '', self::PENDING, true)) { $this->commitJob($id, null); return; }
             $state = $job['state'] ?? '';
             $deadline = $job['request']['schedule_context']['deadline_at'] ?? null;
             if ($state !== 'running' && is_int($deadline) && time() >= $deadline) {
@@ -483,23 +481,119 @@ final class SlsAnnouncementJobStore
         } finally { self::unlock($lock); }
     }
 
-    private function removePending($id)
+    // Job/admission locks always precede the index lock. Never claim a job
+    // while holding this lock, including during the periodic recovery scan.
+    private function indexLock()
     {
-        $this->assertWriter();
-        $path = $this->directory . '/pending_' . $id . '.mark';
-        if (is_link($path)) { throw new RuntimeException('Unsafe announcement queue marker.'); }
-        if (is_file($path)) { unlink($path); }
+        $lock = $this->timedServiceLock('pending-index.lock', 1000);
+        if (!$lock) { throw new RuntimeException('Announcement queue index is busy.'); }
+        return $lock;
     }
 
-    public function pendingIds()
+    /** Under the index lock. Import older markers on first use and reconcile. */
+    private function pendingIndex(bool $rescan = false): array
     {
+        $path = $this->directory . '/' . self::INDEX;
+        clearstatcache(true, $path);
+        $index = $this->readNamed($path);
         $ids = [];
-        foreach (new DirectoryIterator($this->directory) as $file) {
-            if (preg_match('/^pending_(job_[a-f0-9]{32})\.mark$/D', $file->getFilename(), $match)) {
-                $ids[] = $match[1]; if (count($ids) >= 100) { break; }
+        if ($index !== null) {
+            if (($index['schema'] ?? null) !== 1 || !is_array($index['ids'] ?? null) || !array_is_list($index['ids'])) {
+                throw new RuntimeException('Invalid announcement queue index.');
             }
+            foreach ($index['ids'] as $id) {
+                if (!self::validId($id) || isset($ids[$id])) {
+                    throw new RuntimeException('Invalid announcement queue entry.');
+                }
+                $ids[$id] = true;
+            }
+            if (!$rescan) { return $ids; }
         }
+        $deadline = hrtime(true) + 2000000000;
+        $directory = opendir($this->directory);
+        if (!$directory) { throw new RuntimeException('Cannot inventory the announcement queue.'); }
+        try {
+            while (($name = readdir($directory)) !== false) {
+                if (hrtime(true) >= $deadline || count($ids) > 20000) {
+                    throw new RuntimeException('Announcement queue recovery exceeded its scan limit.');
+                }
+                if (preg_match('/^pending_(job_[a-f0-9]{32})\.mark$/D', $name, $match)) {
+                    $ids[$match[1]] = true;
+                }
+            }
+        } finally { closedir($directory); }
+        if ($index === null || $index['ids'] !== array_keys($ids)) { $this->saveIndex($ids); }
         return $ids;
+    }
+
+    private function saveIndex(array $ids): void
+    {
+        $this->atomic(self::INDEX, ['schema' => 1, 'ids' => array_keys($ids)]);
+    }
+
+    private function ensureMarker(string $path): void
+    {
+        clearstatcache(true, $path);
+        if (@lstat($path) !== false) {
+            fclose($this->openChecked($path, 'rb'));
+            return;
+        }
+        $old = umask(0027);
+        try { $handle = $this->openChecked($path, 'x+b'); }
+        finally { umask($old); }
+        try {
+            $this->ownership($path);
+            if (!fsync($handle)) { throw new RuntimeException('Cannot synchronize announcement marker.'); }
+        } finally { fclose($handle); }
+    }
+
+    /** Publish intent before a pending job, and terminal state before removal.
+     * A crash can leave an extra reference, never an invisible new job.
+     * A null job removes stale references without touching the original file. */
+    private function commitJob($id, ?array $job): void
+    {
+        $name = basename($this->path($id));
+        $marker = $this->directory . '/pending_' . $id . '.mark';
+        $lock = $this->indexLock();
+        try {
+            $ids = $this->pendingIndex();
+            $pending = in_array($job['state'] ?? '', self::PENDING, true);
+            if ($pending) {
+                $this->ensureMarker($marker);
+                if (!isset($ids[$id])) {
+                    $ids[$id] = true;
+                    $this->saveIndex($ids);
+                }
+            }
+            if ($job !== null) { $this->atomic($name, $job); }
+            if (!$pending) {
+                clearstatcache(true, $marker);
+                if (@lstat($marker) !== false) {
+                    fclose($this->openChecked($marker, 'rb'));
+                    if (!unlink($marker)) { throw new RuntimeException('Cannot retire announcement marker.'); }
+                }
+                if (isset($ids[$id])) {
+                    unset($ids[$id]);
+                    $this->saveIndex($ids);
+                }
+            }
+        } finally { self::unlock($lock); }
+    }
+
+    public function pendingIds(bool $rescan = false): array
+    {
+        $lock = $this->indexLock();
+        try {
+            $ids = array_slice(array_keys($this->pendingIndex($rescan)), 0, 100);
+            if ($rescan) {
+                foreach ($ids as $id) {
+                    $path = $this->directory . '/pending_' . $id . '.mark';
+                    clearstatcache(true, $path);
+                    if (@lstat($path) === false) { $this->ensureMarker($path); }
+                }
+            }
+            return $ids;
+        } finally { self::unlock($lock); }
     }
 
     public function state() { return $this->readNamed($this->directory . '/worker-state.json') ?? []; }

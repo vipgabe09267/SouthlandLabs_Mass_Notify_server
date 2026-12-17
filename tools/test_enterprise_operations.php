@@ -24,6 +24,24 @@ rejected(fn()=>LabsSafety::accept($session,$accept,'alice','session-a',106,70000
 $settings=['labs_safety'=>['schema'=>1,'receipts'=>['enterprise_cluster'=>$receipt['receipt']]]];
 check(LabsSafety::hasReceipt($settings,'enterprise_cluster'),'persistent acknowledgment');
 check(!LabsSafety::hasReceipt($settings,'access_control_actuation'),'not a global acknowledgment');
+$previous='8567406f630587256db2ff3a7530629c7fea5e2aa8bcb124b552b5097cb0f214';
+check(LabsSafety::revision()!==$previous,'New Labs acknowledgments must identify the revised notice');
+check(str_contains($challenge['body'],'real messages') && str_contains($challenge['body'],'devices'),'Missing Labs consequences');
+$prior=$settings;
+$prior['labs_safety']['receipts']['enterprise_cluster']['revision']=$previous;
+LabsSafety::requireReceipt($prior,'enterprise_cluster');
+check(!LabsSafety::hasReceipt($prior,'enterprise_identity'),'Legacy feature consent spread to another feature');
+$before=$prior;
+$prior['labs_safety']['receipts']['enterprise_cluster']['accepted_at']=time()+86400;
+check(!LabsSafety::hasReceipt($prior,'enterprise_cluster'),'Future acceptance granted Labs access');
+$prior=$before;
+check(LabsSafety::normalize($prior['labs_safety'])===$prior['labs_safety'],'Editing copy rewrote old receipts');
+$session=[];
+$pending=LabsSafety::begin($session,'enterprise_cluster','alice','session-a',100,1000000000);
+$session['_sls_labs_challenges']['enterprise_cluster']['revision']=$previous;
+rejected(fn()=>LabsSafety::accept($session,['feature'=>'enterprise_cluster','challenge'=>$pending['challenge'],'agree'=>true],
+    'alice','session-a',106,7000000000),'in-flight challenge issued for older wording');
+
 $settings['labs_safety']['receipts']['enterprise_cluster']['revision']=str_repeat('b',64);
 rejected(fn()=>LabsSafety::requireReceipt($settings,'enterprise_cluster'),'warning revision change');
 $session=[];$expired=LabsSafety::begin($session,'enterprise_cluster','alice','session-a',100,1000000000);

@@ -88,7 +88,7 @@ try {
     }
     if ($reconcile) {
         $ok = true;
-        foreach ($store->pendingIds() as $pending) {
+        foreach ($store->pendingIds(true) as $pending) {
             if ($authorityExpiry!==PHP_INT_MAX && time()>=$authorityExpiry-1) {
                 $ok=false;error_log('SLL announcement reconcile: cluster_authority_expired');break;
             }

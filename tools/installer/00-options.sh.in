@@ -1,0 +1,500 @@
+#!/bin/bash
+set -euo pipefail
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+# Read-only bootstrap recovery may use only these independently pinned bytes.
+CONFIG_CRYPTO_BOOTSTRAP_SHA256="8be33f99a73f0cd4de49c5567b1043f065743bc33957b63973b1ceaf7f3a9ea0"
+PUBLISHED_020_CONFIG_CRYPTO_SHA256="e944ceec47e3db62ae2071aac6d4368f40447764976d554ba4662c620b46a215"
+
+CONFIG_CRYPTO_PHP_SHA256="9a77feee09d495b086b9a44c992011bc4f376807c972d3f6ed2021372bcf1395"
+
+umask 027
+
+if ! command -v readlink >/dev/null 2>&1; then
+  printf 'The installer requires coreutils readlink before bootstrap. Install coreutils, then retry. No PBX state was changed.\n' >&2
+  exit 2
+fi
+INSTALLER_SOURCE_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+REQUESTED_RECOVERY=""
+REQUESTED_HISTORY_EVIDENCE=""
+REQUESTED_HISTORY_REVIEW=0
+REQUESTED_HISTORY_LOSS_APPROVAL=""
+REQUESTED_HISTORY_LOSS_OPERATOR=""
+REQUESTED_HISTORY_LOSS_REASON=""
+REQUESTED_DEPLOYMENT_PROFILE=""
+REQUESTED_ADMIN_UI=""
+SELECTED_ADMIN_UI=""
+ADMIN_UI_ASSET=""
+ADMIN_UI_SHA256="22feaa7b87a67f758f4858eca6e781a88f3dd869f173ab3ddb87d83f25e505b4"
+REQUESTED_RETAINED_MODE=""
+REQUESTED_RETAINED_APPROVAL=""
+REQUESTED_RETAINED_OPERATOR=""
+REQUESTED_RETAINED_REASON=""
+case "${1:-}" in
+  --lite) REQUESTED_DEPLOYMENT_PROFILE=lite; shift ;;
+  --standard) REQUESTED_DEPLOYMENT_PROFILE=standard; shift ;;
+esac
+if [ "${1:-}" = --admin-ui ]; then
+  case "${2:-}" in freepbx|dedicated|both) REQUESTED_ADMIN_UI="$2"; shift 2 ;; *) printf 'Use --admin-ui freepbx, --admin-ui dedicated or --admin-ui both.\n' >&2; exit 2 ;; esac
+fi
+if [ "${1:-}" = '--recover' ]; then
+  REQUESTED_RECOVERY="${2:-}"
+  [ -n "$REQUESTED_RECOVERY" ] || { printf 'Usage: %s --recover /var/lib/sls-mass-notify-installer/transaction-ID\n' "$0" >&2; exit 2; }
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --history-evidence)
+        [ -z "$REQUESTED_HISTORY_EVIDENCE" ] && [[ "${2:-}" = /* ]] && [ "$2" != / ] || {
+          printf 'Use --history-evidence once with an absolute root-private pre-upgrade phone ledger path.\n' >&2; exit 2;
+        }
+        REQUESTED_HISTORY_EVIDENCE="$2"; shift 2 ;;
+      --review-history)
+        [ "$REQUESTED_HISTORY_REVIEW" -eq 0 ] || { printf 'Use --review-history only once.\n' >&2; exit 2; }
+        REQUESTED_HISTORY_REVIEW=1; shift ;;
+      --approve-history-loss)
+        [ -z "$REQUESTED_HISTORY_LOSS_APPROVAL" ] && [[ "${2:-}" =~ ^[a-f0-9]{64}$ ]] || {
+          printf 'Use --approve-history-loss once with the exact SHA256 challenge from the protected history review.\n' >&2; exit 2;
+        }
+        REQUESTED_HISTORY_LOSS_APPROVAL="$2"; shift 2 ;;
+      --history-loss-operator|--history-loss-reason)
+        history_argument="$1"; history_value="${2:-}"
+        [ -n "$history_value" ] && [[ "$history_value" != *[$'\001'-$'\037'$'\177']* ]] && [ "${#history_value}" -le 2048 ] || {
+          printf 'History-loss operator and reason must be nonempty text without control characters (at most 2048 characters).\n' >&2; exit 2;
+        }
+        if [ "$history_argument" = --history-loss-operator ]; then
+          [ -z "$REQUESTED_HISTORY_LOSS_OPERATOR" ] || { printf 'Use --history-loss-operator only once.\n' >&2; exit 2; }
+          REQUESTED_HISTORY_LOSS_OPERATOR="$history_value"
+        else
+          [ -z "$REQUESTED_HISTORY_LOSS_REASON" ] || { printf 'Use --history-loss-reason only once.\n' >&2; exit 2; }
+          REQUESTED_HISTORY_LOSS_REASON="$history_value"
+        fi
+        shift 2 ;;
+      *) break ;;
+    esac
+  done
+  if [ "$REQUESTED_HISTORY_REVIEW" -eq 1 ] && [ -n "$REQUESTED_HISTORY_LOSS_APPROVAL" ]; then
+    printf 'Generate and review the history report before a separate explicit approval command.\n' >&2; exit 2
+  fi
+  if [ -n "$REQUESTED_HISTORY_LOSS_APPROVAL" ]; then
+    [ -n "$REQUESTED_HISTORY_LOSS_OPERATOR" ] && [ -n "$REQUESTED_HISTORY_LOSS_REASON" ] || {
+      printf 'History-loss approval requires --history-loss-operator and --history-loss-reason.\n' >&2; exit 2;
+    }
+  elif [ -n "$REQUESTED_HISTORY_LOSS_OPERATOR" ] || [ -n "$REQUESTED_HISTORY_LOSS_REASON" ]; then
+    printf 'History-loss operator and reason require --approve-history-loss and its exact review challenge.\n' >&2; exit 2
+  fi
+fi
+case "${1:-}" in
+  --review-retained)
+    REQUESTED_RETAINED_MODE=review
+    shift ;;
+  --approve-retained)
+    REQUESTED_RETAINED_MODE=approve
+    [[ "${2:-}" =~ ^[a-f0-9]{64}$ ]] || {
+      printf 'Retained approval requires the exact SHA256 challenge from a separate --review-retained command.\n' >&2; exit 2;
+    }
+    REQUESTED_RETAINED_APPROVAL="$2"
+    shift 2
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --operator|--reason)
+          retained_argument="$1"; retained_value="${2:-}"
+          [ -n "$retained_value" ] && [[ "$retained_value" != *[$'\001'-$'\037'$'\177']* ]] \
+            && [[ "$retained_value" != [[:space:]]* && "$retained_value" != *[[:space:]] ]] || {
+              printf 'Retained-review operator and reason must be bounded nonempty text without control characters or surrounding whitespace.\n' >&2; exit 2;
+            }
+          if [ "$retained_argument" = --operator ]; then
+            [ -z "$REQUESTED_RETAINED_OPERATOR" ] && [ "${#retained_value}" -le 128 ] || {
+              printf 'Use --operator once with at most 128 characters.\n' >&2; exit 2;
+            }
+            REQUESTED_RETAINED_OPERATOR="$retained_value"
+          else
+            [ -z "$REQUESTED_RETAINED_REASON" ] && [ "${#retained_value}" -ge 10 ] && [ "${#retained_value}" -le 500 ] || {
+              printf 'Use --reason once with 10 through 500 characters.\n' >&2; exit 2;
+            }
+            REQUESTED_RETAINED_REASON="$retained_value"
+          fi
+          shift 2 ;;
+        *) break ;;
+      esac
+    done
+    [ -n "$REQUESTED_RETAINED_OPERATOR" ] && [ -n "$REQUESTED_RETAINED_REASON" ] || {
+      printf 'Retained approval requires --operator and --reason after its exact review challenge.\n' >&2; exit 2;
+    } ;;
+esac
+if [ "${1:-}" = '--inspect' ]; then
+  SLS_MASS_NOTIFY_INVENTORY_ONLY=1
+  shift
+fi
+
+# Invocation modes are intentionally small and mutually exclusive.  Reject
+# misspelled flags and surplus arguments before any host inspection or package
+# operation.  Tests source this file to exercise individual helpers, so only an
+# executed installer owns and validates the caller's positional arguments.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if [ -n "$REQUESTED_ADMIN_UI" ] && { [ -n "$REQUESTED_RECOVERY" ] || [ -n "$REQUESTED_RETAINED_MODE" ] || [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" = 1 ]; }; then
+    printf 'Choose an administration interface during installation or upgrade. Inspection and recovery preserve the existing selection.\n' >&2
+    exit 2
+  fi
+  if [ -n "$REQUESTED_RETAINED_MODE" ] && { [ -n "$REQUESTED_RECOVERY" ] \
+      || [ -n "$REQUESTED_DEPLOYMENT_PROFILE" ] || [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" = 1 ]; }; then
+    printf 'Retained-source review/approval is separate from --inspect, --recover and deployment-profile changes.\n' >&2
+    exit 2
+  fi
+  if [ -n "$REQUESTED_RECOVERY" ] && [ "${SLS_MASS_NOTIFY_INVENTORY_ONLY:-0}" = 1 ]; then
+    printf 'Use either --recover TRANSACTION or --inspect [TGZ_URL], not both.\n' >&2
+    exit 2
+  fi
+  if [ -n "$REQUESTED_RECOVERY" ] && [ -n "$REQUESTED_DEPLOYMENT_PROFILE" ]; then
+    printf 'Recovery restores the original profile. Run --lite or --standard only after recovery completes.\n' >&2
+    exit 2
+  fi
+  if [ -n "$REQUESTED_RECOVERY" ]; then
+    [ "$#" -eq 0 ] || {
+      printf 'Usage: %s --recover /var/lib/sls-mass-notify-installer/transaction-ID [--history-evidence /root/pre-upgrade-phone-admission.json] [--review-history | --approve-history-loss REVIEW_SHA256 --history-loss-operator NAME --history-loss-reason TEXT]\n' "$0" >&2
+      exit 2
+    }
+  else
+    [ "$#" -le 1 ] || {
+      printf 'Usage: %s [--lite|--standard] [--admin-ui freepbx|dedicated|both] [--inspect] [SIGNED_GITHUB_TGZ_URL]; or --review-retained [SIGNED_GITHUB_TGZ_URL]; or --approve-retained SHA256 --operator NAME --reason TEXT [SIGNED_GITHUB_TGZ_URL]\n' "$0" >&2
+      exit 2
+    }
+    case "${1:-}" in
+      --*) printf 'Unknown installer option: %s\n' "$1" >&2; exit 2 ;;
+    esac
+    if [ "$#" -eq 1 ] && [ -n "${SLS_MASS_NOTIFY_TGZ_URL:-}" ]; then
+      printf 'Supply the release URL either as SLS_MASS_NOTIFY_TGZ_URL or as one positional argument, not both.\n' >&2
+      exit 2
+    fi
+  fi
+fi
+
+MODULE="slsmassnotifyserver"
+if [ -n "${SLS_MASS_NOTIFY_MODULE:-}" ] \
+  && [ "${SLS_MASS_NOTIFY_MODULE}" != "$MODULE" ]; then
+  printf '%s\n' \
+    "SLS_MASS_NOTIFY_MODULE is fixed to the FreePBX raw module name '$MODULE'; refusing an alternate value." >&2
+  exit 2
+fi
+INSTALLER_RELEASE_VERSION="0.2.5-beta"
+TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz}"
+URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
+SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
+TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
+LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
+EXPECTED_TGZ_SHA256="74439fb45d008de96f97f0d60f2e3450584fcb358bf5861ba10b397a6f5ecd4f"
+DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
+CONFIG_FILE="$DATA_DIR/mass-notifications.config"
+CONFIG_SNAPSHOT=""
+CONFIG_HASH_BEFORE=""
+CONFIG_HASH_EXPECTED=""
+CONFIG_EXPECTED_SNAPSHOT=""
+CONFIG_RECOVERY_SNAPSHOT=""
+CONFIG_RECOVERY_HASH=""
+PENDING_RECOVERY_SNAPSHOT=""
+PENDING_RECOVERY_HASH=""
+FRESH_CONFIG_INITIALIZED=0
+FRESH_PHONE_CAPACITY=25
+FRESH_DEPLOYMENT_PROFILE="${REQUESTED_DEPLOYMENT_PROFILE:-standard}"
+PENDING_CONFIG_STATE=""
+PENDING_CONFIG_PATH=""
+PENDING_CONFIG_SNAPSHOT=""
+PENDING_CONFIG_HASH=""
+WORKER_LOCK_RESPONSE_FD=""
+WORKER_COORDINATION_REQUIRED=0
+declare -a WORKER_LEASE_FDS=()
+SETTINGS_LOCK="$DATA_DIR/mass-notifications.config.lock"
+STAGING_DIR=""
+INSTALL_TEMP_ROOT="/tmp"
+DOWNLOAD_DIR=""
+MODULE_BACKUP_DIR=""
+ROLLBACK_FAILED=0
+ROLLBACK_ATTEMPTED=0
+ROLLBACK_VERIFIED=0
+MODULE_ACTIVATED=0
+INSTALL_COMMITTED=0
+HAD_EXISTING_MODULE=0
+MODULE_WAS_ENABLED=0
+# Zero-valued legacy flags alone do not establish a native absence observation.
+INITIAL_NATIVE_MODULE_REGISTRY_STATE=unknown
+APT_METADATA_REFRESHED=0
+ASTERISK_PACKAGE_REPAIR_ATTEMPTS=""
+REPAIR_ASTERISK_PACKAGES="${SLS_MASS_NOTIFY_REPAIR_ASTERISK_PACKAGES:-0}"
+INSTALL_MAINTENANCE_LOCK_FD=""
+FREEPBX_CONFIRMED=0
+REQUESTED_SYSTEM_TIMEZONE="${SLS_MASS_NOTIFY_TIMEZONE:-}"
+ORIGINAL_SYSTEM_TIMEZONE=""
+SYSTEM_TIMEZONE_CHANGED=0
+CONFIRMED_SYSTEM_TIMEZONE=""
+# Regression tests source this installer so they can exercise its protected
+# filesystem helpers.  Keep their fixture failure markers from creating or
+# deleting real FreePBX Dashboard notifications on the host running the test.
+INSTALL_NOTIFICATION_SIDE_EFFECTS=1
+INSTALL_STAGE="initialization"
+INSTALL_SOLUTION="Review /tmp/slsmassnotifyserver-install.log, correct the reported prerequisite, then run the same installer again."
+INSTALL_FAILURE_FILE="$DATA_DIR/install-failure.json"
+INSTALL_ERROR_CATEGORY="install_command_failed"
+INSTALL_EXIT_CODE=1
+PRIVILEGED_INSTALL_BOOTSTRAP=""
+TRUST_TOOL=""
+TRUST_ROOT="/var/lib/sls-mass-notify-trust"
+INSTALL_BOOTSTRAP_DIR=""
+OFFLINE_ASSET_DIR="$(dirname "$TGZ")"
+WORKER_GUARD_TOOL=""
+IDLE_TOOL=""
+RECOVERY_TOOL=""
+RECOVERY_DIR=""
+STATIC_MUTATION_STARTED=0
+UPGRADE_TRUST_DIR=""
+AUTHENTICATED_INSTALLER_APPROVED=0
+CANDIDATE_RELEASE_VERSION=""
+CAPACITY_STOCK_CACHE_PROOF_SHA256=""
+LEGACY_PERMISSION_TOOL=""
+FREEPBX_CHOWN_CONFIG="/etc/asterisk/freepbx_chown.conf"
+INSTALL_TRANSACTION_ROOT="/var/lib/sls-mass-notify-installer"
+INSTALL_TRANSACTION_DIR=""
+TRANSACTION_TOOL=""
+RECOVERY_REQUEST_MODE=0
+RECOVERY_PROGRAM_DIR=""
+RECOVERY_HISTORY_EVIDENCE=""
+RECOVERY_HISTORY_LOSS_APPROVAL=""
+SERVED_PHP_PROFILES=""
+
+# A successful child exit does not turn an interrupted shell into a successful
+# installation. Recovery is coordinated by the parent, before locks are released.
+handle_install_signal() {
+  trap '' TERM INT HUP
+  log "Installation interrupted by $1; preserving evidence and restoring the approved previous state."
+  terminate_install_children
+  exit "$2"
+}
+
+terminate_install_children() {
+  /usr/bin/python3 -I - "$$" "${WORKER_LOCK_PID:-}" <<'PYSIGNAL' || true
+import os, signal, sys, time
+parent = int(sys.argv[1]); protected = int(sys.argv[2] or 0)
+def children(pid):
+    try:
+        return [int(item) for item in open('/proc/' + str(pid) + '/task/' + str(pid) + '/children').read().split()]
+    except (OSError, ValueError): return []
+def descendants(pid):
+    result = []
+    for child in children(pid):
+        if child in (protected, os.getpid()): continue
+        result.extend(descendants(child)); result.append(child)
+    return result
+owned = descendants(parent)
+for pid in owned:
+    try: os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError: pass
+deadline = time.monotonic() + 2
+while time.monotonic() < deadline and any(os.path.exists('/proc/' + str(pid)) for pid in owned): time.sleep(.05)
+# Re-check ancestry: never kill a recycled PID or an unrelated PBX service.
+remaining = set(descendants(parent))
+for pid in owned:
+    if pid in remaining:
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+PYSIGNAL
+}
+
+check_interrupted_installation() {
+  /usr/bin/python3 -I - "$INSTALL_TRANSACTION_ROOT" <<'PYDISCOVER'
+import json, math, os, pathlib, re, stat, sys, time
+root = pathlib.Path(sys.argv[1])
+FIELDS = {'RECOVERY_DIR', 'INSTALL_BOOTSTRAP_DIR', 'UPGRADE_TRUST_DIR',
+          'CONFIG_SNAPSHOT', 'CONFIG_HASH_BEFORE', 'PENDING_CONFIG_STATE',
+          'PENDING_CONFIG_PATH', 'PENDING_CONFIG_SNAPSHOT', 'PENDING_CONFIG_HASH',
+          'MODULE_BACKUP_DIR', 'STAGING_DIR', 'HAD_EXISTING_MODULE',
+          'MODULE_WAS_ENABLED', 'MODULE_ACTIVATED', 'STATIC_MUTATION_STARTED',
+          'ORIGINAL_SYSTEM_TIMEZONE', 'SYSTEM_TIMEZONE_CHANGED'}
+PHASES = {'preparing', 'prepared', 'mutating', 'recovering', 'recovery_failed',
+          'committed', 'rolled_back', 'abandoned'}
+STAGES = {'initialization', 'hardware admission', 'platform validation',
+          'release download and validation', 'publisher and stock approval',
+          'FreePBX ownership protection', 'legacy configuration and runtime permissions',
+          'authenticated prerequisite validation', 'previous phone collector recovery',
+          'notification worker coordination', 'configuration coordination',
+          'dependency installation', 'timezone validation', 'protected runtime preparation',
+          'module activation', 'runtime integration', 'post-install verification',
+          'interrupted installation recovery'}
+def unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise RuntimeError('Duplicate transaction metadata member')
+        value[key] = item
+    return value
+def finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise RuntimeError('Nonfinite transaction metadata number')
+    return value
+def invalid_constant(text):
+    raise RuntimeError('Nonfinite transaction metadata number')
+def legacy_sequence(parent):
+    item = os.open('transaction-sequence', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        before = os.fstat(item)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_nlink != 1
+                or stat.S_IMODE(before.st_mode) not in (0o600, 0o640, 0o644) or not 1 <= before.st_size <= 20):
+            raise RuntimeError('Unsafe legacy installer sequence metadata; preserve it for review')
+        raw = os.read(item, 21)
+        after = os.fstat(item)
+        named = os.stat('transaction-sequence', dir_fd=parent, follow_symlinks=False)
+        def identity(value):
+            return (value.st_dev, value.st_ino, value.st_mode, value.st_uid, value.st_gid,
+                    value.st_nlink, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        if (identity(before) != identity(after) or identity(after) != identity(named)
+                or len(raw) != before.st_size or not re.fullmatch(rb'(?:0|[1-9][0-9]{0,18})\n?', raw)
+                or int(raw) > 2 ** 63 - 1):
+            raise RuntimeError('Invalid legacy installer sequence metadata; preserve it for review')
+    finally:
+        os.close(item)
+def initial_temporary(parent, name):
+    staged = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        before = os.fstat(staged)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_nlink != 1
+                or stat.S_IMODE(before.st_mode) != 0o600 or before.st_size > 65536):
+            raise RuntimeError('Unsafe interrupted first journal; preserve it for review')
+        raw = os.read(staged, 65537)
+        after = os.fstat(staged); named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        def identity(info):
+            return {'name': name, 'device': info.st_dev, 'inode': info.st_ino, 'uid': info.st_uid,
+                    'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode), 'nlink': info.st_nlink,
+                    'size': info.st_size, 'mtime_ns': info.st_mtime_ns, 'ctime_ns': info.st_ctime_ns}
+        binding = identity(before)
+        if len(raw) != before.st_size or binding != identity(after) or binding != identity(named):
+            raise RuntimeError('Interrupted first journal changed; preserve it for review')
+        return raw, binding if not raw else None
+    finally: os.close(staged)
+def validate_empty_marker(value, parent):
+    binding = value.get('empty_preparation_temporary')
+    if (set(value) != {'schema','directory','phase','created_at','updated_at','settings',
+                       'empty_preparation','empty_preparation_temporary'}
+            or value['phase'] != 'abandoned' or value['settings'] != {} or value['empty_preparation'] is not True
+            or not isinstance(binding, dict) or not isinstance(binding.get('name'), str)
+            or not re.fullmatch(r'\.new-[a-f0-9]{24}', binding['name'])
+            or stat.S_IMODE(os.fstat(parent).st_mode) != 0o700
+            or set(os.listdir(parent)) != {'transaction.json', binding['name']}):
+        raise RuntimeError('Invalid unwritten preparation layout; preserve it for review')
+    raw, actual = initial_temporary(parent, binding['name'])
+    if (raw or actual is None or set(binding) != set(actual)
+            or any(type(binding[key]) is not type(item) or binding[key] != item for key, item in actual.items())
+            or set(os.listdir(parent)) != {'transaction.json', binding['name']}):
+        raise RuntimeError('Original unwritten journal identity changed; preserve it for review')
+if not root.exists() and not root.is_symlink(): raise SystemExit(0)
+fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in root.parts[1:]:
+        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        os.close(fd); fd = child
+        info = os.fstat(fd)
+        if info.st_uid != 0 or info.st_mode & 0o022: raise RuntimeError('Unsafe installer evidence directory')
+    if os.fstat(fd).st_mode & 0o077: raise RuntimeError('Installer evidence directory must be root-only')
+    names = os.listdir(fd)
+    if len(names) > 100: raise RuntimeError('Installer evidence needs administrator archival')
+    for name in names:
+        if name == 'transaction-sequence':
+            legacy_sequence(fd)
+            continue
+        if not re.fullmatch(r'transaction-[a-f0-9]{24}', name): raise RuntimeError('Unknown installer evidence directory')
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            info = os.fstat(child)
+            if info.st_uid != 0 or info.st_mode & 0o077: raise RuntimeError('Unsafe transaction evidence')
+            try:
+                item = os.open('transaction.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=child)
+            except FileNotFoundError:
+                evidence = os.listdir(child)
+                initial = None
+                empty = None
+                if len(evidence) == 1 and re.fullmatch(r'\.new-[a-f0-9]{24}', evidence[0]):
+                    raw, empty = initial_temporary(child, evidence[0])
+                    if set(os.listdir(child)) != set(evidence):
+                        raise RuntimeError('Interrupted first journal layout changed; preserve it for review')
+                    if raw:
+                        initial = json.loads(raw, object_pairs_hook=unique_object,
+                                             parse_float=finite_float, parse_constant=invalid_constant)
+                    if raw and (type(initial) is not dict or set(initial) != {'schema','directory','phase','settings','created_at','updated_at'}
+                            or type(initial['schema']) is not int or initial['schema'] != 1
+                            or initial['directory'] != str(root/name) or initial['phase'] != 'preparing' or initial['settings'] != {}
+                            or type(initial['created_at']) is not int or type(initial['updated_at']) is not int
+                            or not 0 <= initial['created_at'] <= initial['updated_at'] <= 2 ** 63 - 1):
+                        raise RuntimeError('Unknown interrupted first journal; preserve it for review')
+                if stat.S_IMODE(info.st_mode) != 0o700 or evidence and initial is None and empty is None:
+                    raise RuntimeError('Missing transaction metadata has unknown evidence; preserve it for review')
+                created=initial['created_at'] if initial is not None else max(0,int(info.st_mtime))
+                value={'schema':1,'directory':str(root/name),'phase':'preparing','settings':{},
+                       'created_at':created,'updated_at':created,'empty_preparation':True}
+                if empty is not None: value['empty_preparation_temporary'] = empty
+            else:
+                with os.fdopen(item, 'rb') as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 65536: raise RuntimeError('Unsafe transaction journal')
+                    value = json.loads(stream.read(65537), object_pairs_hook=unique_object,
+                                       parse_float=finite_float, parse_constant=invalid_constant)
+            if (type(value) is not dict or type(value.get('schema')) is not int or value.get('schema') != 1
+                    or type(value.get('directory')) is not str or value.get('directory') != str(root / name)
+                    or value.get('phase') not in PHASES
+                    or type(value.get('created_at')) is not int or value.get('created_at') < 0
+                    or type(value.get('updated_at')) is not int or value.get('updated_at') < value.get('created_at')
+                    or value.get('updated_at') > 2 ** 63 - 1
+                    or type(value.get('settings')) is not dict
+                    or set(value.get('settings', {})) - FIELDS):
+                raise RuntimeError('Invalid transaction journal')
+            for key, setting in value['settings'].items():
+                if (type(setting) is not str or len(setting) > 4096
+                        or any(ord(character) < 32 or ord(character) == 127 for character in setting)):
+                    raise RuntimeError('Invalid transaction journal setting: ' + key)
+            if (('stage' in value or 'stage_at' in value)
+                    and (value.get('stage') not in STAGES or type(value.get('stage_at')) is not int
+                         or not value['created_at'] <= value['stage_at'] <= value['updated_at'])):
+                raise RuntimeError('Invalid transaction journal stage')
+            if value.get('phase') == 'preparing':
+                settings=value.get('settings')
+                if not isinstance(settings,dict) or any(settings.get(key,'0') not in ('','0') for key in ('STATIC_MUTATION_STARTED','MODULE_ACTIVATED','SYSTEM_TIMEZONE_CHANGED')):
+                    raise RuntimeError('Preparation record claims a live mutation; preserve it for administrator review')
+                value['phase']='abandoned';value['updated_at']=max(int(time.time()),value.get('created_at',0),value.get('updated_at',0))
+                temporary='.new-'+os.urandom(12).hex()
+                record=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=child)
+                try:
+                    with os.fdopen(record,'wb') as output:
+                        output.write((json.dumps(value,sort_keys=True,separators=(',',':'))+'\n').encode())
+                        output.flush();os.fsync(output.fileno())
+                    os.replace(temporary,'transaction.json',src_dir_fd=child,dst_dir_fd=child);os.fsync(child)
+                finally:
+                    try:os.unlink(temporary,dir_fd=child)
+                    except FileNotFoundError:pass
+                print('Archived incomplete preparation; no SLL mutation had started. Evidence: '+str(root/name))
+            if 'empty_preparation_temporary' in value:
+                validate_empty_marker(value, child)
+            if value.get('phase') not in ('committed', 'rolled_back', 'abandoned'):
+                print('An interrupted SLL installation requires recovery before retrying. Evidence: ' + str(root / name), file=sys.stderr)
+                print('Run the publisher-authenticated installer with --recover ' + str(root / name) + '; preserve this directory.', file=sys.stderr)
+                raise SystemExit(3)
+        finally: os.close(child)
+finally: os.close(fd)
+PYDISCOVER
+}
+
+preflight_profile_identity() {
+  /usr/bin/python3 -I - <<'PYPROFILE'
+from pathlib import Path
+import re, xml.etree.ElementTree as ET
+release=Path('/etc/os-release').read_text()
+fields=dict(re.findall(r'^([A-Z_]+)=["\']?([^\n"\']*)',release,re.M))
+if fields.get('ID')!='debian' or fields.get('VERSION_ID')!='12':
+    raise SystemExit('This release qualifies FreePBX 17 on Debian 12. A different operating system requires an explicit tested platform adapter; no package repair was started.')
+path=Path('/var/www/html/admin/modules/framework/module.xml')
+if path.is_symlink() or not path.is_file() or path.stat().st_size>1048576:
+    raise SystemExit('A bounded standard-path Framework module identity is required before package repair.')
+body=path.read_bytes()
+if b'<!DOCTYPE' in body.upper() or b'<!ENTITY' in body.upper(): raise SystemExit('Unsupported Framework XML declarations.')
+xml=ET.fromstring(body)
+if xml.findtext('rawname')!='framework' or not xml.findtext('version','').startswith('17.'):
+    raise SystemExit('The installer requires FreePBX Framework 17 before package repair.')
+PYPROFILE
+}

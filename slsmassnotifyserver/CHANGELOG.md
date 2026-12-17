@@ -7,10 +7,13 @@
 - Fixed a FreePBX User Manager check that could reject Dedicated or Both during installation. A failed new install now refreshes the FreePBX module list and hooks before returning control to the Dashboard.
 - Installs and repairs leave backup selections alone. SLL warns when no job includes it, a selected job has no storage or its latest snapshot failed. A new [archive check](docs/RECOVERY.md#verify-a-retained-backup) catches missing and changed SLL files.
 - Fixed backups after an Operator Access change, restored the full encrypted configuration size allowance and queued integration repair after a single-module restore. Doctor reports unfinished repairs.
+- Large announcement histories no longer block an upgrade just because 12,500 completed jobs also have 12,500 lock files.
 - Incident history can use the operational backup budget. File locks no longer count as retained records. Importing a new System Recording now checks the backup limits first.
 
 ### Messages and administration
 
+- Queue lookups no longer scan the entire announcement history on every send. Interrupted writes leave a recoverable record, and a missing queue marker no longer lets an upgrade or cleanup overlook indexed work.
+- The beta and Enterprise Labs warnings explain the risks in plain language. Existing acknowledgments still apply. The Labs countdown pauses when you leave the tab.
 - Wall displays rotate groups of ten and offer previous, next and pause controls. System Recording searches retain the chosen item and explain incomplete results or expired sessions.
 - Switching schedule types retains draft dates. Calendar import accepts translated holiday names and checks for one calendar version.
 - Added nine optional weather events. All start off. Existing zones and quiet hours still control delivery.

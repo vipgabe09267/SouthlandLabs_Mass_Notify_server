@@ -86,12 +86,51 @@ command python3 -I "$ROOT_DIR/tools/verify_passkey_vendor.py"
             with tarfile.open(package) as archive:
                 self.assertFalse(any(Path(item.name).name in ('sll-admin.html', 'admin-ui.html')
                                      for item in archive))
+                original = ROOT / 'slsmassnotifyserver/assets/webhook-builder.png'
+                for name in ['SLS_Ip_PBX.png', 'SLS_Mass_Notif_Email.png', original.name]:
+                    asset = 'slsmassnotifyserver/assets/' + name
+                    self.assertEqual(archive.getnames().count(asset), 1)
+                    self.assertTrue(archive.getmember(asset).isreg())
+                    self.assertEqual(archive.extractfile(asset).read(), original.read_bytes())
+
 
     def archive_script(self):
         source = (ROOT / 'tools/build_tgz.sh').read_text()
         start = source.index('sls_archive_members() {')
         end = source.index('\nchmod 0640 "${PACKAGE}"', start)
         return 'ROOT_DIR="$1"; MODULE=slsmassnotifyserver; PACKAGE="$2"\n' + source[start:end]
+
+    def test_archive_materializes_legacy_logo_paths_from_one_regular_input(self):
+        with tempfile.TemporaryDirectory(prefix='sls-logo-archive-') as folder:
+            root = Path(folder)
+            assets = root / 'slsmassnotifyserver/assets'
+            assets.mkdir(parents=True)
+            logo = assets / 'webhook-builder.png'
+            logo.write_bytes((ROOT / 'slsmassnotifyserver/assets/webhook-builder.png').read_bytes())
+            aliases = ['SLS_Ip_PBX.png', 'SLS_Mass_Notif_Email.png']
+            def build(package):
+                return subprocess.run(['bash', '-euo', 'pipefail', '-c', self.archive_script(),
+                    'fixture', str(root), str(package)], capture_output=True, text=True, timeout=15)
+            first, second = root / 'first.tgz', root / 'second.tgz'
+            for package in (first, second):
+                result = build(package)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list(assets.iterdir()), [logo])
+                with tarfile.open(package) as archive:
+                    self.assertEqual(archive.getnames(), sorted(archive.getnames()))
+                    for name in aliases + [logo.name]:
+                        member = 'slsmassnotifyserver/assets/' + name
+                        self.assertEqual(archive.getnames().count(member), 1)
+                        self.assertTrue(archive.getmember(member).isreg())
+                        self.assertEqual(archive.getmember(member).mode, 0o644)
+                        self.assertEqual(archive.extractfile(member).read(), logo.read_bytes())
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            for name in aliases:
+                shadow = assets / name
+                shadow.write_bytes(b'unexpected second source')
+                self.assertNotEqual(build(second).returncode, 0)
+                self.assertEqual(shadow.read_bytes(), b'unexpected second source')
+                shadow.unlink()
 
     def test_archive_ignores_empty_directories_and_normalizes_checkout_permissions(self):
         with tempfile.TemporaryDirectory(prefix='sls-canonical-archive-') as folder:

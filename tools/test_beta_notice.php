@@ -14,6 +14,9 @@ function rejectNotice(callable $work, string $message): void {
 $session = []; $now = time(); $clock = 10000000000;
 $challenge = Notice::begin($session, 'owner', 'private-session', $now, $clock);
 $input = ['challenge' => $challenge['challenge'], 'agree' => true];
+checkNotice(Notice::TITLE==='For testing only' && str_contains(Notice::BODY,'urgent alerts'), 'Unclear beta notice');
+checkNotice(Notice::revision()===hash('sha256','sls-mass-notify-beta-warning-v1'),'Beta wording reset existing receipts');
+
 $storedChallenge=$session['_sls_beta_notice'];
 $damagedSession=$session;unset($damagedSession['_sls_beta_notice']['nonce']);
 rejectNotice(fn()=>Notice::accept($damagedSession,$input,'owner','private-session',$now+5,$clock+5000000000),'Incomplete warning session state escaped the documented refusal');

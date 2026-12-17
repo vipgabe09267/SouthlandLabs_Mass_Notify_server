@@ -15,7 +15,12 @@
     const signal = AbortSignal.timeout(20000);
     try {
       const response = await fetch(data.endpoint, { method: 'POST', body, credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' }, signal });
-      const result = await response.json();
+      const retry = 'FreePBX did not confirm the warning. Check your sign-in and reload this page.';
+      if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) {
+        throw new Error(retry);
+      }
+      let result;
+      try { result = await response.json(); } catch { throw new Error(retry); }
       if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('The PBX did not return a valid warning response. Reload before enabling the feature.');
       if (!response.ok || result.success !== true) throw new Error(result.message || 'The warning could not be saved. Reload before enabling this feature.');
       return result;
@@ -37,7 +42,12 @@
   };
   async function showWarning() {
     const feature = data.feature, challenge = await post('danger_begin', { feature });
-    if (challenge.acknowledged) { data.acknowledged = true; pageAccess(true); if (data.reload_on_accept) window.location.reload(); return true; }
+    if (challenge.acknowledged === true) { data.acknowledged = true; pageAccess(true); if (data.reload_on_accept) window.location.reload(); return true; }
+    if (challenge.feature !== feature || challenge.delay_seconds !== 5 ||
+        !/^[a-f0-9]{64}$/.test(challenge.challenge) ||
+        ![challenge.title, challenge.body, challenge.agreement].every(text => typeof text === 'string' && text.trim())) {
+      throw new Error('FreePBX could not prepare the warning. Reload the page to try again.');
+    }
     find('title').textContent = challenge.title;
     find('body').textContent = challenge.body;
     find('agreement').textContent = challenge.agreement;
@@ -45,29 +55,44 @@
     error.hidden = true; agree.checked = false; agree.disabled = true; accept.disabled = true;
     countdown.textContent = '(5s)';
     danger.showModal();
-    const deadline = performance.now() + challenge.delay_seconds * 1000;
+    let remaining = challenge.delay_seconds * 1000;
+    let lastTick = performance.now();
+    const resetTick = () => { lastTick = performance.now(); };
+    document.addEventListener('visibilitychange', resetTick);
+    window.addEventListener('focus', resetTick);
+    window.addEventListener('blur', resetTick);
+    const stopReading = () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', resetTick);
+      window.removeEventListener('focus', resetTick);
+      window.removeEventListener('blur', resetTick);
+    };
     const timer = setInterval(() => {
-      const left = Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
-      countdown.textContent = left ? `(${left}s)` : '';
-      if (performance.now() >= deadline) { agree.disabled = false; clearInterval(timer); }
+      const now = performance.now();
+      if (document.visibilityState === 'visible' && document.hasFocus() && danger.open) {
+        remaining = Math.max(0, remaining - (now - lastTick));
+      }
+      lastTick = now;
+      countdown.textContent = remaining ? '(' + Math.ceil(remaining / 1000) + 's)' : '';
+      if (!remaining) { agree.disabled = false; stopReading(); }
     }, 100);
     return await new Promise(resolve => {
       const cleanup = result => {
-        clearInterval(timer); agree.onchange = null; accept.onclick = null; cancel.onclick = null;
+        stopReading(); agree.onchange = null; accept.onclick = null; cancel.onclick = null;
         danger.oncancel = null; danger.onclose = null;
         pageAccess(result || !data.automatic); danger.close(); resolve(result);
         if (!result) window.location.replace('config.php?display=index');
         else if (data.reload_on_accept) window.location.reload();
       };
-      agree.onchange = () => { accept.disabled = !agree.checked || performance.now() < deadline; };
+      agree.onchange = () => { accept.disabled = !agree.checked || remaining > 0; };
       cancel.onclick = () => cleanup(false);
       danger.oncancel = event => { event.preventDefault(); cleanup(false); };
       danger.onclose = () => cleanup(false);
       accept.onclick = async () => {
-        if (!agree.checked || agree.disabled || performance.now() < deadline) return;
-        accept.disabled = true; cancel.disabled = true;
+        if (!agree.checked || agree.disabled || remaining > 0) return;
+        accept.disabled = true; cancel.disabled = true; agree.disabled = true;
         try { await post('danger_accept', { feature, challenge: challenge.challenge, agree: true }); data.acknowledged = true; cleanup(true); }
-        catch (failure) { error.textContent = failure.message; error.hidden = false; accept.disabled = false; }
+        catch (failure) { error.textContent = failure.message; error.hidden = false; agree.disabled = false; accept.disabled = !agree.checked; }
         finally { cancel.disabled = false; }
       };
     });

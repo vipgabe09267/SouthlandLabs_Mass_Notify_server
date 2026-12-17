@@ -451,7 +451,7 @@ class Doctor(unittest.TestCase):
             def start(self):pass
             def cancel(self):self.cancelled=True
         connections=[Connection(Response(404)),Connection(Response(200,payload))]
-        with patch.object(DOCTOR.web_readiness,'LoopbackHTTP',side_effect=connections),patch.object(DOCTOR.threading,'Timer',Timer):
+        with patch.object(DOCTOR.web_readiness,'LoopbackHTTP',side_effect=connections),patch.object(DOCTOR.web_readiness.threading,'Timer',Timer):
             value=DOCTOR.served_php_probe([
                 ('http','127.0.0.1',8001,'first.example.test'),
                 ('http','127.0.0.1',8002,'second.example.test'),

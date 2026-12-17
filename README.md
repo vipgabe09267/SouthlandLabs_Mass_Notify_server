@@ -124,7 +124,7 @@ These commands leave FreePBX and Asterisk running. Add `--json` to `status` or `
 
 If installation stops, keep the signed assets, log and transaction directory printed by the installer. Follow the [interrupted installation procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations) before retrying.
 
-Export your configuration under **General Settings → Config Backup**. Keep the passphrase separately. Protect the entire FreePBX backup archive because it contains the configuration recovery key. [Backup and restore](docs/RECOVERY.md)
+Export your configuration under **General Settings → Updates and storage → Config Backup**. Keep the passphrase separately. Protect the entire FreePBX backup archive because it contains the configuration recovery key. [Backup and restore](docs/RECOVERY.md)
 
 ## Uninstall
 

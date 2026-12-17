@@ -526,9 +526,15 @@ if (!$call('hasConfiguredNotificationEmailRecipients', [
 }
 
 $classSource = (string)file_get_contents(dirname(__DIR__) . '/slsmassnotifyserver/Slsmassnotifyserver.class.php');
+$protectedSource = (string)file_get_contents(dirname(__DIR__) . '/slsmassnotifyserver/bin/sls_mass_notify/sls_privileged_install.py');
+$serviceSource = (string)file_get_contents(dirname(__DIR__) . '/slsmassnotifyserver/PhoneEventService.php');
 if (strpos($classSource, "'/bin/systemctl',") !== false
 	|| strpos($classSource, "runCommand('/bin/systemctl") !== false
-	|| strpos($classSource, "runCommand('/usr/bin/systemctl reload apache2')") === false) {
+	|| strpos($classSource, "'/usr/bin/systemctl',") === false
+	|| strpos($serviceSource, ' /usr/bin/systemctl ') === false
+	|| strpos($serviceSource, ' /bin/systemctl ') !== false
+	|| strpos($protectedSource, "'/bin/systemctl'") !== false
+	|| strpos($protectedSource, "self.run(['/usr/bin/systemctl', 'reload', 'apache2'])") === false) {
 	configuration_security_fail('Runtime service management does not consistently use the required canonical systemctl path.');
 }
 foreach ([
@@ -586,11 +592,10 @@ foreach (["child_relative == 'piper/venv'", "metadata.st_uid != 0", "stat.S_IMOD
 }
 
 foreach (['dashboard-announcement-section.php', 'dedicated-sounds', 'mass-notify-api', 'visual-sip-notify-sender'] as $legacyLinkMarker) {
-	if (strpos($classSource, "'" . $legacyLinkMarker . "'") === false) {
+	if (strpos($protectedSource, "'" . $legacyLinkMarker . "'") === false) {
 		configuration_security_fail('Known legacy runtime-link migration is incomplete: ' . $legacyLinkMarker);
 	}
 }
-$protectedSource = (string)file_get_contents(dirname(__DIR__) . '/slsmassnotifyserver/bin/sls_mass_notify/sls_privileged_install.py');
 $cleanupPosition = strpos($protectedSource, 'self.files.cleanup_legacy_links()');
 $permissionPosition = strpos($protectedSource, 'self.files.secure_tree(DATA)');
 if ($cleanupPosition === false || $permissionPosition === false || $cleanupPosition > $permissionPosition) {

@@ -454,7 +454,7 @@ def live_recording_settled(batch, now, tick):
 
 
 def reserve_quota(directory, token, seconds):
-    from sls_speech_admission import Admission, SpeechAdmissionError, MAX_SLOTS
+    from sls_speech_admission import Admission, MAX_SLOTS
     from sls_storage_maintenance import generated_inventory, MAX_GENERATED_FILES
     admission = None
     try:

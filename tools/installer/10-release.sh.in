@@ -1,0 +1,420 @@
+fetch_release_asset() {
+  SLS_ASSET_URL="$1" SLS_ASSET_OUTPUT="$2" SLS_ASSET_LIMIT="$3" SLS_ASSET_TOKEN="$TOKEN" /usr/bin/timeout --signal=TERM --kill-after=5 905 /usr/bin/python3 -I - <<'PY'
+import os
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+url = os.environ['SLS_ASSET_URL']
+pattern = (r'https://github\.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/download/'
+           r'(?:(?:slsmassnotifyserver-|v)([0-9]+\.[0-9]+\.[0-9]+(?:-beta)?)/'
+           r'(?:slsmassnotifyserver-\1\.tgz|release-manifest\.json|release-manifest\.sig|sll-admin\.html)'
+           r'|V0\.1\.9-beta/(?:slsmassnotifyserver-0\.1\.9-beta\.tgz|release-manifest\.(?:json|sig))'
+           r'|release-0\.1\.9-beta/(?:slsmassnotifyserver-0\.1\.9-beta\.tgz|release-manifest\.(?:json|sig)))')
+if not re.fullmatch(pattern, url):
+    raise SystemExit('Use a signed HTTPS GitHub release URL, or an offline TGZ with an explicitly trusted SHA-256.')
+limit = int(os.environ['SLS_ASSET_LIMIT'])
+if not 1 <= limit <= 52 * 1024 * 1024:
+    raise SystemExit('Invalid release download limit.')
+token = os.environ.get('SLS_ASSET_TOKEN', '')
+if any(ord(character) < 32 or ord(character) == 127 for character in token):
+    raise SystemExit('Invalid GitHub token format.')
+
+class ReleaseRedirects(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        target = urllib.parse.urlsplit(new_url)
+        if (target.scheme != 'https' or target.username or target.password
+                or target.port not in (None, 443) or target.fragment
+                or target.hostname not in {'github.com', 'objects.githubusercontent.com',
+                                           'release-assets.githubusercontent.com'}):
+            raise ValueError('Release download redirected outside approved HTTPS asset hosts.')
+        redirected = super().redirect_request(request, response, code, message, headers, new_url)
+        # Authentication applies only to the original GitHub request. Signed
+        # asset redirects do not need it, including a later redirect back.
+        if redirected is not None:
+            redirected.remove_header('Authorization')
+        return redirected
+
+request = urllib.request.Request(url, headers={
+    'User-Agent': 'SLL-Mass-Notify-Installer', 'Accept': 'application/octet-stream',
+    'Accept-Encoding': 'identity',
+})
+if token:
+    request.add_unredirected_header('Authorization', 'Bearer ' + token)
+opener = urllib.request.build_opener(ReleaseRedirects())
+path = os.environ['SLS_ASSET_OUTPUT']
+deadline = time.monotonic() + 900
+try:
+    # The caller owns the private parent directory; never truncate or follow
+    # a pre-existing pathname, even inside that directory.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'wb') as output:
+        for attempt in range(5):
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Release download deadline exceeded.')
+                with opener.open(request, timeout=min(20, remaining)) as response:
+                    length = response.headers.get('Content-Length')
+                    if length is not None and (not length.isdigit() or int(length) > limit):
+                        raise ValueError('Release asset exceeds its download limit.')
+                    total = 0
+                    while True:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('Release download deadline exceeded.')
+                        chunk = response.read(min(65536, limit - total + 1))
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > limit:
+                            raise ValueError('Release asset exceeds its download limit.')
+                        output.write(chunk)
+                    if total == 0 or (length is not None and total != int(length)):
+                        raise ValueError('Release asset was empty or incomplete.')
+                output.flush()
+                os.fsync(output.fileno())
+                break
+            except (urllib.error.URLError, socket.timeout, TimeoutError):
+                if attempt == 4 or time.monotonic() >= deadline:
+                    raise
+                output.seek(0)
+                output.truncate()
+                time.sleep(min(2 ** attempt, max(0, deadline - time.monotonic())))
+except Exception:
+    # Do not include redirected URLs, signed query parameters, or headers in
+    # diagnostics. The caller removes the private directory on failure.
+    raise SystemExit('Release download failed validation, exceeded its size/time limit, or could not be completed.')
+PY
+}
+
+copy_private_release_asset() {
+  /usr/bin/python3 -I - "$1" "$2" "$3" <<'PYASSET'
+import os, stat, sys
+source, target, bound = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+except FileNotFoundError:
+    raise SystemExit(
+        'Local release asset is missing: ' + source + '. '
+        'Supply SLS_MASS_NOTIFY_TGZ_URL for a signed release download, or keep '
+        'the matching TGZ, release-manifest.json and release-manifest.sig together. '
+        'Local archives also require SLS_MASS_NOTIFY_SHA256.'
+    ) from None
+try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= bound:
+        raise RuntimeError('release asset must be a bounded, single-link regular file')
+    out = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(out, 'wb') as handle:
+        total = 0
+        while True:
+            block = os.read(fd, 65536)
+            if not block: break
+            total += len(block)
+            if total > bound: raise RuntimeError('release asset exceeds size limit')
+            handle.write(block)
+        handle.flush()
+        os.fsync(handle.fileno())
+    after = os.fstat(fd)
+    if total != info.st_size or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        raise RuntimeError('release asset changed during private copy')
+finally:
+    os.close(fd)
+PYASSET
+}
+
+download_tgz() {
+  local original_tgz="$TGZ"
+  if [ -n "$URL" ]; then
+    TGZ_REQUEST_BASENAME="${URL##*/}"
+  else
+    TGZ_REQUEST_BASENAME="$(basename -- "$original_tgz")"
+  fi
+  DOWNLOAD_DIR="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-mass-notify-download.XXXXXX")" || return 1
+  if [ -n "$URL" ]; then
+    TGZ="$DOWNLOAD_DIR/package.tgz"
+    fetch_release_asset "$URL" "$TGZ" 54525952 || return 1
+  else
+    TGZ="$DOWNLOAD_DIR/package.tgz"
+    copy_private_release_asset "$original_tgz" "$TGZ" 54525952 || return 1
+  fi
+
+  [ -f "$TGZ" ] && [ ! -L "$TGZ" ] && [ -s "$TGZ" ] || {
+    log "$TGZ is missing. Set SLS_MASS_NOTIFY_TGZ_URL or upload the TGZ to this path first."
+    return 1
+  }
+  chmod 0600 "$TGZ"
+}
+
+verify_tgz() {
+  local requested_basename="${TGZ_REQUEST_BASENAME:-$(basename -- "$TGZ")}"
+  actual_sha="$(sha256sum -- "$TGZ" | awk '{print $1}')"
+  if [ -n "$SHA256" ]; then
+    if [[ ! "$SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+      log 'SLS_MASS_NOTIFY_SHA256 must contain exactly 64 hexadecimal characters.'
+      return 1
+    fi
+    if [ "${SHA256,,}" != "$actual_sha" ]; then
+      log 'The release archive does not match the explicitly trusted SLS_MASS_NOTIFY_SHA256.'
+      return 1
+    fi
+  elif [ "$requested_basename" = "slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz" ] && [ "$actual_sha" != "$EXPECTED_TGZ_SHA256" ]; then
+    log "$TGZ does not match the current slsmassnotifyserver-${INSTALLER_RELEASE_VERSION} package."
+    log "Expected SHA256: $EXPECTED_TGZ_SHA256"
+    log "Actual SHA256:   $actual_sha"
+    log "Remove the stale local TGZ or install with SLS_MASS_NOTIFY_TGZ_URL so the current release is downloaded."
+    return 1
+  else
+    printf '%s  %s\n' "$actual_sha" "$TGZ"
+  fi
+  if [ -n "$URL" ]; then
+    verify_publisher_release || return 1
+  else
+    [ -n "$SHA256" ] || { log 'A local/offline TGZ requires an explicit trusted SLS_MASS_NOTIFY_SHA256.'; return 1; }
+    verify_publisher_release || return 1
+  fi
+  TGZ_PATH="$TGZ" MODULE_NAME="$MODULE" MODULE_VERSION="$INSTALLER_RELEASE_VERSION" python3 -I - <<'PY'
+import os
+import pathlib
+import tarfile
+import xml.etree.ElementTree as ET
+
+archive = os.environ["TGZ_PATH"]
+module = os.environ["MODULE_NAME"]
+total = 0
+seen_module_xml = False
+with tarfile.open(archive, "r:gz") as handle:
+    members = handle.getmembers()
+    if not members or len(members) > 5000:
+        raise SystemExit("TGZ has an invalid file count")
+    seen = set()
+    for member in members:
+        raw_name = member.name[:-1] if member.isdir() and member.name.endswith('/') else member.name
+        raw_parts = raw_name.split('/')
+        path = pathlib.PurePosixPath(raw_name)
+        if (path.is_absolute() or not raw_parts or any(part in ('', '.', '..') for part in raw_parts)
+                or not path.parts or path.parts[0] != module):
+            raise SystemExit(f"Unsafe or unexpected TGZ path: {member.name}")
+        identity = path.as_posix()
+        if (identity in seen or len(member.name) > 240
+                or any(not part or any(ord(character) < 32 or ord(character) == 127
+                                      for character in part) for part in path.parts)):
+            raise SystemExit(f"Duplicate or malformed TGZ path: {member.name}")
+        seen.add(identity)
+        if member.mode & 0o7022:
+            raise SystemExit(f"Unsafe TGZ metadata: {member.name}")
+        if not (member.isfile() or member.isdir()):
+            raise SystemExit(f"Unsupported TGZ member type: {member.name}")
+        if member.isfile():
+            if member.size < 0 or member.size > 50 * 1024 * 1024:
+                raise SystemExit(f"Unsafe TGZ member size: {member.name}")
+            total += member.size
+            if member.name == f"{module}/module.xml":
+                if member.size > 1024 * 1024:
+                    raise SystemExit("module.xml exceeds its 1 MiB limit")
+                seen_module_xml = True
+    if total > 50 * 1024 * 1024:
+        raise SystemExit("TGZ expands beyond the 50 MB module limit")
+    if not seen_module_xml:
+        raise SystemExit("TGZ does not contain the required module.xml")
+    module_xml = handle.extractfile(f"{module}/module.xml")
+    if module_xml is None:
+        raise SystemExit("Unable to read module.xml")
+    module_xml_body = module_xml.read(1024 * 1024 + 1)
+    if len(module_xml_body) > 1024 * 1024 or b'<!DOCTYPE' in module_xml_body.upper() or b'<!ENTITY' in module_xml_body.upper():
+        raise SystemExit("module.xml contains an unsupported declaration or exceeds its limit")
+    root = ET.fromstring(module_xml_body)
+    rawname = root.findall("rawname")
+    version = root.findall("version")
+    if len(rawname) != 1 or (rawname[0].text or "").strip() != module:
+        raise SystemExit("module.xml rawname does not match the requested module")
+    if len(version) != 1 or (version[0].text or "").strip() != os.environ["MODULE_VERSION"]:
+        raise SystemExit("module.xml does not contain the authenticated installer version")
+PY
+}
+
+verify_publisher_release() {
+  [ -n "$DOWNLOAD_DIR" ] && [ -d "$DOWNLOAD_DIR" ] || return 1
+  if [ -n "$URL" ]; then
+    fetch_release_asset "${URL%/*}/release-manifest.json" "$DOWNLOAD_DIR/release-manifest.json" 16384 || return 1
+    fetch_release_asset "${URL%/*}/release-manifest.sig" "$DOWNLOAD_DIR/release-manifest.sig" 64 || return 1
+  else
+    copy_private_release_asset "${SLS_MASS_NOTIFY_MANIFEST:-${OFFLINE_ASSET_DIR}/release-manifest.json}" "$DOWNLOAD_DIR/release-manifest.json" 16384 || return 1
+    copy_private_release_asset "${SLS_MASS_NOTIFY_MANIFEST_SIGNATURE:-${OFFLINE_ASSET_DIR}/release-manifest.sig}" "$DOWNLOAD_DIR/release-manifest.sig" 64 || return 1
+  fi
+  CANDIDATE_RELEASE_VERSION="$(SLS_EXPECTED_VERSION="$INSTALLER_RELEASE_VERSION" SLS_RELEASE_DIRECTORY="$DOWNLOAD_DIR" SLS_RELEASE_URL="$URL" SLS_RELEASE_TGZ="$TGZ" SLS_RELEASE_INSTALLER="$INSTALLER_SOURCE_PATH" /usr/bin/python3 -I - <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import types
+
+url = os.environ['SLS_RELEASE_URL']
+match = re.fullmatch(r'https://github\.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/download/((?:slsmassnotifyserver-|v|V)([0-9]+\.[0-9]+\.[0-9]+(?:-beta)?))/(slsmassnotifyserver-\2\.tgz)', url)
+if match and match.group(1).startswith('V') and match.group(1) != 'V0.1.9-beta':
+    match = None
+reserved_alias = url == 'https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/download/release-0.1.9-beta/slsmassnotifyserver-0.1.9-beta.tgz'
+if url and not (match or reserved_alias):
+    raise SystemExit('Use a signed GitHub release URL or a signed offline package.')
+release_tag, version, package = match.groups() if match else (('release-0.1.9-beta', '0.1.9-beta', 'slsmassnotifyserver-0.1.9-beta.tgz') if reserved_alias else ('v'+os.environ['SLS_EXPECTED_VERSION'], os.environ['SLS_EXPECTED_VERSION'], 'slsmassnotifyserver-'+os.environ['SLS_EXPECTED_VERSION']+'.tgz'))
+public_key = b'-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAFMDOgOaBGcaI8d+v0w/NX4RbwGlBsoktNc2V2F8UkUQ=\n-----END PUBLIC KEY-----\n'
+
+def unique(pairs):
+    value = {}
+    for name, item in pairs:
+        if name in value:
+            raise ValueError('Duplicate retained publisher field')
+        value[name] = item
+    return value
+
+def retained_helper_source(directory):
+    # Uninstall removes the runtime but preserves independently approved source.
+    # Authenticate the same protected reference/inventory/hash boundary used by
+    # the bootstrap; downloaded candidate code cannot authorize its own package.
+    def protected_read(path, maximum):
+        for item in (path, *path.parents):
+            metadata = item.lstat()
+            expected = stat.S_ISREG if item == path else stat.S_ISDIR
+            if (not expected(metadata.st_mode) or metadata.st_uid != 0
+                    or metadata.st_mode & 0o022 and not (item != path and metadata.st_mode & stat.S_ISVTX)):
+                raise ValueError('Retained publisher verifier is not root-protected')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > maximum:
+                raise ValueError('Retained publisher verifier evidence is not bounded regular source')
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                source = stream.read(maximum + 1)
+            after = os.fstat(fd)
+            current = path.lstat()
+            identity = lambda value: (value.st_dev, value.st_ino, value.st_uid, value.st_gid, value.st_mode,
+                                      value.st_size, value.st_mtime_ns, value.st_ctime_ns, value.st_nlink)
+            if len(source) != before.st_size or identity(before) != identity(after) or identity(after) != identity(current):
+                raise ValueError('Retained publisher verifier changed during authentication')
+            return source
+        finally:
+            os.close(fd)
+    if directory.lstat().st_mode & 0o077:
+        raise ValueError('Retained publisher directory must remain root-private')
+    reference = json.loads(protected_read(directory / 'slsmassnotifyserver.active.json', 1024), object_pairs_hook=unique)
+    if (not isinstance(reference, dict) or set(reference) != {'generation', 'sha256'}
+            or not isinstance(reference['sha256'], str) or not re.fullmatch(r'[a-f0-9]{64}', reference['sha256'])
+            or reference['generation'] != 'slsmassnotifyserver-' + reference['sha256']):
+        raise ValueError('Retained publisher reference is invalid')
+    generation = directory / reference['generation']
+    if generation.lstat().st_mode & 0o077:
+        raise ValueError('Retained publisher generation must remain root-private')
+    raw = protected_read(generation / 'inventory.json', 8388608)
+    if hashlib.sha256(raw).hexdigest() != reference['sha256']:
+        raise ValueError('Retained publisher inventory differs from its protected reference')
+    inventory = json.loads(raw, object_pairs_hook=unique)
+    if (not isinstance(inventory, dict) or type(inventory.get('schema')) is not int or inventory['schema'] != 1
+            or inventory.get('module') != 'slsmassnotifyserver'
+            or not isinstance(inventory.get('source'), dict)
+            or inventory['source'].get('kind') != 'publisher-ed25519'
+            or not re.fullmatch(r'[a-f0-9]{64}', str(inventory['source'].get('archive_sha256', '')))
+            or not isinstance(inventory.get('files'), dict)):
+        raise ValueError('Retained publisher inventory has no independent SLL authority')
+    relative = 'bin/sls_mass_notify/sls_release_trust.py'
+    entry = inventory['files'].get(relative)
+    if (not isinstance(entry, dict) or set(entry) != {'sha256', 'target'}
+            or entry['target'] != 'admin/modules/slsmassnotifyserver/' + relative
+            or not isinstance(entry['sha256'], str) or not re.fullmatch(r'[a-f0-9]{64}', entry['sha256'])):
+        raise ValueError('Retained publisher verifier is absent from the protected inventory')
+    helper = generation / 'module' / relative
+    source = protected_read(helper, 262144)
+    if hashlib.sha256(source).hexdigest() != entry['sha256']:
+        raise ValueError('Retained publisher verifier differs from its approved source')
+    return helper, source
+
+try:
+    with tempfile.TemporaryDirectory(prefix='sls-release-verification-') as directory:
+        root = Path(directory)
+        for name, limit in [('release-manifest.json', 16384), ('release-manifest.sig', 64)]:
+            body = (Path(os.environ['SLS_RELEASE_DIRECTORY']) / name).read_bytes()
+            if len(body) > limit or (name.endswith('.sig') and len(body) != 64):
+                raise ValueError('Invalid manifest/signature size')
+            (root / name).write_bytes(body)
+        trusted_helper = Path('/usr/local/bin/sls_mass_notify/sls_release_trust.py')
+        trust_state = Path('/var/lib/sls-mass-notify-trust')
+        if trusted_helper.exists() or trusted_helper.is_symlink():
+            for path in (trusted_helper, *trusted_helper.parents):
+                metadata = path.lstat()
+                expected = stat.S_ISREG if path == trusted_helper else stat.S_ISDIR
+                if not expected(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+                    raise ValueError('Installed publisher verifier is not protected by root')
+            sys.dont_write_bytecode = True
+            fd = os.open(trusted_helper, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_mode & 0o022 or before.st_nlink != 1 or before.st_size > 256 * 1024:
+                    raise ValueError('Installed publisher verifier is not a bounded protected source')
+                source = bytearray()
+                while len(source) <= 256 * 1024:
+                    block = os.read(fd, 65536)
+                    if not block: break
+                    source.extend(block)
+                after = os.fstat(fd)
+                if len(source) != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    raise ValueError('Installed publisher verifier changed during inspection')
+            finally: os.close(fd)
+            trust = types.ModuleType('installed_publisher_trust'); trust.__file__ = str(trusted_helper)
+            exec(compile(source, str(trusted_helper), 'exec'), trust.__dict__)
+            manifest = trust.authenticate_manifest((root / 'release-manifest.json').read_bytes(),
+                (root / 'release-manifest.sig').read_bytes(), anchor=public_key)
+        elif (trust_state / 'slsmassnotifyserver.active.json').exists() or (trust_state / 'slsmassnotifyserver.active.json').is_symlink():
+            trusted_helper, source = retained_helper_source(trust_state)
+            sys.dont_write_bytecode = True
+            trust = types.ModuleType('retained_publisher_trust'); trust.__file__ = str(trusted_helper)
+            exec(compile(source, str(trusted_helper), 'exec'), trust.__dict__)
+            manifest = trust.authenticate_manifest((root / 'release-manifest.json').read_bytes(),
+                (root / 'release-manifest.sig').read_bytes(), anchor=public_key, directory=trust_state)
+        else:
+            if any((trust_state / name).exists() or (trust_state / name).is_symlink()
+                   for name in ('publisher-trust.json', 'release-trust.initialized')):
+                raise ValueError('Established publisher trust requires its protected verifier; restore it before updating')
+            (root / 'publisher.pub').write_bytes(public_key)
+            subprocess.run(['/usr/bin/openssl', 'pkeyutl', '-verify', '-rawin', '-pubin', '-inkey', str(root / 'publisher.pub'),
+                            '-in', str(root / 'release-manifest.json'), '-sigfile', str(root / 'release-manifest.sig')],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            manifest = json.loads((root / 'release-manifest.json').read_bytes())
+            signing = manifest.get('signing') if isinstance(manifest, dict) else None
+            if signing is not None:
+                # The bootstrap accepts only the pinned key, including for the
+                # new metadata format. A downloaded policy cannot add authority.
+                anchor_der = subprocess.run(['/usr/bin/openssl','pkey','-pubin','-outform','DER'],
+                    input=public_key, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout
+                now = int(time.time())
+                if not isinstance(signing, dict) or set(signing) != {'key_id','issued_at','expires_at'} \
+                        or signing['key_id'] != hashlib.sha256(anchor_der).hexdigest() \
+                        or type(signing['issued_at']) is not int or type(signing['expires_at']) is not int \
+                        or signing['issued_at'] < 0 or signing['issued_at'] > now + 300 \
+                        or not signing['issued_at'] < signing['expires_at'] <= signing['issued_at'] + 2 * 366 * 86400 \
+                        or now >= signing['expires_at']:
+                    raise ValueError('Signed release metadata is expired or invalid')
+        if not isinstance(manifest, dict) or manifest.get('schema') != 1 or manifest.get('version') != version \
+                or manifest.get('tag') not in ((release_tag,) if url else (('v' + version, 'slsmassnotifyserver-' + version) + (('V0.1.9-beta','release-0.1.9-beta') if version == '0.1.9-beta' else ()))) or manifest.get('package') != package:
+            raise ValueError('Signed release identity mismatch')
+        for field, path in [('package_sha256', os.environ['SLS_RELEASE_TGZ']), ('installer_sha256', os.environ['SLS_RELEASE_INSTALLER'])]:
+            with open(path, 'rb') as handle:
+                actual = hashlib.file_digest(handle, 'sha256').hexdigest()
+            if manifest.get(field) != actual:
+                raise ValueError('Signed release artifact mismatch: ' + field)
+except Exception as error:
+    raise SystemExit('Publisher verification failed before activation: ' + str(error))
+print(manifest['version'])
+PY
+)" || return 1
+  [[ "$CANDIDATE_RELEASE_VERSION" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){2}(-beta)?$ ]] || return 1
+  log 'Publisher signature and installer/package hashes verified.'
+}

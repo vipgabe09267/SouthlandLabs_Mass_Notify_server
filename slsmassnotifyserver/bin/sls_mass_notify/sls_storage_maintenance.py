@@ -122,6 +122,20 @@ def reference_names(value):
                     names.add(match.group())
     return names
 
+def pending_job_ids(directory_fd):
+    """Keep indexed work even if the compatibility marker needs repair."""
+    try:
+        value = runtime_json(read_at(directory_fd, 'pending-index.json', 2 * 1024 * 1024))
+    except FileNotFoundError:
+        return set()
+    if (not isinstance(value, dict) or type(value.get('schema')) is not int or value['schema'] != 1
+            or not isinstance(value.get('ids'), list)
+            or any(not isinstance(key, str) or not re.fullmatch(r'job_[a-f0-9]{32}', key) for key in value['ids'])
+            or len(value['ids']) != len(set(value['ids']))):
+        raise RuntimeError('Invalid announcement queue index; cleanup deferred')
+    return set(value['ids'])
+
+
 def media_references(directory, spool, now):
     """Protect current/pending settings, queued work and retained desktop records.
 
@@ -175,6 +189,8 @@ def media_references(directory, spool, now):
         except FileNotFoundError:
             continue
         try:
+            if subdirectory.name == 'announcement-jobs':
+                indexed = pending_job_ids(descriptor)
             if subdirectory.name == 'sipnotify':
                 try:
                     raw = read_at(descriptor, 'sipnotify_events.jsonl', min(16 * 1024 * 1024, remaining))
@@ -206,7 +222,7 @@ def media_references(directory, spool, now):
                             pending = True
                         except FileNotFoundError:
                             pending = False
-                        if metadata.st_mtime < now - 900 and not pending:
+                        if metadata.st_mtime < now - 900 and not pending and entry.name[:-5] not in indexed:
                             continue
                         relevant += 1
                         if relevant > MAX_SCAN:
@@ -374,6 +390,7 @@ def prune_announcement_jobs(directory, now=None):
     retired_locks = 0
     reclaim_locks = lock_reclamation_ready(now)
     try:
+        indexed = pending_job_ids(descriptor)
         # Examine records before orphan locks. A large historical lock backlog
         # must not consume the record scan or deletion budget and starve jobs.
         for orphan in (False, True) if reclaim_locks else (False,):
@@ -399,6 +416,8 @@ def prune_announcement_jobs(directory, now=None):
                             print('Announcement history records reached their scan limit; additional jobs were preserved.')
                             break
                         job_name = entry.name[:-5] if orphan else entry.name
+                        if job_name[:-5] in indexed:
+                            continue
                         lock_name = job_name + '.lock'
                         # Never create missing locks during retention. Current
                         # writers recheck inode identity after acquiring a lock.

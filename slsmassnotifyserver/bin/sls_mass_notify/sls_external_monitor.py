@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 import ssl
 import stat
-import sys
 import time
 from urllib.parse import urlsplit
 

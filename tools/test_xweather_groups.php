@@ -146,7 +146,7 @@ if (strpos($view, 'name="xweather[recipients][]"') !== false || strpos($view, '-
 	xweather_group_fail('Legacy global Lightning recipient routing remains in the group UI.');
 }
 
-foreach (['settings.php', 'setup.php', 'help.php'] as $weatherViewName) {
+foreach (['settings.php', 'setup_weather.php', 'help.php'] as $weatherViewName) {
 	$weatherView = (string)file_get_contents(dirname(__DIR__) . '/slsmassnotifyserver/views/' . $weatherViewName);
 	if (strpos($weatherView, 'https://www.weather.gov/pimar/PubZone') === false
 		|| strpos($weatherView, 'TXZ163') === false

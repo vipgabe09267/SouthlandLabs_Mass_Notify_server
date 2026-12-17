@@ -31,6 +31,9 @@ with tempfile.TemporaryDirectory() as directory:
     recent, recent_lock = job(4,age=20)
     pending, pending_lock = job(5)
     (directory/('pending_'+pending.stem+'.mark')).touch()
+
+    indexed, indexed_lock = job(8)
+    (directory/'pending-index.json').write_text(json.dumps({'schema': 1, 'ids': [indexed.stem]}))
     orphan, orphan_lock = job(6); orphan.unlink()
     unsafe, unsafe_lock = job(7); unsafe.unlink()
     link = directory/'unrelated'; os.link(unsafe_lock, link)
@@ -38,7 +41,7 @@ with tempfile.TemporaryDirectory() as directory:
         fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
         assert storage.prune_announcement_jobs(directory,now)==1
         assert not completed.exists() and not completed_lock.exists() and not orphan_lock.exists()
-        assert all(p.exists() for p in (held_job,held_lock,running,running_lock,recent,recent_lock,pending,pending_lock,unsafe_lock,link))
+        assert all(p.exists() for p in (held_job,held_lock,running,running_lock,recent,recent_lock,pending,pending_lock,indexed,indexed_lock,unsafe_lock,link))
     with mock.patch.object(storage,'lock_reclamation_ready',return_value=False):
         assert storage.prune_announcement_jobs(directory,now)==1
         assert not held_job.exists() and held_lock.exists()

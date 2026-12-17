@@ -8,6 +8,8 @@
 #sls-labs-danger p,#sls-labs-danger label{line-height:1.8;overflow-wrap:anywhere}
 #sls-labs-danger label{display:block;font-weight:600}
 #sls-labs-danger input{accent-color:#dc2626}
+#sls-labs-danger :is(input,button):focus-visible{outline:3px solid currentColor;outline-offset:4px}
+@media(prefers-reduced-motion:reduce){#sls-labs-danger,#sls-labs-danger *{transition:none;animation:none}}
 #sls-labs-danger [hidden]{display:none!important}
 @media(max-width:650px){#sls-labs-danger .sls-ent-dialog-body,#sls-labs-danger header,#sls-labs-danger footer{padding:16px}}
 @media(prefers-color-scheme:dark){#sls-labs-danger{--danger-bg:var(--sls-surface,#182334);--danger-text:var(--sls-text,#e0e7ef);--danger-line:var(--sls-border,#35475d)}}

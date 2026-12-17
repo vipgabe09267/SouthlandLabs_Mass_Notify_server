@@ -489,7 +489,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         self.assertEqual(page.locator('#sls-cluster-config').count(),0,'Unacknowledged settings were included in the response')
         page.locator('#sls-labs-danger[open]').wait_for()
         self.assertEqual(page.locator('[data-danger-review]').count(), 0)
-        self.assertIn('DANGER! DO NOT USE ON PRODUCTION READY SERVERS!', page.locator('#sls-labs-danger-title').inner_text())
+        self.assertIn('Keep Enterprise Labs off production systems', page.locator('#sls-labs-danger-title').inner_text())
         self.assertTrue(page.locator('#sls-labs-danger-agree').is_disabled())
         page.locator('#sls-labs-danger-cancel').click()
         page.wait_for_url('**/config.php?display=index')
@@ -729,7 +729,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             self.assertEqual(dialog.locator('[data-labs-feature]').count(),22)
             self.assertTrue(dialog.locator('[data-labs-feature="floorplans"]').is_disabled())
             self.assertTrue(dialog.locator('#sls-labs-feature-save').is_disabled())
-            self.assertIn('DANGER! DO NOT USE ON PRODUCTION READY SERVERS!',dialog.locator('footer').inner_text())
+            self.assertIn('Keep Enterprise Labs off production systems',dialog.locator('footer').inner_text())
             dialog.locator('#sls-labs-master').check()
             self.assertTrue(dialog.locator('[data-labs-feature="floorplans"]').is_enabled())
             if os.environ.get('SLS_REVIEW_SCREENSHOTS')=='1':
@@ -1165,7 +1165,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         for width in [MOBILE_WIDTH,1440]:
             page.set_viewport_size({'width':width,'height':1000})
             self.assertLessEqual(page.evaluate('document.documentElement.scrollWidth'),width)
-        self.assertEqual(page.locator('#sls-labs-danger em').inner_text(),'This is a one time nag!')
+        self.assertEqual(page.locator('#sls-labs-danger em').inner_text(),'Accepting this warning leaves your feature settings unchanged.')
         self.assertEqual(self.errors,[])
         print('Operator SSO: actual administrator page, revisioned save, disabled provider persistence, blank saved secret, warning copy and responsive layout passed.',flush=True)
 
@@ -1185,7 +1185,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             page.evaluate('void window.SlsLabsSafety.acknowledge().then(result => { window.normalWarningResult=result; });')
             page.locator('#sls-labs-danger[open]').wait_for()
             self.assertTrue(page.locator('#sls-labs-danger-agree').is_disabled())
-            self.assertEqual(page.locator('#sls-labs-danger em').inner_text(),'This is a one time nag!')
+            self.assertEqual(page.locator('#sls-labs-danger em').inner_text(),'Accepting this warning leaves your feature settings unchanged.')
             page.wait_for_function('!document.getElementById("sls-labs-danger-agree").disabled')
             page.locator('#sls-labs-danger-agree').check()
             page.locator('#sls-labs-danger-accept').click()
