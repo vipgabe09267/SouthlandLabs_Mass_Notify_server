@@ -58,6 +58,7 @@ final class ControlContract
             $availableResources[] = $resource;
         }
         return ['api_version' => 1, 'notification_payload_schema' => 1, 'desktop_sse_protocol' => 2,
+            'desktop_audio_schema' => 1, 'desktop_live_paging_protocol' => 1,
             'resources' => $availableResources, 'actions' => $available,
             'credential' => ['id' => (string)($principal['id'] ?? ''), 'scopes' => array_values($principal['scopes'] ?? []), 'unrestricted_audience' => $unrestricted],
             'limits' => ['announcement_idempotency_retention_seconds'=>2592000,'event_page_records' => 100, 'event_page_scan_bytes' => 524288, 'incident_page_records' => 200,
@@ -65,6 +66,7 @@ final class ControlContract
                 'sms_recipients' => 50, 'email_recipients' => 50],
             'paths' => ['control' => '/api/sls-mass-notify/', 'desktop' => '/api/sipnotify/desktop',
                 'desktop_acknowledgement' => '/api/sipnotify/desktop/ack', 'desktop_stream' => '/api/sipnotify/desktop/stream',
+                'desktop_page' => '/api/sipnotify/desktop/page',
                 'desktop_media'=>'/api/sipnotify/desktop/media', 'desktop_incident'=>'/api/sipnotify/desktop/incident', 'desktop_human_response'=>'/api/sipnotify/desktop/incident/respond',
                 'signed_trigger' => '/api/sls-mass-notify/trigger.php', 'sms_callback' => '/api/sls-mass-notify/sms-callback.php']];
     }
@@ -82,7 +84,7 @@ final class ControlContract
         }
         $result=array_intersect_key($report,array_flip(['schema','generated_at','minimum_version']));$result['clients']=[];
         $fields=array_flip(['name','client_id','username','enabled','last_seen_at','last_seen_ip','connected','last_acknowledged_event',
-            'last_acknowledged_at','state','connection','client_version','compatibility','upgrade_required','client_reported_at','payload_schema','sse_protocol']);
+            'last_acknowledged_at','state','connection','client_version','compatibility','upgrade_required','client_reported_at','payload_schema','sse_protocol','live_paging_ready']);
         foreach(array_slice($report['clients']??[],0,1000) as $row){
             if(is_array($row)&&($unrestricted||isset($permitted[$row['client_id']??'']))){$result['clients'][]=array_intersect_key($row,$fields);}
         }

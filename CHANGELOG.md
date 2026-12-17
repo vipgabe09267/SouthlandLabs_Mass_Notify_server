@@ -10,6 +10,12 @@
 - Large announcement histories no longer block an upgrade just because 12,500 completed jobs also have 12,500 lock files.
 - Incident history can use the operational backup budget. File locks no longer count as retained records. Importing a new System Recording now checks the backup limits first.
 
+### Desktop delivery
+
+- Raised the supported app minimum to 1.0.16-beta. Existing clients keep receiving alerts and report their version in the fleet view.
+- Added a per-announcement audio request for the upcoming 1.0.17-beta app. The sender chooses a local chime, speech, both or neither. Desktop-only messages and drills work without a phone recording or PBX voice model.
+- Added opt-in desktop listeners to independent dial-in paging groups. A group can page phones, desktops or both. The PBX keeps the live audio out of notification history and backups.
+
 ### Messages and administration
 
 - Queue lookups no longer scan the entire announcement history on every send. Interrupted writes leave a recoverable record, and a missing queue marker no longer lets an upgrade or cleanup overlook indexed work.

@@ -2660,7 +2660,7 @@ def normalize_incident_context(value):
     return dict(value)
 
 
-def announcement_api_record(alert_id, message, xml_payload, extensions, desktop_targets=None, desktop_all=False, phone_formats=None, title="Announcement", background_color="#1f2937", image=False, timeout_seconds=0, is_test=False, desktop_image_url=None, incident=None):
+def announcement_api_record(alert_id, message, xml_payload, extensions, desktop_targets=None, desktop_all=False, phone_formats=None, title="Announcement", background_color="#1f2937", image=False, timeout_seconds=0, is_test=False, desktop_image_url=None, incident=None, desktop_audio_mode=None):
     if (not isinstance(alert_id, str) or not 1 <= len(alert_id) <= 2048
             or not isinstance(message, str) or not isinstance(xml_payload, str)):
         raise ValueError('Announcement publication identity and content must be bounded text')
@@ -2719,6 +2719,23 @@ def announcement_api_record(alert_id, message, xml_payload, extensions, desktop_
         "desktop_recipients": sorted(set(desktop_targets or [])),
         "phone_formats": phone_formats or {},
     }
+    # The desktop app owns its cue and synthesizer. Never send PBX filenames,
+    # voice paths or the phone's appended sender credit to a speech engine.
+    # Other producers (e.g. lightning) keep their existing alert preferences.
+    if desktop_audio_mode is not None:
+        if desktop_audio_mode not in ('none', 'tones', 'tts', 'tones_tts'):
+            raise ValueError('Invalid desktop announcement audio mode')
+        tone = desktop_audio_mode in ('tones', 'tones_tts')
+        tts = desktop_audio_mode in ('tts', 'tones_tts')
+        speech = message
+        sender = os.environ.get("SLS_ANNOUNCEMENT_SENDER", "")
+        if sender:
+            speech = message.removesuffix("\nSent by: " + sender)
+        record['desktop_audio'] = {
+            'schema': 1, 'mode': desktop_audio_mode, 'tone': tone, 'tts': tts,
+            'speech_text': speech if tts else '',
+        }
+        record['beep'] = 'yes' if tone else 'no'
     if incident is not None:
         record['incident'] = incident
     return record
@@ -3073,7 +3090,7 @@ def push_alert(
         raise_unavailable_notify_targets(missing_extensions)
 
 
-def push_announcement(config, message, targets, print_results=True, api_publish=True, api_only=False, image=False, title="Announcement", background_color="#1f2937", background_image="", desktop_targets=None, desktop_all=False, timeout_seconds=0, is_test=False, incident=None, latest_start=None, visual_owner='', clear_visual_owner='', contact_targets=None, continuation_extensions=(), submission_guard=None, operation_deadline=None):
+def push_announcement(config, message, targets, print_results=True, api_publish=True, api_only=False, image=False, title="Announcement", background_color="#1f2937", background_image="", desktop_targets=None, desktop_all=False, timeout_seconds=0, is_test=False, incident=None, latest_start=None, visual_owner='', clear_visual_owner='', contact_targets=None, continuation_extensions=(), submission_guard=None, operation_deadline=None, desktop_audio_mode=None):
     if operation_deadline is not None and (contact_targets is None or isinstance(operation_deadline,bool)
             or not isinstance(operation_deadline,(int,float)) or not math.isfinite(operation_deadline) or operation_deadline <= 0):
         raise ValueError('Connected live-page operation deadline is invalid')
@@ -3136,7 +3153,7 @@ def push_announcement(config, message, targets, print_results=True, api_publish=
     if api_only:
         if not desktop_targets and not desktop_all:
             raise RuntimeError("API-only announcement publication requires at least one desktop target")
-        append_sipnotify_event(config, announcement_api_record(alert_id, message, xml_payload, [], desktop_targets, desktop_all, title=title, background_color=background_color, image=image, timeout_seconds=timeout_seconds, is_test=is_test, desktop_image_url=desktop_image_url, incident=incident),
+        append_sipnotify_event(config, announcement_api_record(alert_id, message, xml_payload, [], desktop_targets, desktop_all, title=title, background_color=background_color, image=image, timeout_seconds=timeout_seconds, is_test=is_test, desktop_image_url=desktop_image_url, incident=incident, desktop_audio_mode=desktop_audio_mode),
                               **({'submission_guard': submission_guard} if submission_guard is not None else {}))
         if print_results:
             print("SLS_DESKTOP_PUBLICATION " + json.dumps({"event_id": alert_id}, separators=(",", ":")), flush=True)
@@ -3145,7 +3162,7 @@ def push_announcement(config, message, targets, print_results=True, api_publish=
     if desktop_pre_published:
         append_sipnotify_event(
             config,
-            announcement_api_record(alert_id, message, xml_payload, sorted(targets or []), desktop_targets, desktop_all, title=title, background_color=background_color, image=image, timeout_seconds=timeout_seconds, is_test=is_test, desktop_image_url=desktop_image_url, incident=incident),
+            announcement_api_record(alert_id, message, xml_payload, sorted(targets or []), desktop_targets, desktop_all, title=title, background_color=background_color, image=image, timeout_seconds=timeout_seconds, is_test=is_test, desktop_image_url=desktop_image_url, incident=incident, desktop_audio_mode=desktop_audio_mode),
         )
     with AmiClient(
         config["ami"].get("host", "127.0.0.1"),
@@ -3196,7 +3213,7 @@ def push_announcement(config, message, targets, print_results=True, api_publish=
             operation_deadline=operation_deadline,
         )
         if api_publish and not desktop_pre_published:
-            append_sipnotify_event(config, announcement_api_record(alert_id, message, xml_payload, extensions, desktop_targets, desktop_all, phone_formats, title=title, background_color=background_color, image=image, timeout_seconds=timeout_seconds, is_test=is_test, desktop_image_url=desktop_image_url, incident=incident))
+            append_sipnotify_event(config, announcement_api_record(alert_id, message, xml_payload, extensions, desktop_targets, desktop_all, phone_formats, title=title, background_color=background_color, image=image, timeout_seconds=timeout_seconds, is_test=is_test, desktop_image_url=desktop_image_url, incident=incident, desktop_audio_mode=desktop_audio_mode))
         raise_unavailable_notify_targets(missing_extensions)
         return extensions
 
@@ -3340,6 +3357,8 @@ def main():
     parser.add_argument("--announcement", default="", help="Send this text-only SIP NOTIFY announcement and exit")
     parser.add_argument("--incident-json", default="", help="Typed internal incident context for desktop announcement publication")
     parser.add_argument("--announcement-image", action="store_true", help="Render announcement as an image screen for image-capable phone formats")
+    parser.add_argument('--desktop-audio-mode', choices=('none', 'tones', 'tts', 'tones_tts'),
+                        help='Request the desktop app’s local cue and/or speech for this announcement')
     parser.add_argument("--announcement-title", default="Announcement", help="Announcement image title")
     parser.add_argument("--announcement-bg-color", default="#1f2937", help="Announcement image background color")
     parser.add_argument("--announcement-bg-image", default="", help="Announcement image background file")
@@ -3365,6 +3384,8 @@ def main():
     ))
     if selected_actions > 1:
         parser.error('Select exactly one notification or diagnostic action')
+    if args.desktop_audio_mode is not None and not (args.announcement and args.api_only):
+        parser.error('Desktop audio requires a desktop announcement')
     if args.api_only and args.no_api:
         parser.error('--api-only cannot be combined with --no-api')
     if args.latest_start is not None and (not args.announcement or not args.api_only):
@@ -3461,6 +3482,7 @@ def main():
                 timeout_seconds=normalize_announcement_timeout_seconds(args.announcement_timeout_seconds),
                 is_test=args.is_test,
                 incident=incident,
+                desktop_audio_mode=args.desktop_audio_mode,
                 latest_start=args.latest_start,
                 visual_owner=args.visual_owner, clear_visual_owner=args.clear_visual_owner,
                 submission_guard=source_guard,

@@ -230,6 +230,7 @@ $template=\SLS\MassNotify\IncidentConfig::template(['id'=>'tpl_'.str_repeat('d',
  ['locale'=>'fr','label'=>'French','title'=>'Message de test','message'=>'Message initial de test','review_note'=>'Fixture only','reviewed'=>true]]]);
 $preferences=[];$choices=['desktop_clients'=>[]];for($n=0;$n<160;$n++){
  $preferences[]=['channel'=>'desktop_clients','recipient_id'=>'desktop'.$n,'locale'=>$n%2 ? 'fr' : 'es'];$choices['desktop_clients'][]=['id'=>'desktop'.$n,'name'=>'Desktop '.$n];}
+$choices['extensions']=[['id'=>'1000','name'=>'Desk phone']];
 $choices['browser_recipient_ids']=[['id'=>'sub_'.str_repeat('a',24),'name'=>'Private browser fixture']];
 $choices['connector_ids']=[['id'=>'conn_'.str_repeat('b',24),'name'=>'Private connector fixture']];
 $service=new \SLS\MassNotify\IncidentService(new \SLS\MassNotify\IncidentStore(__DIR__.'/browser-incidents'),fn()=>$template,fn($d)=>$d,
@@ -773,10 +774,10 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
     def test_desktop_policy_in_settings_and_help(self):
         page = self.context.new_page()
         try:
-            for saved, expected in [('inherited', '1.0.15-beta'), ('higher', '1.2.3')]:
+            for saved, expected in [('inherited', '1.0.16-beta'), ('higher', '1.2.3')]:
                 page.goto(self.browser_url + '/diagnostics.php?settings=1&minimum=' + saved + '#settings-desktops')
                 field = page.get_by_label('Minimum desktop app version')
-                self.assertEqual(field.get_attribute('placeholder'), '1.0.15-beta')
+                self.assertEqual(field.get_attribute('placeholder'), '1.0.16-beta')
                 self.assertEqual(field.input_value(), expected)
                 page.goto(self.browser_url + '/diagnostics.php?minimum=' + saved)
                 self.assertTrue(page.get_by_text('The minimum desktop app version for this PBX is ' + expected + '.', exact=False).is_visible())
@@ -1419,7 +1420,7 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             page.goto(self.browser_url+'/config.php?display=slsmassnotifyserver_incidents&templates=1')
             page.locator('[data-edit-template]').first.click()
             dialog = page.locator('#sls-inc-modal')
-            mode = dialog.get_by_label('Phone audio', exact=True).first
+            mode = dialog.get_by_label('Phone and desktop audio', exact=True).first
             opening = dialog.get_by_label('Opening tone', exact=True).first
             closing = dialog.get_by_label('Closing tone', exact=True).first
             self.assertEqual((mode.input_value(),opening.input_value(),closing.input_value()),
@@ -1435,10 +1436,14 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
             mode.select_option('none')
             self.assertEqual((opening.input_value(),closing.input_value()), ('',''))
             mode.select_option('tones')
+            self.assertTrue(mode.evaluate('el => el.checkValidity()'), 'Desktop cue requires no PBX recording')
+            phones = dialog.locator('select[aria-label="Phone extensions"]').first
+            phones.select_option('1000')
             self.assertFalse(mode.evaluate('el => el.checkValidity()'))
             closing.select_option('Fixture_Tone')
             self.assertTrue(mode.evaluate('el => el.checkValidity()'))
             self.assertEqual(mode.input_value(), 'tones')
+            phones.select_option([])
             mode.select_option('tts')
             self.assertTrue(mode.evaluate('el => el.checkValidity()'))
             opening.select_option('Fixture_Tone')
@@ -1707,6 +1712,13 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
         page.route('**/config.php?display=slsmassnotifyserver',response)
         try:
             page.goto(self.browser_url+'/widget.php')
+            audio=page.locator('#dashboard_announcement_audio_mode')
+            for mode,cue in [('none','silently'),('tones','without speech'),('tts','without a tone'),('tones_tts','then read')]:
+                audio.select_option(mode)
+                self.assertIn(cue,page.locator('#sls-desktop-sound').inner_text())
+                help_text=page.locator('#sls-desktop-audio-help').inner_text()
+                self.assertIn('1.0.17-beta',help_text)
+                self.assertIn('Older apps may still read the message',help_text)
             page.locator('details.sls-destination-panel').first.locator('summary').click()
             phone=page.locator('input[name="announcement_extensions[]"]');phone.check()
             page.locator('#dashboard_announcement_body').fill('Private review <script>window.reviewInjected=true</script>')

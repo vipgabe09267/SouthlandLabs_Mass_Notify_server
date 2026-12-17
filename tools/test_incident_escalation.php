@@ -105,12 +105,16 @@ $oldState = $store->read($old['id']); $oldRequest = substr(hash('sha256', $old['
 ladder_check(count($sent) === $before + 1 && isset($oldState['operations'][$oldRequest]), 'Legacy request identity or audience changed.');
 $store->transaction($old['id'], static function ($r) { foreach ($r['operations'] as &$op) { if ($op['kind'] === 'escalation') unset($op['escalation_step'], $op['escalation_name']); } unset($op); return $r; });
 $before = count($sent); $service->process(); ladder_check(count($sent) === $before, 'Legacy completed escalation repeated.');
-// The model-language guard must inspect later steps, not only the compatibility copy.
+// Desktop speech is local. A later phone step still needs a compatible PBX voice.
 $template = IncidentConfig::template($base + ['escalation' => ['enabled' => true, 'steps' => $steps], 'language_variants' => [
     ['locale' => 'es', 'label' => 'Spanish fixture', 'title' => 'Aviso', 'message' => 'Texto de prueba', 'review_note' => 'Fixture only', 'reviewed' => true]]]);
 $template['escalation']['steps'][2]['delivery']['audio_mode'] = 'tts';
 ladder_check(IncidentConfig::render($template, [], 'es')['message'] === 'Texto de prueba', 'A supported language lost its reviewed wording.');
 $template['language_variants'][0]['locale'] = 'ja';
+$template['language_variants'][0]['message'] = 'テスト通知です。';
+ladder_check(IncidentConfig::render($template, [], 'ja')['message'] === 'テスト通知です。',
+    'A desktop-only escalation depended on the PBX voice catalogue.');
+$template['escalation']['steps'][2]['delivery']['extensions'] = ['1001'];
 ladder_reject(static fn() => IncidentConfig::render($template, [], 'ja'), 'Unsupported voice guard missed a later escalation step.');
 // Quorum uses only explicit human responses. Branches remain independent, and
 // a later assistance request can activate a previously skipped earlier rule.

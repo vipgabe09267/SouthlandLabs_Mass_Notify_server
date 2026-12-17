@@ -8,6 +8,105 @@
       "pattern": "(?:Z|[+-][0-9]{2}:[0-9]{2})$",
       "type": "string"
     },
+    "desktop_audio": {
+      "description": "Per-announcement local cue and speech request for desktop app 1.0.17-beta and later. Missing on older payloads. Never override local mute.",
+      "oneOf": [
+        {
+          "properties": {
+            "mode": {
+              "const": "none"
+            },
+            "speech_text": {
+              "const": ""
+            },
+            "tone": {
+              "const": false
+            },
+            "tts": {
+              "const": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "tones"
+            },
+            "speech_text": {
+              "const": ""
+            },
+            "tone": {
+              "const": true
+            },
+            "tts": {
+              "const": false
+            }
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "tts"
+            },
+            "speech_text": {
+              "minLength": 1
+            },
+            "tone": {
+              "const": false
+            },
+            "tts": {
+              "const": true
+            }
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "tones_tts"
+            },
+            "speech_text": {
+              "minLength": 1
+            },
+            "tone": {
+              "const": true
+            },
+            "tts": {
+              "const": true
+            }
+          }
+        }
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "none",
+            "tones",
+            "tts",
+            "tones_tts"
+          ]
+        },
+        "schema": {
+          "const": 1
+        },
+        "speech_text": {
+          "type": "string"
+        },
+        "tone": {
+          "type": "boolean"
+        },
+        "tts": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema",
+        "mode",
+        "tone",
+        "tts",
+        "speech_text"
+      ],
+      "type": "object"
+    },
     "display_expires_at": {
       "anyOf": [
         {

@@ -4,7 +4,7 @@ namespace FreePBX\modules;
 /** Read-only local Apache probes. Never resolve a public address or follow redirects. */
 final class SlsLocalWebProbe
 {
-	private const CURRENT_DESKTOP_INDEX_SHA256 = '0a05d9849532131312df40ac5cfb42ca7669b79e04a64303915acfa068b1a750';
+	private const CURRENT_DESKTOP_INDEX_SHA256 = 'f2bcca3496a38aa1ebdae197e51d57d8e2eae433c3664200f1c8789da4baf5d2';
 	private const CURRENT_CONTROL_INDEX_SHA256 = 'cbc49d0bdd4c2b7b809482b045271e4daeee1e9fd26490e9c7ba52ae8ed4c3cc';
 
 	public static function mediaAccess(array $settings, ?iterable $observations = null): array
@@ -115,9 +115,9 @@ final class SlsLocalWebProbe
 	private static function legacyDispatcher(string $from, string $to, string $route): bool
 	{
 		if ($to !== '/var/www/html' . $from . '.php') { return false; }
-		if ($from === '/api/sipnotify' && in_array($route, [$from . '/desktop', $from . '/desktop/stream'], true)) {
+		if ($from === '/api/sipnotify' && in_array($route, [$from . '/desktop', $from . '/desktop/stream', $from . '/desktop/page'], true)) {
 			$wrapper = "<?php\nrequire __DIR__ . '/sipnotify/index.php';\n";
-			$indexes = [self::CURRENT_DESKTOP_INDEX_SHA256, 'cbe2527bb7dd5284eb6da6228cae62effa8fbed952a830fa0e6fe3dd22700ca9'];
+			$indexes = [self::CURRENT_DESKTOP_INDEX_SHA256, '0a05d9849532131312df40ac5cfb42ca7669b79e04a64303915acfa068b1a750', 'cbe2527bb7dd5284eb6da6228cae62effa8fbed952a830fa0e6fe3dd22700ca9'];
 		} elseif ($from === '/api/sls-mass-notify' && (in_array($route, [$from, $from . '/', $from . '/sms-callback.php', $from . '/media.php'], true)
 			|| preg_match('#^/sls_mass_notify/[A-Za-z0-9][A-Za-z0-9_.-]{0,179}\.(?:png|xml)$#D', $route))) {
 			$wrapper = "<?php\n// Southland Servers Mass Notifications Server by the Southland Servers Group\n"
@@ -235,7 +235,7 @@ final class SlsLocalWebProbe
 		foreach ($routes as $route) {
 			$file = '/var/www/html' . $route;
 			clearstatcache(true,$file);
-			if (in_array($route,['/api/sipnotify/desktop','/api/sipnotify/desktop/stream'],true)
+			if (in_array($route,['/api/sipnotify/desktop','/api/sipnotify/desktop/stream','/api/sipnotify/desktop/page'],true)
 				&& (file_exists($file) || is_link($file))) { return false; }
 			for ($dir = rtrim($file,'/'); ; $dir = dirname($dir)) {
 				if (isset($visited[$dir])) { break; }
@@ -863,7 +863,7 @@ final class SlsLocalWebProbe
 			return $code === 403 && $reply->error === 'media_network_denied';
 		}
 		$expected = match ($path) {
-			'/api/sipnotify/desktop','/api/sipnotify/desktop/stream' => [401=>['unauthorized'],429=>['rate_limited']],
+			'/api/sipnotify/desktop','/api/sipnotify/desktop/stream','/api/sipnotify/desktop/page' => [401=>['unauthorized'],429=>['rate_limited']],
 			'/api/sls-mass-notify/' => [401=>['unauthorized'],403=>['control_api_disabled','ip_not_allowed'],
 				405=>['method_not_allowed'],429=>['rate_limited','preauthentication_busy']],
 			'/api/sls-mass-notify/sms-callback.php' => [405=>['method_not_allowed']],

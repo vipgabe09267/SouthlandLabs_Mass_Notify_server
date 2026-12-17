@@ -44,6 +44,9 @@ class IncidentIntegratedFixture
     }
     private function getActiveSettings() { return $this->settings; }
     private function getPendingSettings() { return null; }
+    private function normalizeSettings($settings) { return $settings; }
+    private function persistPendingSettings($settings) { $this->settings=$settings; }
+    public function frozen($delivery,$locale='') { return $this->freezeIncidentDelivery($delivery,$locale); }
     private function isSetupComplete($settings) { return true; }
     private function ensurePluginDataDir() {}
     private function setOwnership($path) {}
@@ -88,6 +91,18 @@ $template = \SLS\MassNotify\IncidentConfig::template(['id' => 'tpl_' . str_repea
     'delivery' => ['desktop_clients' => ['alice']], 'roster' => [['id' => 'alice_person', 'name' => 'Alice', 'location' => 'Office', 'desktop_username' => 'alice']]]);
 $module = new IncidentIntegratedFixture(); $module->settings = ['desktop_clients' => [['enabled' => '1', 'username' => 'alice', 'client_id' => 'cli_alice']],
     'announcement_webhooks' => [], 'announcement_groups' => [], 'incident_workflows' => ['schema' => 1, 'templates' => [$template]], 'announcement_timeout_mode' => 'custom', 'announcement_timeout_seconds' => 45];
+foreach (['none','tones','tts','tones_tts'] as $audioMode) {
+    $desktopOnly = clone $module;
+    $desktopOnly->settings['opening_tone']='removed_phone_recording';
+    $sent = $desktopOnly->sendSipNotifyAnnouncement([], 'Desktop only', true, false, [],
+        ['desktop_clients' => ['alice'], 'audio_mode' => $audioMode]);
+    incident_integration_check(!empty($sent['success']) && count($desktopOnly->commands)===1,
+        'Desktop-only announcement rejected for '.$audioMode.' '.($sent['message']??''));
+    $command=$desktopOnly->commands[0];
+    incident_integration_check(strpos($command, " --desktop-audio-mode='$audioMode'")!==false
+        && strpos($command,' --api-only')!==false && strpos($command,' --targets ')===false,
+        'Desktop announcement did not forward its exact mode to only the desktop helper.');
+}
 $context = ['schema' => 1, 'incident_id' => 'inc_' . str_repeat('c', 32), 'sequence' => 1, 'kind' => 'all_clear', 'severity' => 'critical', 'is_test' => false];
 $ordinary = $module->sendSipNotifyAnnouncement([], 'Ordinary all-clear wording is not incident metadata', true, false, [], ['desktop_clients' => ['alice'], '_force_queue' => true, '_incident_context' => $context]);
 incident_integration_check(!empty($ordinary['success']) && count($module->workers) === 0 && count($module->commands) === 1, 'Generic caller forged forced queue authority.');
@@ -170,6 +185,20 @@ incident_integration_check(!isset($GLOBALS['sls_control_principal']), 'Cron poli
 // snapshot. Only installed-model bytes are disposable checksum fixtures.
 mkdir($directory.'/voices', 0700);
 $native = new IncidentIntegratedFixture(); $native->settings = $module->settings;
+$desksOnly=clone $native;
+$desksOnly->settings['announcement_groups']=[['id'=>'group_office','extensions'=>[],'desktop_clients'=>['alice']]];
+$local=$template;
+$local['delivery']=['group_ids'=>['group_office'],'audio_mode'=>'tones'];
+$saved=$desksOnly->saveIncidentTemplate($local);
+incident_integration_check(!empty($saved['success']),'A desktop-only saved group required an on-server tone. '.json_encode($saved));
+$local['delivery']['audio_mode']='tts';
+$local['delivery']['opening_tone']='obsolete_phone_tone';
+$stored=$desksOnly->frozen($local['delivery'],'ja');
+incident_integration_check(!isset($stored['_speech']) && $stored['opening_tone']==='' && $stored['audio_mode']==='tts',
+    'Speech-only desktops inherited a PBX voice or unavailable recording.');
+$desksOnly->settings['announcement_groups'][0]['extensions']=['1000'];
+$local['delivery']=['group_ids'=>['group_office'],'audio_mode'=>'tones'];
+incident_integration_check(empty($desksOnly->saveIncidentTemplate($local)['success']),'Adding a phone silently bypassed the required phone tone.');
 $emptyAudio=$template;
 $emptyAudio['delivery']['audio_mode']='tones';
 $emptyAudio['delivery']['extensions']=['1000'];

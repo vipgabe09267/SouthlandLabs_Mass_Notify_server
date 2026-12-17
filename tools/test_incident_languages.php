@@ -44,7 +44,7 @@ language_check(count(IncidentLanguages::plan($longDrill,$frozen,$preferences,['l
 language_check(array_column($planned,'locale')===['','es','fr','ja'],'Recipients did not partition into reviewed languages with fallback.');
 foreach(IncidentLanguages::CHANNELS as$key){$actual=[];foreach($planned as$batch)$actual=array_merge($actual,$batch['delivery'][$key]);$expected=$frozen[$key];sort($actual);sort($expected);language_check($actual===$expected,'A recipient was added, lost or duplicated: '.$key);}
 language_check($planned[1]['delivery']['_speech']['locale']==='es'&&$planned[2]['delivery']['_speech']['locale']==='fr','Speech voice locale did not follow reviewed wording.');
-language_check($planned[3]['delivery']['audio_mode']==='none'&&!isset($planned[3]['delivery']['_speech']),'Text-only Japanese recipient inherited an unsupported speech voice.');
+language_check($planned[3]['delivery']['audio_mode']===$frozen['audio_mode']&&!isset($planned[3]['delivery']['_speech']),'Desktop language batch lost local speech or inherited a PBX voice.');
 language_check($planned[0]['delivery']['webhook_ids']===['whole-site'],'Unavailable Italian wording did not fall back.');
 language_check(IncidentLanguages::plan($template,$frozen,[],['location'=>'North'],'',false,$speech)===[],'Default changed legacy one-message delivery.');
 language_reject(static fn()=>IncidentConfig::recipientLanguages([$preferences[0],$preferences[0]]));

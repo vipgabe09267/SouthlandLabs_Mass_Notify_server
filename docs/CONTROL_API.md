@@ -168,6 +168,17 @@ routing; it is not a complete PJSIP registration inventory or a delivery promise
 
 ## Announcement contract
 
+Use `audio_mode` to select both phone audio and the local desktop sound request.
+For desktop app 1.0.17-beta, `none` is visual only, `tones` plays the local chime,
+`tts` reads the message once and `tones_tts` plays the chime first. Local mute
+and speech preferences still apply. Earlier desktop versions make their own
+speech decision. Phone tone files, Piper voice paths and PBX volume stay on the PBX.
+
+Discovery advertises `desktop_audio_schema: 1`, `desktop_live_paging_protocol: 1`
+and `paths.desktop_page`. The receiver uses its own enrollment for the
+[desktop endpoints](DESKTOP_APP_1.0.17-beta.md). Live voice is available only
+to selected group members listening through the desktop app.
+
 The required message is a nonempty string of at most **500 characters**. Use
 `message`; existing `body` and `text` aliases remain compatible. Select at least
 one destination. A preview checks the same authorized resolution path and does

@@ -2242,6 +2242,8 @@ class Slsmassnotifyserver implements \BMO
 			);
 			$settings['xweather'] = $xweatherForMigration;
 		}
+		try { \SLS\MassNotify\LivePagingConfig::checkDesktopAssignments((array)($settings['live_paging'] ?? []), $settings); }
+		catch (\InvalidArgumentException $error) { $errors[] = $error->getMessage(); }
 		$errors = array_merge($errors, $this->validateNwsZoneDesktopAssignments(
 			$settings['nws_zones'] ?? [],
 			$settings
@@ -2524,6 +2526,8 @@ class Slsmassnotifyserver implements \BMO
 				}
 			}
 		}
+		try { \SLS\MassNotify\LivePagingConfig::checkDesktopAssignments((array)($settings['live_paging'] ?? []), $settings); }
+		catch (\InvalidArgumentException $error) { $errors[] = $error->getMessage(); }
 		$errors = array_merge($errors, $this->validateNwsZoneDesktopAssignments(
 			$settings['nws_zones'] ?? [],
 			$settings
@@ -3617,14 +3621,17 @@ class Slsmassnotifyserver implements \BMO
 			if ($selectedVoiceIds && !$audioEnabled) {
 				return ['success' => false, 'message' => _('External voice recipients require TTS or tone audio. Enable announcement audio before sending.'), 'delivery_started' => false];
 			}
-			$toneErrors = [];
-			$openingTone = $this->announcementTone($options['opening_tone'] ?? $activeSettings['opening_tone'] ?? '', 'opening', $toneErrors);
-			$closingTone = $this->announcementTone($options['closing_tone'] ?? $activeSettings['closing_tone'] ?? '', 'closing', $toneErrors);
-			if ($toneErrors) { return ['success'=>false, 'message'=>implode(' ', $toneErrors), 'error_code'=>'invalid_tone', 'delivery_started'=>false]; }
-			$availableToneLookup = array_fill_keys($this->getAvailableTones(), true);
-			foreach ([$openingTone, $closingTone] as $selectedTone) {
-				if ($selectedTone !== '' && !isset($availableToneLookup[$selectedTone])) {
-					return ['success' => false, 'message' => _('A selected announcement tone is unavailable.'), 'cooldown_remaining' => 0, 'error_code' => 'invalid_tone', 'delivery_started' => false];
+			$openingTone = $closingTone = '';
+			if ($selected || $selectedVoiceIds) {
+				$toneErrors = [];
+				$openingTone = $this->announcementTone($options['opening_tone'] ?? $activeSettings['opening_tone'] ?? '', 'opening', $toneErrors);
+				$closingTone = $this->announcementTone($options['closing_tone'] ?? $activeSettings['closing_tone'] ?? '', 'closing', $toneErrors);
+				if ($toneErrors) { return ['success'=>false, 'message'=>implode(' ', $toneErrors), 'error_code'=>'invalid_tone', 'delivery_started'=>false]; }
+				$availableToneLookup = array_fill_keys($this->getAvailableTones(), true);
+				foreach ([$openingTone, $closingTone] as $selectedTone) {
+					if ($selectedTone !== '' && !isset($availableToneLookup[$selectedTone])) {
+						return ['success' => false, 'message' => _('A selected announcement tone is unavailable.'), 'cooldown_remaining' => 0, 'error_code' => 'invalid_tone', 'delivery_started' => false];
+					}
 				}
 			}
 
@@ -3644,10 +3651,10 @@ class Slsmassnotifyserver implements \BMO
 				];
 			}
 
-			if ($audioEnabled && empty($selected) && !$selectedVoiceIds) {
+			if ($audioEnabled && empty($selected) && !$selectedVoiceIds && !$desktopRequested) {
 				return [
 					'success' => false,
-					'message' => _('Select at least one extension before enabling announcement audio.'),
+					'message' => _('Select a phone, desktop app or external voice recipient for announcement audio.'),
 					'cooldown_remaining' => 0,
 					'error_code' => 'no_audio_targets',
 					'delivery_started' => false,
@@ -3979,6 +3986,13 @@ class Slsmassnotifyserver implements \BMO
 				$command='/usr/bin/env '.escapeshellarg('SLS_DESKTOP_CLIENT_IDS_SNAPSHOT='.$encoded).' '.$command;
 			}
 			$command .= ' --api-only';
+			if (isset($options['desktop_audio_mode'])) {
+				$audioMode = $options['desktop_audio_mode'];
+				if (!in_array($audioMode, ['none', 'tones', 'tts', 'tones_tts'], true)) {
+					throw new \DomainException('Invalid desktop announcement audio mode.');
+				}
+				$command .= ' --desktop-audio-mode=' . escapeshellarg($audioMode);
+			}
 			if (!empty($options['desktop_all'])) {
 				$command .= ' --desktop-all';
 			} elseif (!empty($options['desktop_clients'])) {
@@ -6722,13 +6736,22 @@ class Slsmassnotifyserver implements \BMO
 		if ($audioMode === 'none' && !empty($effectiveVoiceIds)) {
 			$errors[] = _('External voice recipients require scheduled audio. Select TTS or tone audio, or remove those recipients.');
 		}
-		$openingTone = $this->announcementTone($input['schedule_opening_tone'] ?? '', 'opening', $errors);
-		$closingTone = $this->announcementTone($input['schedule_closing_tone'] ?? '', 'closing', $errors);
-		$availableTones = array_fill_keys($this->getAvailableTones(), true);
-		if (!in_array($audioMode, ['tones', 'tones_tts'], true)) {
-			$openingTone = '';
-			$closingTone = '';
-		} else {
+		$hasPhoneTarget = $phonesAll || !empty($selectedExtensions) || !empty($effectiveVoiceIds);
+		$hasDesktopTarget = $desktopAll || !empty($selectedDesktops);
+		foreach ((array)($settings['announcement_groups'] ?? []) as $group) {
+			if (!isset($selectedGroups[(string)($group['id'] ?? '')])) { continue; }
+			$hasPhoneTarget = $hasPhoneTarget || !empty($group['extensions']);
+			$hasDesktopTarget = $hasDesktopTarget || !empty($group['desktop_clients']);
+		}
+		if ($audioMode !== 'none' && !$hasPhoneTarget && !$hasDesktopTarget) {
+			$errors[] = _('Select a phone, desktop app or external voice recipient for scheduled audio.');
+		}
+
+		$openingTone = $closingTone = '';
+		if ($hasPhoneTarget && in_array($audioMode, ['tones', 'tones_tts'], true)) {
+			$openingTone = $this->announcementTone($input['schedule_opening_tone'] ?? '', 'opening', $errors);
+			$closingTone = $this->announcementTone($input['schedule_closing_tone'] ?? '', 'closing', $errors);
+			$availableTones = array_fill_keys($this->getAvailableTones(), true);
 			foreach ([$openingTone, $closingTone] as $tone) {
 				if ($tone !== '' && !isset($availableTones[$tone])) {
 					$errors[] = _('A selected scheduled-announcement tone is unavailable.');
@@ -6746,26 +6769,13 @@ class Slsmassnotifyserver implements \BMO
 				$voiceLookup[$voicePath] = true;
 			}
 		}
-		if (in_array($audioMode, ['tts', 'tones_tts'], true) && !isset($voiceLookup[$voice])) {
+		if ($hasPhoneTarget && in_array($audioMode, ['tts', 'tones_tts'], true) && !isset($voiceLookup[$voice])) {
 			$errors[] = _('Select an available Piper voice for scheduled TTS.');
 		}
-		if (!in_array($audioMode, ['tts', 'tones_tts'], true)) {
+		if (!$hasPhoneTarget || !in_array($audioMode, ['tts', 'tones_tts'], true)) {
 			$voice = '';
 		}
 
-		$hasPhoneTarget = $phonesAll || !empty($selectedExtensions) || !empty($effectiveVoiceIds);
-		if (!$hasPhoneTarget && !empty($selectedGroups)) {
-			foreach ((array)($settings['announcement_groups'] ?? []) as $group) {
-				$groupId = (string)($group['id'] ?? '');
-				if (isset($selectedGroups[$groupId]) && !empty($group['extensions'])) {
-					$hasPhoneTarget = true;
-					break;
-				}
-			}
-		}
-		if ($audioMode !== 'none' && !$hasPhoneTarget) {
-			$errors[] = _('Scheduled audio requires at least one phone or external voice target. Schedules containing only desktops or email recipients must use text-only delivery.');
-		}
 
 		if (!empty($errors)) {
 			return ['success' => false, 'message' => _('The scheduled announcement was not saved.'), 'errors' => array_values(array_unique($errors))];
@@ -10553,6 +10563,7 @@ PY;
 			$targets = is_array($schedule['targets'] ?? null) ? $schedule['targets'] : [];
 			$validRecipient = !empty($targets['phones_all']) || !empty($targets['desktop_all']);
 			$validPhoneTarget = !empty($targets['phones_all']);
+			$validDesktopTarget = !empty($targets['desktop_all']) && $knownDesktops;
 			$orphanedTarget = false;
 			try {
 				$labs=\SLS\MassNotify\ApiSecurity::labsBindings($targets,$settings);
@@ -10587,6 +10598,10 @@ PY;
 				}
 				if (!\SLS\MassNotify\ApiSecurity::groupLabsBindingsValid($knownGroups[$groupId],$settings)) { $orphanedTarget=true; }
 				$validRecipient = true;
+				foreach ($knownGroups[$groupId]['desktop_clients'] ?? [] as $username) {
+					if (isset($knownDesktops[$username])) { $validDesktopTarget = true; }
+					else { $orphanedTarget = true; }
+				}
 				if (!empty($knownGroups[$groupId]['extensions'])) {
 					$validPhoneTarget = true;
 				}
@@ -10606,6 +10621,7 @@ PY;
 			}
 			foreach ((array)($targets['desktop_clients'] ?? []) as $username) {
 				if (isset($knownDesktops[$username])) {
+					$validDesktopTarget = true;
 					$validRecipient = true;
 				} else {
 					$orphanedTarget = true;
@@ -10643,7 +10659,10 @@ PY;
 				continue;
 			}
 			if (!$validPhoneTarget) {
-				$warnings[] = sprintf(_('Scheduled announcement %s has audio enabled without a phone or external voice target'), $name);
+				if (!$validDesktopTarget) {
+					$warnings[] = sprintf(_('Scheduled announcement %s has no phone, desktop app or external voice recipient for audio'), $name);
+				}
+				continue;
 			}
 			if (in_array($audioMode, ['tts', 'tones_tts'], true)) {
 				$voice = (string)($delivery['voice'] ?? '');
@@ -16339,6 +16358,7 @@ PY;
 			self::RUNTIME_DIR . '/sls_mass_notify_phone_agi.py' => true,
 			self::RUNTIME_DIR . '/sls_mass_notify_live_paging.php' => true,
 			self::RUNTIME_DIR . '/sls_live_paging.php' => false,
+			self::RUNTIME_DIR . '/sls_desktop_paging.php' => false,
 			self::RUNTIME_DIR . '/sls_atomic_json.php' => false,
 			self::RUNTIME_DIR . '/sls_piper_dependencies.py' => true,
 			self::RUNTIME_DIR . '/sls_piper_environment.py' => true,
@@ -16474,6 +16494,7 @@ PY;
 			__DIR__ . '/bin/sls_mass_notify/sls_outbound_routes.py' => self::RUNTIME_DIR . '/sls_outbound_routes.py',
 			__DIR__ . '/bin/sls_mass_notify_phone_agi.py' => self::RUNTIME_DIR . '/sls_mass_notify_phone_agi.py',
 			__DIR__ . '/bin/sls_mass_notify/sls_live_paging.php' => self::RUNTIME_DIR . '/sls_live_paging.php',
+			__DIR__ . '/bin/sls_mass_notify/sls_desktop_paging.php' => self::RUNTIME_DIR . '/sls_desktop_paging.php',
 			__DIR__ . '/bin/sls_mass_notify/sls_atomic_json.php' => self::RUNTIME_DIR . '/sls_atomic_json.php',
 			__DIR__ . '/bin/sls_mass_notify_live_paging.php' => self::RUNTIME_DIR . '/sls_mass_notify_live_paging.php',
             __DIR__ . '/bin/sls_mass_notify_weather_channels.php' => self::RUNTIME_DIR . '/sls_mass_notify_weather_channels.php',
@@ -16898,7 +16919,7 @@ PY;
 				throw new \RuntimeException(_('Post-restore repair verification found an invalid runtime, scheduler, or Apache integration.'));
 			}
 		}
-		$apiChecks = ['/api/sipnotify/desktop', '/api/sipnotify/desktop/stream',
+		$apiChecks = ['/api/sipnotify/desktop', '/api/sipnotify/desktop/stream', '/api/sipnotify/desktop/page',
 			'/api/sls-mass-notify/', '/api/sls-mass-notify/sms-callback.php'];
 		foreach ($apiChecks as $path) {
 			$accepted = false;

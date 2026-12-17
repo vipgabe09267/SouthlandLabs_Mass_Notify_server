@@ -30,7 +30,7 @@ class ScheduledVoiceFixture {
     private function isSetupComplete($settings) { return true; }
     private function getPbxDateTimeZone() { return new DateTimeZone('UTC'); }
     private function getAllPjsipExtensions() { return [['extension'=>'1000']]; }
-    private function getDesktopClients($settings) { return []; }
+    private function getDesktopClients($settings) { return $settings['desktop_clients'] ?? []; }
     private function normalizeDesktopUsername($value) { return (string)$value; }
     private function getAvailableTones() { return ['beep']; }
     private function getAvailablePiperVoices() { return [['path'=>$this->voiceFile, 'available'=>true]]; }
@@ -94,6 +94,21 @@ try {
     $input = ['schedule_name'=>'Voice schedule','schedule_enabled'=>'1','schedule_message'=>'Complete fixture message',
         'schedule_occurrences'=>[gmdate('Y-m-d\TH:i', time()+86400)], 'schedule_audio_mode'=>'tts',
         'schedule_voice'=>$module->voiceFile, 'schedule_voice_recipient_ids'=>[$recipientId]];
+    foreach (['tones', 'tts', 'tones_tts'] as $audioMode) {
+        $desktop = clone $module;
+        $desktop->settings['desktop_clients'] = [['username'=>'desk','enabled'=>'1','client_id'=>'cli_desktop']];
+        $desktop->settings['announcement_groups'][]=['id'=>'desk-group','extensions'=>[],'desktop_clients'=>['desk']];
+        $data = $input;
+        unset($data['schedule_voice_recipient_ids'], $data['schedule_voice']);
+        $data['schedule_audio_mode']=$audioMode;
+        $data['schedule_opening_tone']='system:unused_for_desktop';
+        if ($audioMode==='tts') { $data['schedule_groups']=['desk-group']; }
+        else { $data['schedule_desktop_clients']=['desk']; }
+        $savedDesk=$desktop->saveScheduledAnnouncement($data);
+        voice_schedule_assert($savedDesk['success'], 'Desktop-only schedule needs no PBX voice or recording. '.json_encode($savedDesk));
+        voice_schedule_assert($desktop->settings['scheduled_announcements'][0]['delivery']['audio_mode']===$audioMode
+            && !$desktop->warnings(), 'Desktop schedule lost its mode or reported an invalid audio warning. '.json_encode($desktop->warnings()));
+    }
     $saved = $module->saveScheduledAnnouncement($input);
     voice_schedule_assert($saved['success'], 'External-only audio schedule was rejected: '.json_encode($saved));
     $schedule = $module->settings['scheduled_announcements'][0];

@@ -320,6 +320,9 @@ php "${ROOT_DIR}/tools/test_phone_media_url.php"
 python3 "${ROOT_DIR}/tools/test_phone_media_url.py"
 python3 "${ROOT_DIR}/tools/test_announcement_display_timeout.py"
 python3 "${ROOT_DIR}/tools/test_desktop_payload.py"
+php "${ROOT_DIR}/tools/test_desktop_paging.php"
+python3 "${ROOT_DIR}/tools/test_desktop_paging_http.py"
+python3 "${ROOT_DIR}/tools/test_desktop_paging_ui.py"
 python3 "${ROOT_DIR}/tools/test_desktop_streaming.py"
 python3 "${ROOT_DIR}/tools/test_desktop_fpm_capacity.py"
 python3 "${ROOT_DIR}/tools/test_desktop_fleet_load.py"
@@ -699,7 +702,7 @@ for required in \
   docs/INSTALLER_OPERATIONS.md docs/REBRANDING.md docs/SECURITY_AUDIT_0.1.9.md docs/THREAT_MODEL_0.1.9.md docs/ENTERPRISE_ACCEPTANCE.md docs/READINESS_REVIEW_0.1.6.md PhoneInventory.php ScheduleProgrammes.php ControlIdempotency.php BrowserPush.php BrowserEvents.php EnterpriseAnnouncementChannels.php EnterpriseDeliveryConnector.php ScopedTls.php IncidentLanguages.php \
   views/identity_labs.css views/schedule_programmes.php views/schedule_programmes.js views/programme_visual_calendar.js views/schedule_programmes.css views/installation_profile.php views/system_recording_browser.js portal/subscriber-worker.js \
   bin/sls_mass_notify/sls_speech_admission.py bin/sls_mass_notify/sls_render_paging_prompt.py bin/sls_mass_notify/sls_piper_worker.py bin/sls_mass_notify/sls_desktop_history.py bin/sls_mass_notify/sls_desktop_feed_cache.py bin/sls_mass_notify/sls_php_security.py bin/sls_mass_notify/php-security-policy.json bin/sls_mass_notify/sls_phone_inventory.py bin/sls_mass_notify/sls_install_transaction.py bin/sls_mass_notify/sls_install_doctor.py bin/sls_mass_notify/sls_web_readiness.py bin/sls_mass_notify/sls_apache_probe_inventory.py bin/sls_mass_notify/sls_update_status.py bin/sls_mass_notify/sls_atomic_json.php bin/sls_mass_notify/sls_atomic_json.py \
-  docs/OPERATORS.md docs/TRIGGERS.md docs/RELEASE_TRUST.md docs/PAGING.md \
+  docs/OPERATORS.md docs/TRIGGERS.md docs/RELEASE_TRUST.md docs/PAGING.md docs/DESKTOP_APP_1.0.17-beta.md \
   docs/ENTERPRISE_OPERATIONS.md docs/ENTERPRISE_LABS_PLAN.md docs/ENTERPRISE_CLUSTER.md docs/ENTERPRISE_IDENTITY.md docs/ENTERPRISE_INTEGRATIONS.md \
   LabsSafety.php BetaNotice.php BetaNoticeService.php views/beta_notice.php views/beta_notice.css views/beta_notice.js EnterpriseAdministration.php EnterpriseOperations.php EnterpriseOperationsConfig.php EnterpriseOperationsStore.php EnterpriseApprovalService.php EnterpriseFloorplanStore.php EnterpriseFloorplanAudit.php EnterpriseFloorplanReferences.php page.slsmassnotifyserver_enterprise.php views/enterprise.php views/enterprise.css views/save_state.js views/enterprise.js \
   EnterpriseCluster.php EnterpriseClusterConfig.php EnterpriseClusterIntegration.php EnterpriseClusterRuntime.php EnterpriseClusterProtocol.php EnterpriseClusterStore.php EnterpriseClusterEdge.php EnterpriseClusterPbxContract.php EnterpriseClusterIncidentStore.php api/sls-mass-notify/peer.php api/sls-mass-notify/edge.php api/sls-mass-notify/edge-view.php bin/sls_mass_notify_cluster_worker.php bin/sls_mass_notify_cluster_effect.php bin/sls_mass_notify/sls_cluster_guard.py \
@@ -748,7 +751,7 @@ for required in \
   bin/sls_mass_notify/sls_weather_queue.py \
   bin/sls_mass_notify/sls_announcement_jobs.php \
   bin/sls_mass_notify/sls_api_test_guard.php \
-  bin/sls_mass_notify/sls_live_paging.php bin/sls_mass_notify_live_paging.php \
+  bin/sls_mass_notify/sls_live_paging.php bin/sls_mass_notify/sls_desktop_paging.php bin/sls_mass_notify_live_paging.php \
   bin/sls_mass_notify_announcement_worker.php \
   bin/sls_mass_notify/sls_system_notifications.py bin/sls_mass_notify/sls_external_monitor.py \
   bin/sls_mass_notify/sls_nws_status.py \

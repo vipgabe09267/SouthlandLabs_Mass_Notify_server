@@ -10,6 +10,7 @@ require_once $library;
 
 class SlsLivePagingNotifyAgi extends \SLS\MassNotify\LivePagingAgi
 {
+    private bool $desktopRecordingRequested = false;
     private $visualProcess = null;
     private $visualInput = null;
     private $visualOutput = null;
@@ -42,6 +43,41 @@ class SlsLivePagingNotifyAgi extends \SLS\MassNotify\LivePagingAgi
         return $sent===strlen($request)+1 && $exit===0 && is_array($result) ? $result : [];
     }
 
+    /** The caller gate has already revalidated the original session. An
+     * unavailable desktop must never change a phone or voicemail decision.
+     */
+    protected function waitingDesktop(array $settings,string $groupId,string $owner): bool
+    {
+        try {
+            $storage = $this->desktopPagingStorage();
+            return $storage->listening($settings,$groupId)
+                && $storage->capturePath($settings,$groupId,$owner) !== null;
+        } catch (\Throwable $error) { return false; }
+    }
+
+    private function attachDesktopListener(array $request, ?array $settings = null, bool $required = false): bool
+    {
+        $group = $request['group'] ?? '';
+        if ($settings !== null) {
+            $selected = false;
+            foreach ($settings['live_paging']['groups'] ?? [] as $row) {
+                if (($row['group_id'] ?? '') === $group && !empty($row['desktop_client_ids'])) {
+                    $selected = true;
+                    break;
+                }
+            }
+            if (!$selected) { return false; }
+        }
+        try {
+            $current = $this->currentPagingSettings();
+            if ($required && !$this->waitingDesktop($current, $group, $request['owner'])) { return false; }
+            return $this->captureDesktopAudio($current, $group, $request['owner']);
+        } catch (\Throwable $error) {
+            // Desktop capture is optional when the phone or voicemail gate succeeded.
+            return false;
+        }
+    }
+
     public function recordingReadyCue(int $deadline = PHP_INT_MAX): bool
     {
         if ($this->recordingCueRequest==='') { return false; }
@@ -59,6 +95,9 @@ class SlsLivePagingNotifyAgi extends \SLS\MassNotify\LivePagingAgi
                 }
             }
             $this->autoHangup(min($proof['remaining_seconds'],max(1,$deadline-time())));
+            if ($this->desktopRecordingRequested) {
+                $this->attachDesktopListener(json_decode($request,true,12,JSON_THROW_ON_ERROR));
+            }
             $opened=$this->openPageInput();
         } finally {
             if ($toneStarted) { $stopped=$this->stopReadyTone(); }
@@ -82,9 +121,10 @@ class SlsLivePagingNotifyAgi extends \SLS\MassNotify\LivePagingAgi
         $result = $this->checkCallerCue($raw);
         $decision = $result['decision'] ?? '';
         $remaining = $result['remaining_seconds'] ?? 0;
-        $safe = ($result['ok'] ?? false)===true && is_int($remaining) && $remaining>0 && $remaining<=1800
-            && in_array($decision, ['ready','recording'], true);
         $settings = $this->currentPagingSettings();
+        $safe = ($result['ok'] ?? false)===true && is_int($remaining) && $remaining>0 && $remaining<=1800
+            && (in_array($decision, ['ready','recording'], true)
+                || ($decision==='desktop' && $this->waitingDesktop($settings,$request['group'],$request['owner'])));
         $prompts = \SLS\MassNotify\LivePagingConfig::promptFiles($settings);
         if ($safe && $decision==='recording') {
             $safe = ($request['voicemail_ready'] ?? false)===true
@@ -105,7 +145,8 @@ class SlsLivePagingNotifyAgi extends \SLS\MassNotify\LivePagingAgi
             $remaining = min($remaining, (int)($request['expires_at'] ?? 0) - time());
             if ($remaining>0) {
                 $this->autoHangup($remaining);
-                if ($this->openPageInput()) {
+                $captured = $this->attachDesktopListener($request, $settings, $decision === 'desktop');
+                if (($decision!=='desktop' || $captured) && $this->openPageInput()) {
                     $this->command('SET VARIABLE SLS_PAGING_CUE_RESULT "' . $decision . '"');
                     return $decision;
                 }
@@ -114,7 +155,7 @@ class SlsLivePagingNotifyAgi extends \SLS\MassNotify\LivePagingAgi
         $this->command('SET VARIABLE MUTEAUDIO(in) "on"');
         $this->stopReadyTone();
         $this->command('SET VARIABLE SLS_PAGING_CUE_RESULT "unavailable"');
-        $this->play($prompts[$decision==='unavailable' ? 'no_receivers' : 'unavailable']);
+        $this->play($prompts[in_array($decision,['unavailable','desktop'],true) ? 'no_receivers' : 'unavailable']);
         $this->hangup();
         return 'unavailable';
     }
@@ -257,6 +298,10 @@ class SlsLivePagingNotifyAgi extends \SLS\MassNotify\LivePagingAgi
                 || $request['channel'] === '' || strlen($request['channel']) > 256 || preg_match('/[\x00-\x20\x7f]/', $request['channel'])) {
                 return ['status' => 'failed', 'requested' => count($targets), 'ready_gate'=>false];
             }
+            if (($readyCue || $recordingCue) && !empty($group['desktop_client_ids'])) {
+                $this->prepareDesktopAudio($current,$group['group_id'],$request['owner'],$request['expires_at']);
+                $this->desktopRecordingRequested = $recordingCue;
+            }
             if (!$readyCue && $recordingCue) {
                 $this->recordingCueRequest=json_encode($request,JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);
                 return ['status'=>'not_requested','requested'=>count($targets),'ready_gate'=>true];
@@ -316,6 +361,7 @@ try {
     // Deliberately omit entered digits, PIN hashes, config contents and AGI
     // responses. Asterisk-wide AGI/DTMF debug must stay off for secret input.
     $pagingLog('SLL live paging: ' . (string)$result['status']
+        . (isset($result['desktop_page']) && $result['desktop_page'] !== 'not_requested' ? '; desktops=' . $result['desktop_page'] : '')
         . (isset($result['phone_admission_error']) ? '; phone_error=' . $result['phone_admission_error'] : '')
         . (isset($result['text_notification']) ? '; text=' . (string)($result['text_notification']['status'] ?? 'unknown')
             . '; text_requested=' . (int)($result['text_notification']['requested'] ?? 0) : '')

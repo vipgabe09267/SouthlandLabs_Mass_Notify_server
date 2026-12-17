@@ -57,13 +57,19 @@ namespace {
             $code = "<?php\n" . $comment . "require __DIR__ . '/" . $name . "/index.php';\n";
             file_put_contents($root . $script, $code);
             chmod($root . $script, 0644);
-            // Independent 0.2.0 source supplies the expected bytes at both destinations.
-            $paths = $name === 'sipnotify' ? ['/desktop', '/desktop/stream?stream_seconds=1'] : ['/?resource=status', '/sms-callback.php'];
+            // The public and module dispatchers must match the reviewed source.
+            $paths = $name === 'sipnotify' ? ['/desktop', '/desktop/stream?stream_seconds=1', '/desktop/page'] : ['/?resource=status', '/sms-callback.php'];
             foreach ($paths as $path) { check(targets($name, $route . $path), true, $name . $path); }
             if ($name === 'sls-mass-notify') {
                 check(targets($name, '/sls_mass_notify/media_probe_123.png'), true, 'legacy media internal target');
                 check(targets($name, '/sls_mass_notify/media_probe_123.png', 'Alias "/api/sls-mass-notify/media.php" "/srv/foreign.php"'), false, 'redirected media alias');
                 check(targets($name, $route . '/', 'Alias "/api/sls-mass-notify/index.php" "/srv/foreign.php"'), false, 'redirected DirectoryIndex alias');
+            }
+            if ($name === 'sipnotify') {
+                $page = $route . '/desktop/page';
+                check(SlsLocalWebProbe::installerResponseMatches($page,401,'{"ok":false,"error":"unauthorized"}',''),true,'page auth challenge');
+                check(SlsLocalWebProbe::installerResponseMatches($page,401,'{"ok":false,"error":"other"}',''),false,'unrelated page handler');
+                check(SlsLocalWebProbe::installerResponseMatches($page,200,'{}',''),false,'unexpected page response');
             }
             $request = $route . $paths[0];
             check(targets($name, $route . '/unreviewed.php'), false, 'unknown probe ' . $name);

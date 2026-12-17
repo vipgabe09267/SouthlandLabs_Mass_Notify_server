@@ -120,6 +120,15 @@ class VisualTests(unittest.TestCase):
         self.assertEqual(self.monitor.ready_decision(self.monitor.snapshot()),'unavailable')
         self.sender.assert_not_called()
 
+    def test_settled_no_answer_can_offer_reserved_desktop_path(self):
+        self.join_origin()
+        self.monitor.group['desktop_client_ids']=['desk']
+        batch=self.monitor.snapshot()
+        self.assertEqual(self.monitor.ready_decision(batch),'pending')
+        for number in (2,3,4):self.store.ended(self.token,'10.'+str(number))
+        self.assertEqual(self.monitor.ready_decision(self.monitor.snapshot()),'desktop')
+        self.sender.assert_not_called()
+
     def test_duplicate_or_foreign_contact_cannot_complete_admitted_cohort(self):
         self.join_origin();self.join(2);self.join(3);self.join(4)
         original=self.monitor.snapshot()

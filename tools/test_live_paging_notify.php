@@ -93,6 +93,13 @@ class CallerCueFixture extends PagingNotifyFixture
     public array $verdicts=[];
     public int $checks=0;
     public bool $failTone=false;
+    public int $loads=0;
+    public bool $unreadable=false;
+    protected function currentPagingSettings(): array {
+        $this->loads++;
+        if ($this->unreadable && $this->checks===2) { throw new RuntimeException('desktop capture settings unavailable'); }
+        return parent::currentPagingSettings();
+    }
     public function variable(string $expression): string { return (string)($this->variables[$expression]??''); }
     protected function command(string $command,int $timeout=5): string {
         $this->commands[]=$command;
@@ -115,6 +122,7 @@ $newCue=static function () use($settings,$cueRequest): CallerCueFixture {
 };
 $cue=$newCue();
 visual_check($cue->callerReadyCue($cueEnvironment)==='ready' && $cue->checks===2,'Caller cue skipped its post-playback policy check.');
+visual_check($cue->loads===1,'Phone-only page depended on a second settings read for desktop listeners.');
 $beep=array_search('EXEC PlayTones "880"',$cue->commands,true);
 $opened=array_search('SET VARIABLE MUTEAUDIO(in) "off"',$cue->commands,true);
 visual_check(is_int($beep) && is_int($opened) && $beep<$opened,'Caller microphone opened before cue playback completed.');
@@ -159,3 +167,59 @@ $before=count($externalFixture->requests);$externalFixture->setExternalIngress(t
 visual_check($externalFixture->notifyGroup($externalGroup,'700',$external)['status']==='configuration_changed'
     && count($externalFixture->requests)===$before,'Unlisted external caller started a visual monitor.');
 echo "Live paging visual startup: admitted origin/configuration binding, caller/PIN isolation, no eager SIP send, bounded monitoring and one cleanup result passed.\n";
+
+class MixedDesktopCue extends CallerCueFixture
+{
+    public bool $desktopReady=true;
+    public bool $startFailed=false;
+    public bool $left=false;
+    protected function waitingDesktop(array $settings,string $groupId,string $owner): bool
+    {
+        return $this->desktopReady && $owner===$this->owner && !($this->left && $this->checks===2);
+    }
+    public string $owner='';
+    public function prepareDesktopAudio(array $settings,string $groupId,string $owner,int $deadline): bool
+    {
+        $this->commands[]='reserve';
+        $this->owner=$owner;
+        return $this->desktopReady;
+    }
+    public function captureDesktopAudio(array $settings,string $groupId,string $owner): bool
+    {
+        visual_check($groupId==='paging_staff' && $this->owner===$owner,'Desktop ready cue lost its precise session.');
+        $this->commands[]='desktop';
+        return $this->desktopReady && !$this->startFailed;
+    }
+}
+$both=$settings;
+$both['live_paging']['groups'][0]['desktop_client_ids']=['cli_west'];
+foreach (['mixed','offline','revoked','voicemail','fallback','absent','left','read_error','capture_failed'] as $case) {
+    $mixed=new MixedDesktopCue($both);
+    $mixed->desktopReady=!in_array($case,['offline','absent'],true);
+    $mixed->left=$case==='left';
+    $mixed->unreadable=$case==='read_error';
+    $mixed->startFailed=$case==='capture_failed';
+    $mixed->setNotificationAdmission(['token'=>str_repeat('a',32),'live_dial'=>$case==='voicemail'?'':'PJSIP/1001/sip:test@192.0.2.1',
+        'paging_deadline'=>time()+300,'voicemail_recording'=>$case==='voicemail']);
+    $note=$mixed->notifyGroup($both['live_paging']['groups'][0],'1000',$both);
+    visual_check($note['ready_gate']===true && $mixed->commands===['reserve'],'Mixed desktop group skipped reservation or started before ready.');
+    $decision=$case==='voicemail'?'recording':(in_array($case,['fallback','absent','left','capture_failed'],true)?'desktop':'ready');
+    $mixed->verdicts=[['ok'=>true,'decision'=>$decision,'remaining_seconds'=>250],
+        $case==='revoked'?[]:['ok'=>true,'decision'=>$decision,'remaining_seconds'=>249]];
+    if ($case==='voicemail') {
+        visual_check($mixed->recordingReadyCue(time()+300),'Desktop audio blocked the approved voicemail path.');
+    } else {
+        $request=$mixed->requests[0]['menu'];
+        $mixed->variables=['${SLS_PAGING_CUE_REQUEST}'=>json_encode($request),'${SLS_PAGING_CUE_DONE}'=>'0',
+            '${SLS_PAGING_CUE_ARM}'=>$request['owner']];
+        $result=$mixed->callerReadyCue($cueEnvironment);
+        visual_check($result===(in_array($case,['revoked','absent','left','capture_failed'],true)?'unavailable':$decision),'Desktop option changed phone gate for '.$case);
+    }
+    $media=array_search('desktop',$mixed->commands,true);
+    $opened=array_search('SET VARIABLE MUTEAUDIO(in) "off"',$mixed->commands,true);
+    if ($case==='capture_failed') { visual_check(is_int($media) && $opened===false,'Failed desktop capture opened caller input.'); }
+    elseif ($case==='read_error') { visual_check($media===false && is_int($opened),'Optional capture failure stopped the ready phone.'); }
+    elseif (in_array($case,['revoked','absent','left'],true)) { visual_check($media===false && $opened===false,'Revoked phone authorization leaked caller audio.'); }
+    else { visual_check(is_int($media) && is_int($opened) && $media<$opened,'Desktop missed first words for '.$case); }
+}
+echo "Mixed desktop capture follows the final phone or voicemail cue proof and preserves phone independence.\n";

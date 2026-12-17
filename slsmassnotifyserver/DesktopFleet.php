@@ -4,7 +4,7 @@ namespace SLS\MassNotify;
 /** Reported client compatibility is advisory, never an authentication decision. */
 final class DesktopFleet
 {
-    public const DEFAULT_MINIMUM = '1.0.15-beta';
+    public const DEFAULT_MINIMUM = '1.0.16-beta';
 
     public static function validMinimum($value): bool
     {
@@ -98,6 +98,8 @@ final class DesktopFleet
         } elseif ($report) { $compatibility = 'stale_report'; }
         return ['connection'=>$connection, 'client_version'=>$version, 'compatibility'=>$compatibility,
             'upgrade_required'=>$upgradeRequired,
+            'live_paging_ready'=>$enabled && ($report['live_paging'] ?? null) === 1
+                && $reportAt !== false && $reportAt <= $now && $reportAt >= $now - 45,
             'client_reported_at'=>$reportAt !== false ? gmdate('c', $reportAt) : '',
             'payload_schema'=>is_int($report['payload_schema'] ?? null) ? $report['payload_schema'] : null,
             'sse_protocol'=>is_int($report['sse_protocol'] ?? null) ? $report['sse_protocol'] : null];

@@ -1,7 +1,7 @@
 # Dial-in paging · Labs
 
-Choose an unused internal extension, add a group, select its audio recipients,
-optional SIP text recipients, saved text and authorized internal caller extensions.
+Choose an unused internal extension, add a group, select audio phones or desktop
+listeners, and choose the message and authorized internal caller extensions.
 New groups receive a random four-digit PIN. You can choose four to eight digits,
 replace the PIN, or make a group PIN-free for authorized internal callers.
 
@@ -29,6 +29,19 @@ legacy `live-paging-auth.json` only when its permanent sidecar has no initializa
 marker. It initializes the PIN-attempt journal without changing the lock inode or
 failure limits. Damaged established state remains blocked for review; do not delete
 the journal or its lock to bypass that check.
+
+## Desktop listeners
+
+In **Dial-in Paging**, create or edit an independent group. Under **Desktop listeners** search for enabled enrollments, select the computers that should play the caller’s voice, and enter the page message. Save the group and use **Apply Config**. To keep a group phone-only, leave the listener list empty. A group linked to an older announcement group must be converted before its desktop audience can be selected.
+
+- Use the desktop app’s **1.0.17-beta** live paging feature on the receiving computer. The minimum supported 1.0.16-beta app still handles ordinary notifications. Look for **Recent opt-in** beside the desktop when you open the editor. Reload to refresh this snapshot. A report expires after 45 seconds and cannot confirm that speakers are audible.
+- For a desktop-only group, leave both phone lists empty. The caller still needs access to the group and any required PIN. At least one selected desktop must have opted in recently. An unavailable desktop does not prevent a mixed group from paging phones.
+- For a mixed group, choose the audio phones. Optional SIP text can go to different phones. The caller hears a ready tone before the microphone opens. A desktop shows the saved message and plays the caller’s voice. A one-second audio buffer and polling can introduce a delay. If all dialed phones go unanswered and voicemail is unavailable, a reserved desktop can still take the live page.
+- Selection follows enrollment IDs. If you replace or disable a desktop, review the group and select the intended listeners again before applying.
+- Desktop paging uses the Asterisk receive channel, MixMonitor, signed linear 16 kHz audio and shared memory accessible to the local Asterisk and web processes. Check these together on the target PBX. Phone voicemail is independent. A desktop receives no voicemail or replay link.
+- The server can capture four disjoint pages at once if shared memory permits. Each active capture grows by about 32 kB per second. Listeners can fetch only the latest eight seconds, with a short finishing window of up to twelve seconds. Cleanup runs during page admission and worker reconciliation. The temporary buffer stays outside the notification journal, recordings library and backups.
+
+See the [desktop app guide](DESKTOP_APP_1.0.17-beta.md) for connection, mute, retention and acceptance tests.
 
 ## Live-page voicemail
 

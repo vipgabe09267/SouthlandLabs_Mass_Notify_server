@@ -543,6 +543,18 @@ function desktop_auth_failure_budget_available(string $ip, string $username, ?in
     return desktop_auth_attempt_allowed($ip, $username, false, $now, true);
 }
 
+function desktop_live_snapshot($paging, array $settings, array $client): array
+{
+    if (!$paging) { return []; }
+    try { $pages = $paging->discover($settings,$client); }
+    catch (Throwable $error) { $pages = []; }
+    return ['live_paging'=>[
+        'protocol'=>1,'chunk_path'=>'/api/sipnotify/desktop/page',
+        'encoding'=>'pcm_s16le','sample_rate_hz'=>16000,'channels'=>1,
+        'poll_interval_ms'=>1000,'window_seconds'=>$paging::WINDOW_SECONDS,'pages'=>$pages,
+    ]];
+}
+
 function desktop_client_report(): array
 {
     $report = [];
@@ -551,7 +563,7 @@ function desktop_client_report(): array
         && preg_match('/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/D', $version)) {
         $report['version'] = $version;
     }
-    foreach (['HTTP_X_SLS_PAYLOAD_SCHEMA'=>'payload_schema', 'HTTP_X_SLS_SSE_PROTOCOL'=>'sse_protocol'] as $header=>$key) {
+    foreach (['HTTP_X_SLS_PAYLOAD_SCHEMA'=>'payload_schema', 'HTTP_X_SLS_SSE_PROTOCOL'=>'sse_protocol', 'HTTP_X_SLS_LIVE_PAGING'=>'live_paging'] as $header=>$key) {
         $value = $_SERVER[$header] ?? '';
         if (is_string($value) && preg_match('/^[1-9][0-9]{0,2}$/D', $value)) { $report[$key] = (int)$value; }
     }
@@ -1409,7 +1421,7 @@ function record_desktop_acknowledgement(array $settings, array $client, array $e
 }
 
 $endpoint = endpoint_slug();
-if (!in_array($endpoint, ['desktop', 'desktop/stream', 'desktop/ack', 'desktop/media', 'desktop/incident', 'desktop/incident/respond'], true)) {
+if (!in_array($endpoint, ['desktop', 'desktop/stream', 'desktop/ack', 'desktop/media', 'desktop/page', 'desktop/incident', 'desktop/incident/respond'], true)) {
     respond(404, ['ok' => false, 'error' => 'unknown_endpoint']);
 }
 $settings = settings_config();
@@ -1460,6 +1472,33 @@ $GLOBALS['slsDesktopCurrentClient']=$client;
 // A receipt completes an existing delivery; disabling Labs does not discard it.
 if ($endpoint !== 'desktop/ack' && !desktop_browser_display_permitted($settings)) {
     respond(403, ['ok'=>false, 'error'=>'browser_display_disabled']);
+}
+// Only opted-in desktop apps receive live session state. No audio enters
+// the SSE connection, event journal, ETag generation or receipt ledger.
+$desktopPaging = null;
+if (($_SERVER['HTTP_X_SLS_LIVE_PAGING'] ?? '') === '1'
+    && request_header_value('X-SLS-Browser-Display') !== '1'
+    && in_array($endpoint, ['desktop','desktop/stream','desktop/page'], true)) {
+    try {
+        require_once '/usr/local/bin/sls_mass_notify/sls_desktop_paging.php';
+        $desktopPaging = new \SLS\MassNotify\DesktopPaging();
+    } catch (Throwable $error) {
+        // A missing optional paging helper cannot disable standard alerts.
+        if ($endpoint === 'desktop/page') { respond(503, ['ok'=>false,'error'=>'live_paging_unavailable']); }
+    }
+}
+if ($endpoint === 'desktop/page') {
+    $pageId = $_GET['page_id'] ?? null;
+    $offset = $_GET['offset'] ?? null;
+    if (!$desktopPaging || !is_string($pageId) || !preg_match('/^[a-f0-9]{32}$/D',$pageId)
+        || !is_string($offset) || !preg_match('/^(?:0|[1-9][0-9]{0,7})$/D',$offset)
+        || ((int)$offset % 2) || array_diff(array_keys($_GET),['page_id','offset'])) {
+        respond(400,['ok'=>false,'error'=>'invalid_live_page_request']);
+    }
+    try { $chunk = $desktopPaging->read($settings,$client,$pageId,(int)$offset); }
+    catch (Throwable $error) { respond(503,['ok'=>false,'error'=>'live_paging_unavailable']); }
+    if (!$chunk) { respond(404,['ok'=>false,'error'=>'live_page_unavailable']); }
+    respond(200,['ok'=>true] + $chunk);
 }
 if ($endpoint==='desktop/media') {
     $eventId=$_GET['event_id']??null;
@@ -1618,6 +1657,7 @@ if ($streamRequested) {
     $started = hrtime(true) / 1e9;
     $lastKeepalive = $started - 15;
     $lastAuthCheck = $started - 5;
+    $lastLiveSnapshot = null;
     while (!connection_aborted() && hrtime(true) / 1e9 - $started < $streamSeconds) {
         $tick = hrtime(true) / 1e9;
         if ($tick - $lastAuthCheck >= 5) {
@@ -1648,6 +1688,16 @@ if ($streamRequested) {
             echo "event: cursor_reset\ndata: {\"reason\":\"history_gap\",\"replay\":false}\n\n";
         }
 		$hasOutput = !empty($streamBatch['cursor_gap']);
+        if ($desktopPaging ?? null) {
+            $liveSnapshot = desktop_live_snapshot($desktopPaging,$settings,$client);
+            if ($liveSnapshot !== $lastLiveSnapshot) {
+                // No id line. Live state cannot advance a notification cursor.
+                echo "event: live_paging\n";
+                echo 'data: ' . json_encode($liveSnapshot['live_paging'], JSON_UNESCAPED_SLASHES) . "\n\n";
+                $lastLiveSnapshot = $liveSnapshot;
+                $hasOutput = true;
+            }
+        }
 		foreach ($streamBatch['events'] as $streamEvent) {
 			[$eventId, $event] = $streamEvent;
 			$event = desktop_event_public_payload($event, $settings, $client);
@@ -1690,7 +1740,7 @@ $expectedValidator=$cursorRequested?desktop_feed_validator($settings,$client,$re
 $providedValidator=request_header_value('If-None-Match');
 if($expectedValidator!==null&&strlen($providedValidator)<128&&hash_equals($expectedValidator,$providedValidator)){
     header('ETag: '.$expectedValidator);
-    respond(200,['ok'=>true,'events'=>[],'latest'=>null,'count'=>0,'last_event_id'=>$resumeCursor,'cursor_gap'=>false,'has_more'=>false,'eligible_count'=>0,'window_truncated'=>false,'unchanged'=>true,'transport'=>'json_poll','poll_interval_seconds'=>5]);
+    respond(200,desktop_live_snapshot($desktopPaging ?? null,$settings,$client) + ['ok'=>true,'events'=>[],'latest'=>null,'count'=>0,'last_event_id'=>$resumeCursor,'cursor_gap'=>false,'has_more'=>false,'eligible_count'=>0,'window_truncated'=>false,'unchanged'=>true,'transport'=>'json_poll','poll_interval_seconds'=>5]);
 }
 $journalEvents = retained_events($settings);
 if ($cursorRequested) {
@@ -1714,7 +1764,7 @@ if(empty($pollBatch['has_more'])&&$feedGeneration!==null&&$feedGeneration===desk
     if($validator!==null){header('ETag: '.$validator);}
 }
 $publicHost = trim((string)($settings['public_pbx_host'] ?? ''));
-respond(200, [
+respond(200, desktop_live_snapshot($desktopPaging ?? null,$settings,$client) + [
     'ok' => true,
     'source' => $publicHost !== '' ? $publicHost : 'localhost',
     'client' => [

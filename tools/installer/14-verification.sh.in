@@ -843,6 +843,7 @@ PY
   verification_operation api_authentication_failed "Check the local Desktop and Control API routes, HTTP authorization and SSE credentials."
   verify_local_api_route /api/sipnotify/desktop '^(401|429)$' '401/429' 'Desktop notification API smoke test' || exit 1
   verify_local_api_route /api/sipnotify/desktop/stream '^(401|429)$' '401/429' 'Desktop live-stream API without credentials' || exit 1
+  verify_local_api_route /api/sipnotify/desktop/page '^(401|429)$' '401/429' 'Desktop paging API without credentials' || exit 1
   verify_control_api_authentication || exit 1
   # Use the canonical directory URL. Apache otherwise returns its expected
   # DirectorySlash 301 before the protected API front controller runs.

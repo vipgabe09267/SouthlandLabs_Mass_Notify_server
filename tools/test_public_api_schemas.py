@@ -21,6 +21,20 @@ class PublicApiSchemas(unittest.TestCase):
     def setUpClass(cls):
         cls.api, cls.notification = generator.description()
 
+    def test_receiver_examples_follow_generated_descriptions(self):
+        filename = "DESKTOP_APP_1.0.17-beta.md"
+        guide = (ROOT / "docs" / filename).read_text()
+        self.assertEqual(guide, (ROOT / "slsmassnotifyserver/docs" / filename).read_text())
+        event, poll, chunk, response = [json.loads(section.split("```")[0])
+                                      for section in guide.split("```json\n")[1:]]
+        self.assertEqual(event["desktop_audio"]["mode"],"tones_tts")
+        self.assertEqual(poll["live_paging"]["pages"][0]["page_id"],chunk["page_id"])
+        self.assertIn(poll["live_paging"]["chunk_path"], self.api["paths"])
+        import base64
+        self.assertEqual(len(base64.b64decode(chunk["pcm_base64"],validate=True)),
+                         chunk["next_offset"]-chunk["offset"])
+        self.assertEqual(response["response"],"safe")
+
     def test_generated_copies_match_source_discovery(self):
         subprocess.run(
             [sys.executable, str(ROOT / "tools/build_openapi.py"), "--check"],
@@ -109,6 +123,41 @@ class PublicApiSchemas(unittest.TestCase):
                 self.skipTest(
                     "Optional JSON Schema engine absent; structural/discovery checks still ran."
                 )
+        base = "/api/sipnotify/desktop"
+        for route in ("", "/stream", "/page"):
+            opts = self.api["paths"][base+route]["get"]["parameters"]
+            header = next(item for item in opts if item["name"] == "X-SLS-Live-Paging")
+            self.assertEqual(header["required"],route=="/page")
+        schemas = self.api["components"]["schemas"]
+        for name in ("DesktopLivePaging", "DesktopPageAudio"):
+            jsonschema.Draft202012Validator.check_schema(schemas[name])
+        audio = jsonschema.Draft202012Validator(schemas["DesktopPageAudio"])
+        guide = (ROOT / "docs/DESKTOP_APP_1.0.17-beta.md").read_text()
+        notification, snapshot, chunk, reply = [json.loads(section.split("```")[0])
+                                               for section in guide.split("```json\n")[1:]]
+        jsonschema.validate(snapshot["live_paging"], schemas["DesktopLivePaging"])
+        jsonschema.validate(notification["desktop_audio"], self.notification["properties"]["desktop_audio"])
+        endpoint = self.api["paths"][base+"/incident/respond"]["post"]["requestBody"]["content"]
+        jsonschema.validate(reply, endpoint["application/json"]["schema"])
+        audio.validate(chunk)
+        for action in ("send_announcement","preview_announcement","rehearse_announcement"):
+            request_schema = schemas["Action_"+action]
+            options = request_schema["properties"]
+            self.assertEqual(options["audio_mode"]["enum"],["none","tones","tts","tones_tts"])
+            for unused in ("tts_audio","mass_notify"):
+                self.assertNotIn(unused,options)
+            delivery = jsonschema.Draft202012Validator(request_schema)
+            sample_send = {"action":action, "desktop_clients":["desk"], "message":"Local sound", "audio_mode":"tones"}
+            delivery.validate(sample_send)
+            for bad in ({"audio_mode":"autoplay"}, {"options":{"audio_mode":"autoplay"}}, {"tts":"true"}):
+                with self.assertRaises(jsonschema.ValidationError):
+                    delivery.validate(dict(sample_send,**bad))
+        sample = dict(ok=True,page_id="4"*32,offset=0,next_offset=2,
+                      discontinuity=False,ended=True,pcm_base64="AAA=")
+        audio.validate(sample)
+        for bad in ({"page_id":"ABC"},{"offset":1},{"next_offset":-2},{"ended":1}):
+            with self.assertRaises(jsonschema.ValidationError):
+                audio.validate(dict(sample,**bad))
         jsonschema.Draft202012Validator.check_schema(self.notification)
         validator = jsonschema.Draft202012Validator(
             self.notification, format_checker=jsonschema.FormatChecker()
@@ -143,6 +192,19 @@ class PublicApiSchemas(unittest.TestCase):
         )
         sender = importlib.util.module_from_spec(sender_spec)
         sender_spec.loader.exec_module(sender)
+        for mode in ("none", "tones", "tts", "tones_tts"):
+            with self.subTest(mode=mode):
+                actual = sender.announcement_api_record(
+                    "audio-mode", "Room 3", "", [], desktop_targets=["desk"], desktop_audio_mode=mode
+                )
+                actual["created_at"] = sample["created_at"]
+                validator.validate(actual)
+                audio = actual["desktop_audio"]
+                for bad in ({"schema": 2}, {"tone": int(audio["tone"])}, {"tts": not audio["tts"]},
+                            {"mode": "loud"}, {"speech_text": None},
+                            {"speech_text": "" if audio["tts"] else "Unexpected"}):
+                    with self.assertRaises(jsonschema.ValidationError):
+                        validator.validate(dict(actual, desktop_audio={**audio, **bad}))
         for timeout in (0, 30):
             record = sender.announcement_api_record(
                 'schema-real-producer-' + str(timeout), 'Actual zero-timeout producer fixture', '', [],

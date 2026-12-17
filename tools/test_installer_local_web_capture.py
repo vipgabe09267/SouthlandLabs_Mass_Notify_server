@@ -97,6 +97,11 @@ class RootRouteCapture(unittest.TestCase):
         method=source.split('private function verifyNativePostRestoreIntegration(',1)[1].split('private function verifyNativeLocalApiAuthentication(',1)[0]
         self.assertIn('nativeLocalApiProbeResponses($settings, $path,',method)
         self.assertIn('SlsLocalWebProbe::installerResponseMatches($path,',method)
+        page='/api/sipnotify/desktop/page'
+        self.assertIn(page,method)
+        installer=(ROOT/'tools/install_release.sh').read_text()
+        self.assertIn('"'+page+'"',installer)
+        self.assertIn('verify_local_api_route '+page+' ',installer)
         self.assertNotIn('SlsLocalWebProbe::targets($probeHost)',method)
         reload=method[method.index('if ($rootChecks)',method.index('hasCanonicalSlsUserCron')):method.index('$dialplanText =')]
         self.assertIn('--private-reload /usr/sbin/runuser -u asterisk --',reload)
@@ -302,7 +307,7 @@ class RootRouteCapture(unittest.TestCase):
                 'ProxyPreserveHost On\nRequestHeader unset X-Client-Verify early\n'
                 'RequestHeader unset X-Client-S-DN early\n')
         paths = ['/admin/config.php', '/api/sls-mass-notify/', '/api/sipnotify/desktop/stream',
-                 '/api/sipnotify/desktop', '/api/sls-mass-notify/sms-callback.php',
+                 '/api/sipnotify/desktop', '/api/sipnotify/desktop/page', '/api/sls-mass-notify/sms-callback.php',
                  '/sls_mass_notify/installer-probe.png', '/mass-notify/']
         php = r"""require $argv[1]; $data=json_decode(stream_get_contents(STDIN),true,16,JSON_THROW_ON_ERROR);
             foreach ($data['paths'] as $path) {
@@ -315,8 +320,9 @@ class RootRouteCapture(unittest.TestCase):
                    '"wss://backend-fixture.invalid/socket"\nProxyPassReverse /epm/ '+destination+'\n')
         for line, denied in [
                 ('', []), ('ProxyPassReverse /admin '+destination, paths[:1]),
-                ('ProxyPassReverse /api/sipnotify/index.php '+destination, paths[2:4]),
-                ('ProxyPassReverse /api/sls-mass-notify/media.php '+destination, [paths[1], paths[5]]),
+                ('ProxyPassReverse /api/sipnotify/index.php '+destination, paths[2:5]),
+                ('ProxyPassReverse /api/sipnotify/desktop/page '+destination, paths[3:5]),
+                ('ProxyPassReverse /api/sls-mass-notify/media.php '+destination, [paths[1], paths[6]]),
                 ('ProxyPassReverse /mass-notify/index.php '+destination, [paths[-1]]),
                 ('ProxyPassReverse / '+destination, paths), ('ProxyPassReverse /epm/ '+destination+' interpolate', paths),
                 ('ProxyPassReverse /epm/../admin '+destination, paths), ('ProxyPassReverse '+destination, paths),

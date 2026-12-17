@@ -32,7 +32,13 @@ final class IncidentLanguages
         if (!$matched) { return []; }
         ksort($groups, SORT_STRING); $out = [];
         foreach ($groups as $locale => $targets) {
-            if (!$targets['extensions'] && !$targets['voice_recipient_ids']) { $targets['audio_mode'] = 'none'; }
+            // A desktop speaks the reviewed translation locally. Only PBX
+            // playback needs a matching Piper model in the language check.
+            $desktopMode = null;
+            if (!$targets['extensions'] && !$targets['voice_recipient_ids']) {
+                if ($targets['desktop_clients']) { $desktopMode = $targets['audio_mode']; }
+                $targets['audio_mode'] = 'none';
+            }
             $cohort = $template; $cohort['delivery'] = $targets; $cohort['escalation']['enabled'] = false;
             $message = IncidentConfig::render($cohort, $fields, $locale);
             if ($drill) {
@@ -40,6 +46,7 @@ final class IncidentLanguages
                 IncidentConfig::drillMessage($message['message']);
             }
             $targets = $speech($targets, $locale);
+            if ($desktopMode !== null) { $targets['audio_mode'] = $desktopMode; }
             $out[] = ['locale'=>$locale, 'title'=>$message['title'], 'message'=>$message['message'], 'delivery'=>$targets];
         }
         return $out;

@@ -177,7 +177,7 @@ final class IncidentService
             if($operation['kind']==='escalation'){
                 if(!in_array(explode('-',$batch['locale'])[0],['en','es','fr','de','pt'],true)&&$batch['locale']!==''){
                     $batch['locale']=$record['language_variant'];$batch['title']=$record['title'];
-                    if(isset($fallbackDelivery['_speech'])&&in_array($batch['delivery']['audio_mode'],['tts','tones_tts'],true))$batch['delivery']['_speech']=$fallbackDelivery['_speech'];
+                    if(isset($fallbackDelivery['_speech']) && ($batch['delivery']['extensions'] || $batch['delivery']['voice_recipient_ids'])&&in_array($batch['delivery']['audio_mode'],['tts','tones_tts'],true))$batch['delivery']['_speech']=$fallbackDelivery['_speech'];
                 }
                 $batch['message']=IncidentConfig::escalationMessage($batch['title'],$this->counts($record),$batch['locale']);
             }
@@ -188,7 +188,7 @@ final class IncidentService
                 $batch['message'] = $translation['message'] ?? $operation['message'];
                 if ($translation === null) {
                     $batch['locale'] = $record['language_variant']; $batch['title'] = $record['title'];
-                    if (isset($fallbackDelivery['_speech']) && in_array($batch['delivery']['audio_mode'],['tts','tones_tts'],true)) { $batch['delivery']['_speech'] = $fallbackDelivery['_speech']; }
+                    if (isset($fallbackDelivery['_speech']) && ($batch['delivery']['extensions'] || $batch['delivery']['voice_recipient_ids']) && in_array($batch['delivery']['audio_mode'],['tts','tones_tts'],true)) { $batch['delivery']['_speech'] = $fallbackDelivery['_speech']; }
                 }
             }
             if ($record['is_test']) { $batch['message']=IncidentConfig::drillMessage($batch['message']); }

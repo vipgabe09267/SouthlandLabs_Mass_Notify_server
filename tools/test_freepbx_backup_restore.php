@@ -206,6 +206,18 @@ namespace {
 		'role' => 'administrator', 'enabled' => true, 'source' => 'database', 'identity' => str_repeat('b', 64),
 	]]];
 	$featureSettings['automations'] = ['schema' => 1, 'rules' => [], 'actions' => []];
+	$featureSettings['desktop_auth_key'] = base64_encode(random_bytes(32));
+	$featureSettings['desktop_clients'] = [[
+		'client_id' => 'cli_west', 'username' => 'west', 'enabled' => '1',
+		'password_enc' => slsInvoke($module, 'encryptDesktopPassword', ['fixture-only', $featureSettings]),
+	]];
+	$featureSettings['live_paging'] = \SLS\MassNotify\LivePagingConfig::normalize([
+		'enabled' => '1', 'extension' => '700', 'groups' => [[
+			'group_id' => 'paging_staff', 'menu_number' => 1, 'name' => 'Staff',
+			'extensions' => [], 'desktop_client_ids' => ['cli_west'], 'allowed_callers' => ['1000'],
+			'pin_hash' => password_hash('0123', PASSWORD_DEFAULT),
+		]],
+	]);
 	$featureRaw = json_encode($featureSettings, JSON_THROW_ON_ERROR);
 	$featureValidated = slsInvoke($module, 'validateNativeBackupConfig', [$featureRaw]);
 	slsAssert($featureValidated['operator_access'] === $featureSettings['operator_access']
@@ -223,6 +235,9 @@ namespace {
 		'raw' => $featureRaw, 'settings' => $featureValidated,
 	], ['raw' => $ledgerRaw, 'data' => $ledger], $timezone->getName(), strtotime('2027-01-01T00:00:00Z')]);
 	$restoredFeatures = json_decode($featureRestored['config_raw'], true);
+	slsAssert($restoredFeatures['live_paging'] === $featureSettings['live_paging']
+		&& $restoredFeatures['desktop_clients'] === $featureSettings['desktop_clients'],
+		'Native restore changed a desktop listener, its group, caller scope or PIN.');
 	slsAssert($restoredFeatures['operator_access']['accounts'][0]['enabled'] === false,
 		'Native restore reactivated an operator account without administrator review.');
 	slsAssert($restoredFeatures['operator_access']['accounts'][0]['identity'] === str_repeat('b', 64)

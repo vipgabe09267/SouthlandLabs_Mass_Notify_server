@@ -184,6 +184,10 @@ class VisualMonitor:
             return 'ready'
         if self.voicemail_recording_current(batch):
             return 'recording'
+        # Every admitted phone leg ended. Only the caller AGI can confirm
+        # a current desktop reservation and open a receive-only capture.
+        if self.group.get('desktop_client_ids'):
+            return 'desktop'
         return 'unavailable'
 
     def voicemail_recording_current(self, batch):

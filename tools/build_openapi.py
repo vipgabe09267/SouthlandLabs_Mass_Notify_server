@@ -68,6 +68,15 @@ def description(documentation=ROOT / "docs"):
             for status in [400, 401, 403, 404, 405, 409, 413, 422, 426, 429, 503]
         }
     )
+    audio_mode = {
+        "enum": ["none", "tones", "tts", "tones_tts"],
+        "description": "Select phone audio and the local desktop tone and speech request. A desktop does not receive PBX voice models or recording files.",
+    }
+    desktop_targets = {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Saved desktop usernames or enrollment IDs. Recipient authorization still applies.",
+    }
     send_properties = {
         "action": {
             "enum": [
@@ -83,11 +92,21 @@ def description(documentation=ROOT / "docs"):
             "items": {"type": "string", "pattern": "^[0-9]{1,20}$"},
         },
         "groups": {"type": "array", "maxItems": 200, "items": {"type": "string"}},
-        "mass_notify": {"type": "boolean"},
-        "tts_audio": {"type": "boolean"},
+        "desktop": {"type": "boolean", "description": "Legacy flag. Use explicit desktop selectors."},
+        "desktop_clients": desktop_targets,
+        "desktop_all": {"type": "boolean"},
+        "phones_all": {"type": "boolean"},
+        "audio_mode": audio_mode,
+        "tts": {"type": "boolean", "description": "Legacy flag used when audio_mode is omitted."},
         "is_test": {"type": "boolean", "default": False},
         "options": {
             "type": "object",
+            "properties": {
+                "audio_mode": audio_mode,
+                "desktop_clients": desktop_targets,
+                "desktop_all": {"type": "boolean"},
+                "phones_all": {"type": "boolean"},
+            },
             "additionalProperties": True,
             "description": "Validated delivery options; see CONTROL_API.md. Authorities and recipients are enforced by the current credential.",
         },
@@ -175,6 +194,28 @@ def description(documentation=ROOT / "docs"):
                 ]
             },
             "image_authentication": {"const": "desktop_basic"},
+            "desktop_audio": {
+                "description": "Per-announcement local cue and speech request for desktop app 1.0.17-beta and later. Missing on older payloads. Never override local mute.",
+                "type": "object",
+                "required": ["schema", "mode", "tone", "tts", "speech_text"],
+                "properties": {
+                    "schema": {"const": 1},
+                    "mode": {"enum": ["none", "tones", "tts", "tones_tts"]},
+                    "tone": {"type": "boolean"},
+                    "tts": {"type": "boolean"},
+                    "speech_text": {"type": "string"},
+                },
+                "oneOf": [
+                    {"properties": {
+                        "mode": {"const": mode},
+                        "tone": {"const": tone},
+                        "tts": {"const": tts},
+                        "speech_text": {"minLength": 1} if tts else {"const": ""},
+                    }}
+                    for mode, tone, tts in (("none", False, False), ("tones", True, False),
+                                            ("tts", False, True), ("tones_tts", True, True))
+                ],
+            },
             "display_expires_at": {
                 "description": "An absolute server deadline, or null/empty when no server display deadline was set. Clients still enforce their maximum announcement lifetime.",
                 "anyOf": [{"type": "null"}, {"const": ""}, {"type": "string", "format": "date-time"}]
@@ -485,7 +526,80 @@ def description(documentation=ROOT / "docs"):
             "description": "Explicit human response, separate from software receipt. The server rechecks current incident and audience authority.",
         }
     }
+    describe_live_paging(api, responses)
     return api, notification
+
+
+def describe_live_paging(api, responses):
+    base = "/api/sipnotify/desktop"
+    header = {
+        "name": "X-SLS-Live-Paging",
+        "in": "header",
+        "required": False,
+        "schema": {"type": "string", "const": "1"},
+        "description": "Send only while this desktop can play live audio. Refresh availability on poll or stream. Keep the header on concurrent receipt and incident requests.",
+    }
+    page_id = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
+    offset = {"type": "integer", "minimum": 0, "maximum": 99999998, "multipleOf": 2}
+    fields = {
+        "page_id": page_id,
+        "title": {"type": "string"},
+        "message": {"type": "string"},
+        "started_at": {"type": "string", "format": "date-time"},
+        "expires_at": {"type": "string", "format": "date-time"},
+        "ended": {"type": "boolean", "description": "Capture has ended. The final audio can still be available."},
+    }
+    live = {
+        "protocol": {"const": 1},
+        "chunk_path": {"const": base + "/page"},
+        "encoding": {"const": "pcm_s16le"},
+        "sample_rate_hz": {"const": 16000},
+        "channels": {"const": 1},
+        "poll_interval_ms": {"const": 1000},
+        "window_seconds": {"const": 8},
+        "pages": {"type": "array", "items": {"type": "object", "required": list(fields), "properties": fields}},
+    }
+    audio = {
+        "ok": {"const": True},
+        "page_id": page_id,
+        "offset": offset,
+        "next_offset": offset,
+        "discontinuity": {"type": "boolean", "description": "The requested cursor fell behind the audio window. Drop stale queued audio."},
+        "ended": {"type": "boolean", "description": "Consume this chunk, including a nonempty final chunk, then stop."},
+        "pcm_base64": {"type": "string", "contentEncoding": "base64", "maxLength": 341336},
+    }
+    for key, properties in [("DesktopLivePaging", live), ("DesktopPageAudio", audio)]:
+        api["components"]["schemas"][key] = {
+            "type": "object", "required": list(properties), "properties": properties
+        }
+    snapshot = {"$ref": "#/components/schemas/DesktopLivePaging"}
+    poll = api["paths"][base]["get"]
+    poll["parameters"].append(header)
+    poll["responses"] = json.loads(json.dumps(responses))
+    poll["responses"]["200"]["content"]["application/json"]["schema"]["properties"] = {"live_paging": snapshot}
+    stream = api["paths"][base + "/stream"]["get"]
+    stream["parameters"].append(header)
+    stream["x-sls-live-paging"] = snapshot
+    stream["description"] = "Opted-in listeners receive an extra live_paging event at connection and on changes. It has no event ID and never advances the notification cursor."
+    api["paths"][base + "/page"] = {
+        "get": {
+            "operationId": "getDesktopPageAudio",
+            "description": "Read recent mono 16 kHz signed little-endian PCM. Begin at offset 0, then use next_offset in bytes. A 404 ends playback. No journal entry or acknowledgement.",
+            "security": [{"DesktopLogin": []}],
+            "parameters": [
+                dict(header, required=True),
+                {"name": "page_id", "in": "query", "required": True, "schema": page_id},
+                {"name": "offset", "in": "query", "required": True, "schema": offset},
+            ],
+            "responses": {
+                **responses,
+                "200": {
+                    "description": "At most eight seconds of recent PCM. An empty chunk can mean capture is still active.",
+                    "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DesktopPageAudio"}}},
+                },
+            },
+        }
+    }
 
 
 def main():

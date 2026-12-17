@@ -57,6 +57,11 @@ $spoken = $template; $spoken['delivery']['audio_mode']='tts';
 incident_check(IncidentConfig::render($spoken,['location'=>'Norte'],'es-mx')['message']==='Salga de Norte.', 'Reviewed Spanish speech changed or lost its field.');
 $unsupported = $spoken; $unsupported['language_variants'][0]['locale']='ja';
 incident_reject(static fn()=>IncidentConfig::render($unsupported,['location'=>'North'],'ja'), 'Unsupported speech language was silently sent to another voice.');
+$desktopVariant=$unsupported;
+$desktopVariant['delivery']['extensions']=[];
+incident_check(IncidentConfig::render($desktopVariant,['location'=>'North'],'ja')['title']==='Evacuar North',
+    'Desktop-only translation required a PBX speech model.');
+
 $spoken['language_variants'][0]['locale']='en-us'; $spoken['language_variants'][0]['title']='Leave {{location}}';
 incident_check(IncidentConfig::render($spoken,['location'=>'North'],'en-us')['title']==='Leave North', 'Language selection started silently guessing or translating content.');
 foreach ([['schema' => 2], ['templates' => [['id' => 'bad']]], ['extra' => true], ['templates' => 'bad']] as $bad) {

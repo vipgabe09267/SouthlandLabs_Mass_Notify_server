@@ -145,8 +145,20 @@ trait SlsIncidents
                 && strtotime($context['expires_at'])>time() && $context['expires_at']===gmdate('c',strtotime($operation['claimed_at'])+600);
         } catch (\Throwable $error) { return false; }
     }
-    private static function requireIncidentTone(array $delivery): void
+    private static function requireIncidentTone(array $delivery, array $groups = []): void
     {
+        if (!$delivery['extensions'] && !$delivery['voice_recipient_ids']) {
+            $local = (bool)$delivery['desktop_clients'];
+            foreach ($delivery['group_ids'] as $id) {
+                $group = $groups[$id] ?? null;
+                if (!$group || !empty($group['extensions']) || !empty($group['voice_recipient_ids'])) {
+                    $local = false;
+                    break;
+                }
+                $local = $local || !empty($group['desktop_clients']);
+            }
+            if ($local) { return; }
+        }
         if ($delivery['audio_mode']==='tones' && $delivery['opening_tone']==='' && $delivery['closing_tone']==='') {
             throw new \InvalidArgumentException('Select an opening or closing tone for Tones only, or choose another phone audio mode.');
         }
@@ -156,7 +168,6 @@ trait SlsIncidents
     protected function freezeIncidentDelivery(array $delivery, string $locale = '', bool $freezeSpeech = true): array
     {
         $delivery = IncidentConfig::delivery($delivery); $settings = $this->getActiveSettings();
-        self::requireIncidentTone($delivery);
         $groups = array_column($this->getAnnouncementGroups(), null, 'id');
         foreach ($delivery['group_ids'] as $id) {
             if (!isset($groups[$id])) { throw new \InvalidArgumentException('A saved incident group no longer exists. Update its template.'); }
@@ -169,6 +180,10 @@ trait SlsIncidents
             }
         }
         $delivery['group_ids'] = [];
+        self::requireIncidentTone($delivery);
+        if (!$delivery['extensions'] && !$delivery['voice_recipient_ids'] && $delivery['desktop_clients']) {
+            $delivery['opening_tone'] = $delivery['closing_tone'] = '';
+        }
         $extensions = array_map('strval', $this->getConfiguredPjsipExtensionNumbers());
         if (array_diff($delivery['extensions'], $extensions)) { throw new \InvalidArgumentException('An incident phone extension no longer exists. Update its template.'); }
         $identities = ['desktop_clients' => [], 'voice_recipient_ids' => [], 'webhook_ids' => [], 'email_recipient_ids' => [], 'sms_recipient_ids' => [],'browser_recipient_ids'=>[],'connector_ids'=>[]];
@@ -217,7 +232,8 @@ trait SlsIncidents
         }
         foreach ($identities as &$map) { ksort($map); } unset($map);
         $frozen = IncidentConfig::delivery($delivery) + ['_identities' => $identities];
-        if ($freezeSpeech && in_array($delivery['audio_mode'], ['tts', 'tones_tts'], true)) {
+        if ($freezeSpeech && ($delivery['extensions'] || $delivery['voice_recipient_ids'])
+            && in_array($delivery['audio_mode'], ['tts', 'tones_tts'], true)) {
             $frozen['_speech'] = $this->incidentSpeechSnapshot($locale, $settings);
         }
         return $frozen;
@@ -374,13 +390,14 @@ trait SlsIncidents
             if (!$this->isSetupComplete($this->getActiveSettings())) { throw new \InvalidArgumentException($this->getSetupRequiredMessage()); }
             if (($input['id'] ?? '') === '') { $input['id'] = 'tpl_' . bin2hex(random_bytes(12)); }
             $template = IncidentConfig::template($input);
-            self::requireIncidentTone($template['delivery']);
+            $settings = $this->getPendingSettings() ?? $this->getActiveSettings();
+            $groups = array_column($settings['announcement_groups'] ?? [], null, 'id');
+            self::requireIncidentTone($template['delivery'], $groups);
             if ($template['escalation']['enabled']) {
                 foreach (IncidentConfig::escalationSteps($template['escalation']) as $step) {
-                    self::requireIncidentTone($step['delivery']);
+                    self::requireIncidentTone($step['delivery'], $groups);
                 }
             }
-            $settings = $this->getPendingSettings() ?? $this->getActiveSettings();
             $workflow = IncidentConfig::normalize($settings['incident_workflows'] ?? []);
             $rows = $workflow['templates']; $found = false;
             foreach ($rows as &$row) { if ($row['id'] === $template['id']) { $row = $template; $found = true; break; } }
@@ -506,7 +523,11 @@ trait SlsIncidents
         $choices = ['extensions' => [], 'desktop_clients' => [], 'group_ids' => [], 'voice_recipient_ids' => [], 'webhook_ids' => [], 'email_recipient_ids' => [], 'sms_recipient_ids' => []];
         foreach ($this->getExtensionNameMap() as $id => $name) { $choices['extensions'][] = ['id' => (string)$id, 'name' => $id . ' · ' . $name]; }
         foreach ($this->getDesktopClients($settings) as $row) { if (!empty($row['enabled'])) { $choices['desktop_clients'][] = ['id' => $row['username'], 'name' => $row['name'] . ' · ' . $row['username']]; } }
-        foreach ($this->getAnnouncementGroups() as $row) { $choices['group_ids'][] = ['id' => $row['id'], 'name' => $row['name']]; }
+        foreach ($this->getAnnouncementGroups() as $row) {
+            $choices['group_ids'][] = ['id' => $row['id'], 'name' => $row['name'],
+                'phone_audio' => !empty($row['extensions']) || !empty($row['voice_recipient_ids']),
+                'desktop_audio' => !empty($row['desktop_clients'])];
+        }
         foreach ($this->outboundVoiceTargets($settings) as $id => $row) { $choices['voice_recipient_ids'][] = ['id' => $id, 'name' => $row['name'] ?? $id]; }
         foreach ($this->normalizeWebhookDestinations($settings['announcement_webhooks'] ?? [], 'announcement') as $row) { if (!empty($row['enabled'])) { $choices['webhook_ids'][] = ['id' => $row['id'], 'name' => $row['name']]; } }
         $emailNames = array_column((array)($settings['announcement_email']['recipients'] ?? []), 'name', 'id');

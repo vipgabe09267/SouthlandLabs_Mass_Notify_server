@@ -79,6 +79,12 @@ register_shutdown_function(static function () use (&$finished, &$store, &$phase,
 });
 try {
     slsAnnouncementRequireRuntimeAccount($arguments);
+    if ($reconcile) {
+        try {
+            require_once __DIR__ . '/sls_desktop_paging.php';
+            (new \SLS\MassNotify\DesktopPaging())->sweep();
+        } catch (Throwable $error) { error_log('SLL desktop paging cleanup unavailable'); }
+    }
     require_once __DIR__ . '/sls_announcement_jobs.php';
     $store = new SlsAnnouncementJobStore();
     $authorityExpiry=0;

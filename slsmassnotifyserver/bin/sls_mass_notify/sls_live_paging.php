@@ -75,7 +75,7 @@ final class LivePagingConfig
         $ids = []; $numbers = [];
         foreach ($config['groups'] as &$row) {
             if (!is_array($row) || array_diff(array_keys($row), ['group_id', 'menu_number', 'require_pin', 'pin_length', 'pin_hash',
-                'name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message', 'allow_external', 'external_callers'])) {
+                'name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message', 'allow_external', 'external_callers', 'desktop_client_ids'])) {
                 throw new \InvalidArgumentException('Unknown paging group configuration field.');
             }
             $row = array_replace(['require_pin' => '1', 'pin_length' => 4, 'pin_hash' => ''], $row);
@@ -110,8 +110,23 @@ final class LivePagingConfig
             }
             if (self::isStandalone($row)) {
                 $row['name'] = self::groupName($row['name'] ?? null);
-                $row['extensions'] = self::extensionList($row['extensions'] ?? null, true, 'Paging audio recipients');
+                $ids = array_key_exists('desktop_client_ids', $row) ? $row['desktop_client_ids'] : [];
+                if (!is_array($ids) || !array_is_list($ids) || count($ids) > 1000) {
+                    throw new \InvalidArgumentException('Choose up to 1,000 enrolled desktops for live paging.');
+                }
+                $seen = [];
+                foreach ($ids as $id) {
+                    if (!is_string($id) || !preg_match('/^[a-z0-9_-]{1,32}$/D', $id) || isset($seen[$id])) {
+                        throw new \InvalidArgumentException('Select each live paging desktop once by its saved client ID.');
+                    }
+                    $seen[$id] = true;
+                }
+                if (!$ids) { unset($row['desktop_client_ids']); }
+                $row['extensions'] = self::extensionList($row['extensions'] ?? null, !$ids, 'Paging audio recipients');
                 $row['notify_extensions'] = self::extensionList($row['notify_extensions'] ?? [], false, 'Paging text recipients');
+                if (!$row['extensions'] && $row['notify_extensions']) {
+                    throw new \InvalidArgumentException('Phone text follows a connected audio phone. Add an audio phone or clear the phone text selection.');
+                }
                 $row['allowed_callers'] = self::extensionList($row['allowed_callers'] ?? null, true, 'Authorized group callers');
                 $message = $row['text_message'] ?? 'Live page in progress.';
                 if (!is_string($message) || trim($message) === '' || strlen($message) > 1000
@@ -127,6 +142,24 @@ final class LivePagingConfig
             throw new \InvalidArgumentException('Choose a paging extension, authorized callers, and at least one paging group before enabling live paging.');
         }
         return $config;
+    }
+
+    /** Assignments follow enrollment IDs, never a newly reused username or a whole fleet. */
+    public static function checkDesktopAssignments(array $paging, array $settings): void
+    {
+        $enabled = [];
+        foreach ($settings['desktop_clients'] ?? [] as $client) {
+            if (empty($client['enabled']) || !is_string($client['client_id'] ?? null)) { continue; }
+            $id = $client['client_id'];
+            $enabled[$id] = !isset($enabled[$id]);
+        }
+        foreach ($paging['groups'] ?? [] as $group) {
+            foreach ($group['desktop_client_ids'] ?? [] as $id) {
+                if (empty($enabled[$id])) {
+                    throw new \InvalidArgumentException('A live paging desktop is missing, disabled or duplicated. Update the desktop selection in Paging.');
+                }
+            }
+        }
     }
 
     /** Persist complete international numbers; never prefix, wildcard or suffix matches. */
@@ -173,7 +206,7 @@ final class LivePagingConfig
 
     public static function isStandalone(array $row): bool
     {
-        return (bool)array_intersect(['name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message'], array_keys($row));
+        return (bool)array_intersect(['name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message', 'desktop_client_ids'], array_keys($row));
     }
 
     private static function groupName($value): string
@@ -249,6 +282,9 @@ final class LivePagingConfig
             'unavailable' => 'Paging is unavailable. Please contact your PBX administrator.',
             'denied' => 'You are not authorized to perform that function.'];
         foreach (self::resolvedGroups($config, $groups) as $row) {
+            if (!empty($row['desktop_client_ids'])) {
+                $texts['no_desktops'] = 'No desktop listeners are available. Open the desktop app and turn on live paging, then try again.';
+            }
             $texts['internal_group_' . $row['menu_number']] = 'For ' . $row['name'] . ', press ' . $row['menu_number'] . ', then pound.';
         }
         if (($config['external_access'] ?? '0') === '1') {
@@ -473,6 +509,61 @@ class LivePagingAgi
     public function recordOnly(int $duration): void
     {
         $this->command('EXEC Wait ' . self::quote((string)$duration), $duration + 15);
+    }
+
+    private ?DesktopPaging $desktopLease = null;
+    private string $desktopStatus = 'not_requested';
+
+    protected function desktopPagingStorage(): DesktopPaging
+    {
+        require_once __DIR__ . '/sls_desktop_paging.php';
+        return new DesktopPaging();
+    }
+
+    public function prepareDesktopAudio(array $settings, string $groupId, string $owner, int $deadline): bool
+    {
+        try {
+            $storage = $this->desktopPagingStorage();
+            if (!$storage->listening($settings,$groupId)) { $this->desktopStatus = 'no_listener'; return false; }
+            if (!$storage->reserve($settings,$groupId,$owner,$deadline)) { $this->desktopStatus = 'busy'; return false; }
+            $this->desktopLease = $storage;
+            $this->desktopStatus = 'reserved';
+            return true;
+        } catch (\Throwable $error) { $this->desktopStatus = 'unavailable'; return false; }
+    }
+
+    /** Start after the PIN and final ready check, before opening caller input.
+     * The phone bridge, voicemail mix and caller-only cue are never forwarded.
+     */
+    public function captureDesktopAudio(array $settings, string $groupId, string $owner): bool
+    {
+        try {
+            $storage = $this->desktopPagingStorage();
+            if (!$storage->listening($settings,$groupId)) { return false; }
+            $path = $storage->capturePath($settings,$groupId,$owner);
+            if ($path === null) { return false; }
+            $this->command('SET VARIABLE SLS_DESKTOP_MIX_ID ""');
+            $reply = $this->command('EXEC MixMonitor ' . self::quote(',r(' . $path . ')i(SLS_DESKTOP_MIX_ID)'));
+            return preg_match('/^200 result=0(?:\s.*)?$/D',$reply) === 1
+                && preg_match('/^[A-Za-z0-9_-]{1,80}$/D',$this->variable('${SLS_DESKTOP_MIX_ID}')) === 1;
+        } catch (\Throwable $error) { return false; }
+    }
+
+    public function finishDesktopAudio(): string
+    {
+        if (!$this->desktopLease) { return $this->desktopStatus; }
+        try {
+            // Hangup normally closes the monitor itself. Stop only this
+            // monitor if the caller channel remains after Page returns.
+            $mix = $this->variable('${SLS_DESKTOP_MIX_ID}');
+            if (preg_match('/^[A-Za-z0-9_-]{1,80}$/D',$mix)) {
+                $this->command('EXEC StopMixMonitor ' . self::quote($mix), 2);
+            }
+        } catch (\Throwable $error) { /* Caller already disconnected. */ }
+        $this->desktopStatus = $this->desktopLease->captured() ? 'captured' : 'no_audio';
+        $this->desktopLease->finish();
+        $this->desktopLease = null;
+        return $this->desktopStatus;
     }
 
     public function startVoicemailRecording(array $admission, int $duration): array
@@ -962,6 +1053,40 @@ final class LivePagingSession
         return $targets;
     }
 
+    /** With no phone leg there is no conference callback. Keep the caller
+     * muted through the cue and check the protected configuration again.
+     */
+    private function pageDesktops(array $settings, array $group, array $prompts, int $duration): array
+    {
+        $deadline = time() + $duration;
+        $owner = bin2hex(random_bytes(16));
+        $id = $group['group_id'];
+        if (!$this->agi->prepareDesktopAudio($settings,$id,$owner,$deadline)) {
+            $status = $this->agi->finishDesktopAudio();
+            $this->agi->play($prompts[$status === 'no_listener' ? 'no_desktops' : ($status === 'busy' ? 'busy' : 'unavailable')]);
+            return ['status'=>'desktop_page_unavailable','desktop_page'=>$status];
+        }
+        try {
+            $this->agi->autoHangup($duration);
+            if (!$this->agi->preparePageInput()) { return ['status'=>'paging_input_gate_unavailable']; }
+            $this->agi->play($prompts['ready']);
+            if (!$this->agi->playReadyTone()) { return ['status'=>'paging_ready_gate_unavailable']; }
+            try {
+                $current = ($this->settingsLoader)();
+                $opened = time() < $deadline && RuntimeState::running($current)
+                    && ($current['live_paging'] ?? null) === $settings['live_paging']
+                    && $this->agi->captureDesktopAudio($current,$id,$owner)
+                    && $this->agi->openPageInput();
+            } finally { $stopped = $this->agi->stopReadyTone(); }
+            if (!$opened || !$stopped) {
+                $this->agi->play($prompts['unavailable']);
+                return ['status'=>'desktop_page_unavailable'];
+            }
+            $this->agi->recordOnly(max(1,$deadline-time()));
+        } finally { $desktop = $this->agi->finishDesktopAudio(); }
+        return ['status'=>'page_ended','desktop_page'=>$desktop,'group_id'=>$id];
+    }
+
     public function run(): array
     {
         $settings = ($this->settingsLoader)();
@@ -1066,6 +1191,10 @@ final class LivePagingSession
             $dial = array_merge($dial, $contacts);
         }
         $dial = array_values(array_unique($dial));
+        $desktopRequested = !empty($group['desktop_client_ids']);
+        if ($desktopRequested && (!$recipients || (!$dial && ($config['voicemail_enabled'] ?? '1') !== '1'))) {
+            return $this->pageDesktops($fresh,$group,$prompts,$config['max_duration_seconds']);
+        }
         if (!$dial && ($config['voicemail_enabled'] ?? '1') !== '1') {
             $this->agi->play($prompts['no_receivers']);
             return ['status' => 'no_reachable_recipients', 'group_id' => $group['group_id'],
@@ -1087,6 +1216,9 @@ final class LivePagingSession
             }
             $admission = $this->agi->admitPhones($recipients, $caller['extension'], $group['group_id']);
             if (!$admission) {
+                if ($desktopRequested && !$dial && $this->agi->admissionFailure() === 'phone_no_registered_contacts') {
+                    return $this->pageDesktops($admissionSettings,$group,$prompts,$config['max_duration_seconds']);
+                }
                 $this->agi->play($prompts[$this->agi->admissionFailure() === 'phone_no_registered_contacts' ? 'no_receivers' : 'unavailable']);
                 $result = ['status' => 'phone_admission_rejected'];
                 if ($this->agi->admissionFailure() !== '') { $result['phone_admission_error'] = $this->agi->admissionFailure(); }
@@ -1141,13 +1273,14 @@ final class LivePagingSession
                 $this->agi->page(implode('&', $dial), $answerTimeout, $config['max_duration_seconds']);
             }
         } finally {
+            $desktop = $this->agi->finishDesktopAudio();
             try { $completion = $this->agi->finishGroupNotification(); }
             catch (\Throwable $error) { $completion = ['status' => 'failed']; }
             $this->state->release($claim);
         }
         return ['status' => 'page_ended', 'group_id' => $group['group_id'], 'requested_recipients' => count($recipients),
             'unavailable_recipients' => $unavailable, 'dialed_contacts' => count($dial), 'text_notification' => $notification,
-            'text_completion' => $completion, 'voicemail' => $voicemail ?? ['status' => 'not_requested']];
+            'text_completion' => $completion, 'desktop_page' => $desktop, 'voicemail' => $voicemail ?? ['status' => 'not_requested']];
         } finally { $this->state->releaseCallSlot(); }
     }
 }

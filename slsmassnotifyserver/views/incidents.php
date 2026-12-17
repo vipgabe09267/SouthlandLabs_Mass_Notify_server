@@ -86,15 +86,22 @@ async function call(action,payload){const request=new URLSearchParams({slsmassno
 function navigate(result){if(result.id)location.href='config.php?display=slsmassnotifyserver_incidents&incident_id='+encodeURIComponent(result.id);else location.reload();}
 form.addEventListener('submit',async e=>{e.preventDefault();if(busy||!handler||!form.reportValidity())return;busy=true;submit.disabled=true;status('Saving the request and checking its result…',true);try{await handler();}catch(error){status(error.name==='AbortError'?'The request timed out before confirmation. Keep this form open and retry with its same request identifier, or inspect the incident. Do not create another send.':error.message,true);}finally{busy=false;submit.disabled=false;if(!modal.hidden)submit.focus();}});
 function deliveryEditor(parent,current,title){current=current||{};const section=node('div',{class:'sls-inc-section'});section.append(node('h3',{},title));const grid=node('div',{class:'sls-inc-grid'});section.append(grid);parent.append(section);const controls={};[['extensions','Phone extensions'],['desktop_clients','Desktop clients'],['group_ids','Saved announcement groups'],['voice_recipient_ids','External voice recipients'],['webhook_ids','Webhook destinations'],['email_recipient_ids','Announcement email recipients'],['sms_recipient_ids','SMS recipients'],['browser_recipient_ids','Browser subscribers · Labs'],['connector_ids','Notification connectors · Labs']].forEach(pair=>{const n=node('select',{multiple:'multiple','aria-label':pair[1]});(data.choices[pair[0]]||[]).forEach(row=>{const o=node('option',{value:row.id},row.name);o.selected=(current[pair[0]]||[]).includes(row.id);n.append(o);});(current[pair[0]]||[]).filter(value=>!(data.choices[pair[0]]||[]).some(row=>row.id===value)).forEach(value=>{const o=node('option',{value},'Unavailable saved target · '+value);o.selected=true;n.append(o);});controls[pair[0]]=field(grid,pair[1],n,'Select the exact intended audience. No selection means this channel is unused.');const wrap=n.parentElement,search=node('input',{type:'text',placeholder:'Find destinations…','aria-label':'Find '+pair[1]});search.style.marginBottom='7px';wrap.insertBefore(search,n);search.addEventListener('input',()=>Array.from(n.options).forEach(o=>o.hidden=!o.textContent.toLowerCase().includes(search.value.toLowerCase())));const actions=node('div',{class:'sls-inc-actions',style:'margin-top:7px'}),all=node('button',{type:'button',class:'btn btn-default btn-sm'},'Select visible'),clear=node('button',{type:'button',class:'btn btn-default btn-sm'},'Clear selection'),count=node('span',{class:'sls-inc-muted'});function recount(){count.textContent=n.selectedOptions.length+' selected';}all.addEventListener('click',()=>{Array.from(n.options).filter(o=>!o.hidden).forEach(o=>o.selected=true);recount();});clear.addEventListener('click',()=>{Array.from(n.options).forEach(o=>o.selected=false);recount();});n.addEventListener('change',recount);recount();actions.append(all,clear,count);wrap.append(actions);});
- const mode=controls.audio_mode=field(grid,'Phone audio',select([
+ const mode=controls.audio_mode=field(grid,'Phone and desktop audio',select([
   ['none','No audio'],['tones','Tones only'],['tts','Speech only'],['tones_tts','Tones and speech']
- ],current.audio_mode||'none'),'Selecting a tone adds it to phone audio. Choosing Speech only or No audio clears both tones.');
+ ],current.audio_mode||'none'),'Desktop app 1.0.17-beta and later uses its own tone and voice. Older apps may still read the message. Recordings apply to calls. Speech only and No audio clear both recordings.');
  const tones=['opening_tone','closing_tone'].map(key=>{
   const options=[['','No tone']].concat(data.tones.map(t=>[t,t]));
   return controls[key]=field(grid,key==='opening_tone'?'Opening tone':'Closing tone',select(options,current[key]||''));
  });
  const hasTone=()=>tones.some(t=>t.value!=='');
- const validateTones=()=>mode.setCustomValidity(mode.value==='tones'&&!hasTone()?'Select an opening or closing tone for Tones only.':'');
+ const localCue=()=>{
+  if(controls.extensions.selectedOptions.length||controls.voice_recipient_ids.selectedOptions.length)return false;
+  const groups=Array.from(controls.group_ids.selectedOptions,option=>(data.choices.group_ids||[]).find(group=>group.id===option.value));
+  return groups.every(group=>group&&group.phone_audio===false)
+   && (controls.desktop_clients.selectedOptions.length>0||groups.some(group=>group.desktop_audio===true));
+ };
+ const validateTones=()=>mode.setCustomValidity(mode.value==='tones'&&!localCue()&&!hasTone()?'Select an opening or closing tone for Tones only.':'');
+ ['desktop_clients','extensions','voice_recipient_ids','group_ids'].forEach(key=>controls[key].addEventListener('change',validateTones));
  // Match the effective delivery of templates saved by older incident editors.
  if(mode.value==='tts'&&hasTone())mode.value='tones_tts';
  validateTones();

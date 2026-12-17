@@ -433,6 +433,82 @@ $independent['announcement_groups'] = [];
 $independent['live_paging'] = LivePagingConfig::normalize(['enabled' => '1', 'extension' => '700', 'allowed_callers' => [],
     'groups' => [['group_id' => 'paging_staff', 'menu_number' => 1, 'name' => 'Staff', 'extensions' => ['1001', '1002'],
         'allowed_callers' => ['1000'], 'pin_hash' => $settings['live_paging']['groups'][0]['pin_hash']]]]);
+require_once dirname(__DIR__) . '/slsmassnotifyserver/bin/sls_mass_notify/sls_desktop_paging.php';
+class DesktopOnlyAgi extends PagingFixtureAgi
+{
+    public string $base;
+    public bool $mediaWorks=true;
+    public ?string $audioPath=null;
+    protected function desktopPagingStorage(): \SLS\MassNotify\DesktopPaging
+    {
+        return new \SLS\MassNotify\DesktopPaging($this->base.'/ram',$this->base.'/presence.json');
+    }
+    protected function command(string $command, int $timeout = 5): string
+    {
+        if (str_starts_with($command,'EXEC MixMonitor ')) {
+            paging_check(preg_match('#^EXEC MixMonitor ",r\((/[^)]+\.sln16)\)i\(SLS_DESKTOP_MIX_ID\)"$#D',$command,$match)===1,
+                'Desktop capture did not use only the caller receive channel.');
+            $this->calls[]=['capture'];
+            if(!$this->mediaWorks){return '200 result=-1';}
+            $this->audioPath=$match[1];
+        }
+        return parent::command($command,$timeout);
+    }
+    public function variable(string $expression): string
+    {
+        if ($expression==='$'.'{SLS_DESKTOP_MIX_ID}' && $this->audioPath) { return 'node1'; }
+        return parent::variable($expression);
+    }
+    public function playReadyTone(): bool { $this->calls[]=['cue'];return true; }
+    public function openPageInput(): bool { $this->calls[]=['unmute'];return true; }
+    public function stopReadyTone(): bool { $this->calls[]=['end_cue'];return true; }
+    public function recordOnly(int $duration): void
+    {
+        $this->calls[]=['listening'];
+        paging_check($this->audioPath!==null,'No prepared stream at microphone release.');
+        file_put_contents($this->audioPath,'ABCD');
+    }
+}
+$pcPage=$independent;
+$pcPage['live_paging']['groups'][0]['extensions']=[];
+$pcPage['live_paging']['groups'][0]['desktop_client_ids']=['cli_west'];
+$pcPage['desktop_clients']=[['username'=>'west','client_id'=>'cli_west','enabled'=>'1']];
+foreach (['ok','offline','denied','removed','left','no_capture','no_phones'] as $case) {
+    $fixture = $pcPage;
+    if ($case==='no_phones') {
+        $fixture['live_paging']['groups'][0]['extensions']=['1001'];
+        $fixture['live_paging']['voicemail_enabled']='0';
+    }
+    $agi = new DesktopOnlyAgi($case==='no_phones'?array_filter($variables,static fn($v)=>!str_contains($v,'sip:')):$variables,
+        $case==='denied'?['1','1234','1234','1234']:['1','0123']);
+    $agi->mediaWorks=$case!=='no_capture';
+    $reads=0;
+    [$session,$state,$directory]=$newSession($agi,$fixture,'desktop-'.$case,static function ()use(&$reads,$fixture,$case,$agi){
+        if ($case==='left' && $reads===2) { file_put_contents($agi->base.'/presence.json','{}'); }
+        if(++$reads>=3 && $case==='removed'){$fixture['live_paging']['groups'][0]['desktop_client_ids']=[];}
+        return $fixture;
+    });
+    $agi->base=$directory;
+    if ($case!=='offline') {
+        file_put_contents($directory.'/presence.json',json_encode(['west'=>['client_id'=>'cli_west',
+            'client_report'=>['reported_at'=>gmdate('c'),'live_paging'=>1]]],JSON_THROW_ON_ERROR));
+    }
+    $result=$session->run();
+    $steps=array_column($agi->calls,0);
+    paging_check(!array_intersect($steps,['page','admission','notify']), 'Desktop-only page routed to phone middleware.');
+    if(in_array($case,['ok','no_phones'],true)){
+        paging_check($result['status']==='page_ended' && $result['desktop_page']==='captured'
+            && array_values(array_intersect($steps,['cue','capture','unmute','end_cue','listening']))===['cue','capture','unmute','end_cue','listening'],
+            'Ready tone, desktop audio and microphone order changed for '.$case.' '.json_encode($result));
+        $reader = new \SLS\MassNotify\DesktopPaging($directory.'/ram');
+        $pages=$reader->discover($fixture,$pcPage['desktop_clients'][0]);
+        paging_check(count($pages)===1 && $pages[0]['ended']===true,'Desktop page was not finalized on hangup.');
+    }else{
+        paging_check(!in_array('unmute',$steps,true) && !in_array('listening',$steps,true), 'Desktop gate opened for '.$case);
+        if($case!=='no_capture'){paging_check(!in_array('capture',$steps,true),'Desktop capture started too soon for '.$case);}
+    }
+}
+echo "Desktop-only and unreachable phone fallback, recent opt-in, caller PIN, revision, microphone gate and hangup passed.\n";
 $independentGroup = $independent['live_paging']['groups'][0];
 paging_check($independentGroup['require_pin'] === '1' && $independentGroup['pin_length'] === 4
     && $independentGroup['text_message'] === 'Live page in progress.' && $independentGroup['notify_extensions'] === [], 'Independent group defaults changed');
@@ -534,6 +610,42 @@ $newRow = $independentGroup; unset($newRow['pin_hash']);
 $newRow['group_id'] = ''; $newRow['pin'] = '0042';
 $independentPost['groups'] = json_encode([$newRow]);
 $independentPost['allowed_callers'] = '[]';
+$pc = clone $module;
+$pc->settings['desktop_clients'] = [
+    ['client_id'=>'cli_west','username'=>'west','enabled'=>'1'],
+    ['client_id'=>'cli_east','username'=>'east','enabled'=>'0'],
+];
+$deskRow = $newRow;
+$deskRow['extensions']=[]; $deskRow['notify_extensions']=[];
+$deskRow['desktop_client_ids']=['cli_west'];
+$deskPost=$independentPost;
+$deskPost['groups']=json_encode([$deskRow],JSON_THROW_ON_ERROR);
+$deskResult=$pc->saveLivePagingSettings($deskPost);
+paging_check($deskResult['success'], 'Desktop paging save failed '.json_encode($deskResult));
+$stored=$pc->saved['live_paging']['groups'][0];
+paging_check($stored['extensions']===[] && $stored['desktop_client_ids']===['cli_west'], 'Desktop-only group widened the selected audience.');
+paging_check(LivePagingConfig::normalize($pc->saved['live_paging'])===$pc->saved['live_paging'], 'Desktop-only group normalization was not idempotent.');
+$pc->settings=$pc->saved;
+$edited=$stored;unset($edited['pin_hash']);$edited['pin']='';
+$edited['extensions']=['1001'];
+$deskPost['groups']=json_encode([$edited],JSON_THROW_ON_ERROR);
+paging_check($pc->saveLivePagingSettings($deskPost)['success'] && $pc->saved['live_paging']['groups'][0]['desktop_client_ids']===['cli_west'], 'Mixed page lost its selected desktop.');
+foreach ([null, 'cli_west', ['cli_east'], ['cli_missing'], ['cli_west','cli_west'], [4], ['CLI_WEST'], ['*'], [str_repeat('a',33)]] as $invalid) {
+    $bad=$edited;$bad['desktop_client_ids']=$invalid;$deskPost['groups']=json_encode([$bad],JSON_THROW_ON_ERROR);
+    paging_check(!$pc->saveLivePagingSettings($deskPost)['success'], 'Invalid or disabled desktop endpoint accepted.');
+}
+unset($edited['desktop_client_ids']);
+$deskPost['groups']=json_encode([$edited],JSON_THROW_ON_ERROR);
+paging_check(!$pc->saveLivePagingSettings($deskPost)['success'], 'Truncated group silently removed desktop recipients.');
+$edited['desktop_client_ids']=[];$deskPost['groups']=json_encode([$edited],JSON_THROW_ON_ERROR);
+paging_check($pc->saveLivePagingSettings($deskPost)['success'] && empty($pc->saved['live_paging']['groups'][0]['desktop_client_ids']), 'Explicit desktop removal failed.');
+$pc->settings['desktop_clients'][0]['client_id']='cli_replacement';
+$deskPost['groups']=json_encode([$deskRow],JSON_THROW_ON_ERROR);
+paging_check(!$pc->saveLivePagingSettings($deskPost)['success'], 'A recreated username inherited a live page.');
+$deskRow['notify_extensions']=['1001'];
+$pc->settings['desktop_clients'][0]['client_id']='cli_west';
+$deskPost['groups']=json_encode([$deskRow],JSON_THROW_ON_ERROR);
+paging_check(!$pc->saveLivePagingSettings($deskPost)['success'], 'Phone text has no bridge to follow on desktop-only pages.');
 $saved = $module->saveLivePagingSettings($independentPost);
 paging_check($saved['success'], 'Bounded JSON independent group save failed');
 $savedRow = $module->saved['live_paging']['groups'][0];

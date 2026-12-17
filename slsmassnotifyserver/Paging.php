@@ -219,7 +219,7 @@ trait SlsLivePaging
             $rows = [];
             foreach ($next['groups'] as $row) {
                 if (!is_array($row) || array_diff(array_keys($row), ['group_id', 'menu_number', 'require_pin', 'pin_length', 'pin',
-                    'name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message', 'allow_external', 'external_callers'])) {
+                    'name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message', 'allow_external', 'external_callers', 'desktop_client_ids'])) {
                     throw new \InvalidArgumentException(_('Invalid live paging group form field.'));
                 }
                 $groupId = $row['group_id'] ?? '';
@@ -230,6 +230,9 @@ trait SlsLivePaging
                 // reference through an incomplete or truncated form submission.
                 if (LivePagingConfig::isStandalone($saved) && !LivePagingConfig::isStandalone($row)) {
                     throw new \InvalidArgumentException(_('The saved paging group is missing its independent group fields.'));
+                }
+                if (!empty($saved['desktop_client_ids']) && !array_key_exists('desktop_client_ids', $row)) {
+                    throw new \InvalidArgumentException(_('The desktop selection is missing. Reload Paging before editing this group.'));
                 }
                 $length = $this->livePagingInteger($row['pin_length'] ?? 4);
                 $pin = $row['pin'] ?? '';
@@ -250,7 +253,7 @@ trait SlsLivePaging
                 }
                 $normalizedRow = ['group_id' => $groupId, 'menu_number' => $this->livePagingInteger($row['menu_number'] ?? 0),
                     'require_pin' => LivePagingConfig::flag($row['require_pin'] ?? '1'), 'pin_length' => $length, 'pin_hash' => $hash];
-                foreach (['name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message', 'allow_external', 'external_callers'] as $field) {
+                foreach (['name', 'extensions', 'notify_extensions', 'allowed_callers', 'text_message', 'allow_external', 'external_callers', 'desktop_client_ids'] as $field) {
                     if (array_key_exists($field, $row)) { $normalizedRow[$field] = $row[$field]; }
                 }
                 $rows[] = $normalizedRow;
@@ -280,6 +283,7 @@ trait SlsLivePaging
 
     private function validateLivePagingSelection(array $paging, array $settings, ?array $rawSettings = null)
     {
+        LivePagingConfig::checkDesktopAssignments($paging, $settings);
         $legacy = array_filter($paging['groups'], static fn($row) => !LivePagingConfig::isStandalone($row));
         $rawTargets = [];
         // Validate the entire selected raw source before classifying any native
@@ -421,6 +425,7 @@ trait SlsLivePaging
             'has_pending_changes' => $this->getPendingSettings() !== null,
             'announcement_groups' => $settings['announcement_groups'] ?? [], 'available_extensions' => $extensions,
             'phone_inventory' => $this->phoneDisplayInventory(),
+            'desktop_readiness' => array_column($this->getDesktopClientDiagnostics($this->getActiveSettings()), null, 'client_id'),
             'available_ivrs' => $this->getLivePagingIvrs(),
             'save_result' => $params['save_result'] ?? null, 'csrf_token' => $this->getCsrfToken(), 'hero_image' => self::HERO_IMAGE]);
     }

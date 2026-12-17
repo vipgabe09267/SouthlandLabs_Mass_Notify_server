@@ -183,7 +183,7 @@ URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="74439fb45d008de96f97f0d60f2e3450584fcb358bf5861ba10b397a6f5ecd4f"
+EXPECTED_TGZ_SHA256="25a559e984611597430b0499fe4fd36085457e146da391bb8e12d291b04ac1f6"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -2543,7 +2543,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '5c23b3490b4146b690ef46e5911314d84328a576e47978e90e08b9b1f3b244d9'):
+                        or hashlib.sha256(source).hexdigest() != 'ce285ce7f2443d145f66342e3f5386d5d71313606810e7af91ee53a16f51ddb5'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -2635,7 +2635,7 @@ try {
   if ! result="$(sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 12 /usr/bin/php -r "$program"'
 try {
     $admin=[]; $failures=[];
-    $paths=["/admin/config.php", "/api/sls-mass-notify/", "/api/sipnotify/desktop/stream", "/api/sipnotify/desktop",
+    $paths=["/admin/config.php", "/api/sls-mass-notify/", "/api/sipnotify/desktop/stream", "/api/sipnotify/desktop", "/api/sipnotify/desktop/page",
             "/api/sls-mass-notify/sms-callback.php", "/sls_mass_notify/installer-probe.png"];
     if ($argv[2]==="1") { $paths[]="/mass-notify/"; }
     if (in_array($argv[3], ["dedicated", "both"], true)) { $paths[]="/sll-admin"; }
@@ -2667,7 +2667,7 @@ try {
       first_category="${first_category:-$category}"
       detail=""
       case "$route_path" in
-        /admin/config.php|/api/sls-mass-notify/|/api/sipnotify/desktop/stream|/api/sipnotify/desktop|/api/sls-mass-notify/sms-callback.php|/sls_mass_notify/installer-probe.png|/mass-notify/|/sll-admin)
+        /admin/config.php|/api/sls-mass-notify/|/api/sipnotify/desktop/stream|/api/sipnotify/desktop|/api/sipnotify/desktop/page|/api/sls-mass-notify/sms-callback.php|/sls_mass_notify/installer-probe.png|/mass-notify/|/sll-admin)
           detail=" path=$route_path"
           if [ -z "$observed_ports" ]; then detail+=" candidate_ports=none"
           elif [[ "$observed_ports" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4}){0,31}$ ]]; then detail+=" candidate_ports=$observed_ports"; fi
@@ -12704,6 +12704,7 @@ PY
   verification_operation api_authentication_failed "Check the local Desktop and Control API routes, HTTP authorization and SSE credentials."
   verify_local_api_route /api/sipnotify/desktop '^(401|429)$' '401/429' 'Desktop notification API smoke test' || exit 1
   verify_local_api_route /api/sipnotify/desktop/stream '^(401|429)$' '401/429' 'Desktop live-stream API without credentials' || exit 1
+  verify_local_api_route /api/sipnotify/desktop/page '^(401|429)$' '401/429' 'Desktop paging API without credentials' || exit 1
   verify_control_api_authentication || exit 1
   # Use the canonical directory URL. Apache otherwise returns its expected
   # DirectorySlash 301 before the protected API front controller runs.

@@ -517,6 +517,7 @@ verify_ami_with_repair
         for path, pattern, codes, status in (
             ("/api/sipnotify/desktop", "^(401|429)$", "401/429", "401"),
             ("/api/sipnotify/desktop/stream", "^(401|429)$", "401/429", "429"),
+            ("/api/sipnotify/desktop/page", "^(401|429)$", "401/429", "401"),
             ("/api/sls-mass-notify/", "^(401|403|405|429)$", "401/403/405/429", "403"),
             ("/api/sls-mass-notify/sms-callback.php", "^405$", "405", "405"),
         ):
@@ -651,7 +652,10 @@ sls_supervised_as_asterisk() {
 
     def test_final_verification_calls_private_helpers_and_keeps_media_temp_reserved(self):
         self.assertIn("verify_pjsip_contact_inventory || exit 1", SOURCE)
-        self.assertEqual(len(re.findall(r"^  verify_local_api_route /api/", SOURCE, re.M)), 4)
+        self.assertCountEqual(re.findall(r"^  verify_local_api_route (/api/[^ ]+) ", SOURCE, re.M), [
+            "/api/sipnotify/desktop", "/api/sipnotify/desktop/stream", "/api/sipnotify/desktop/page",
+            "/api/sls-mass-notify/", "/api/sls-mass-notify/sms-callback.php",
+        ])
         render_call = '  if ! sls_as_asterisk convert '
         self.assertIn(render_call, SOURCE)
         media = SOURCE.split('  media_probe="', 1)[1].split(render_call, 1)[0]

@@ -65,6 +65,26 @@ def recorded_cue_covers(runs, expected_ms):
         last_end = end
     return False
 
+def assert_desktop_pcm(root,old_audio,evidence):
+    # The first 150 ms are 3 kHz. Measure the received
+    # caller signal, independently of the phone RTP probe.
+    files=list(set((root/'desktop-pages').glob('*.sln16'))-old_audio)
+    assert len(files)==1 and evidence['result'].get('desktop_page')=='captured', (files,evidence)
+    pcm=files[0].read_bytes()
+    samples=[v[0] for v in struct.iter_unpack('<h',pcm)]
+    def tone_blocks(hz):
+        blocks=0
+        for pos in range(0,len(samples)-319,320):
+            block=samples[pos:pos+320]
+            a=sum(v*math.sin(2*math.pi*hz*n/16000) for n,v in enumerate(block))
+            b=sum(v*math.cos(2*math.pi*hz*n/16000) for n,v in enumerate(block))
+            blocks+=math.hypot(a,b)/160>2500
+        return blocks
+    signal={hz:tone_blocks(hz) for hz in (880,1000,3000)}
+    print('Desktop live page, 20 ms PCM blocks by frequency:',signal,flush=True)
+    assert signal[3000]>=5 and signal[1000]>50 and signal[880]==0, signal
+
+
 def check_listener_frame_gap():
     """A delay without samples cannot prove the caller heard the ready cue end."""
     frame = struct.pack('<160h', *(round(10000*math.sin(2*math.pi*880*i/8000)) for i in range(160)))
@@ -108,7 +128,7 @@ with tempfile.TemporaryDirectory(prefix='sls-paging-agi-') as folder:
         'res_pjsip_authenticator_digest','res_pjsip_endpoint_identifier_user','res_pjsip_endpoint_identifier_ip','res_pjsip_notify','chan_pjsip',
         'app_page','app_confbridge','app_stack','app_exec','bridge_softmix','bridge_simple',
         'bridge_builtin_features','func_pjsip_aor','func_pjsip_contact','func_db',
-        'pbx_config','pbx_spool','func_channel','func_callerid','func_dialplan','func_timeout','func_module','format_wav','codec_ulaw','codec_alaw']))
+        'pbx_config','pbx_spool','func_channel','func_callerid','func_dialplan','func_timeout','func_module','format_wav','format_sln','codec_resample','codec_ulaw','codec_alaw']))
     (root/'etc/logger.conf').write_text('[general]\ndateformat=%s.%3q\n[logfiles]\nevidence => notice,warning,error,verbose\n')
     (root/'etc/confbridge.conf').write_text('[general]\n[default_bridge]\ntype=bridge\ninternal_sample_rate=8000\n[default_user]\ntype=user\nquiet=yes\n')
     (root/'etc/pjsip_notify.conf').write_text('[fixture-unused]\nEvent=sls-private-fixture\n')
@@ -125,6 +145,7 @@ $settings['live_paging']=\\SLS\\MassNotify\\LivePagingConfig::normalize($setting
 $settings['live_paging']['groups'][]=array_replace($settings['live_paging']['groups'][0],[
     'group_id'=>'paging_ten','name'=>'Fixture group ten','menu_number'=>10]);
 file_put_contents($argv[2],json_encode($settings));
+$settings['live_paging']['groups'][0]['desktop_client_ids']=['desk_fixture'];
 echo json_encode(\\SLS\\MassNotify\\LivePagingConfig::promptFiles($settings));
 ''')
     prompts = json.loads(subprocess.check_output(['php',str(bootstrap),str(library),str(root/'settings.json')]))
@@ -157,6 +178,10 @@ class FixturePagingAgi extends SlsLivePagingNotifyAgi {
     public array $savedTimers=[];
     public ?float $pageReturnedAt=null;
     private int $cueProofCalls=0;
+    protected function desktopPagingStorage(): \\SLS\\MassNotify\\DesktopPaging {
+        require_once '/usr/local/bin/sls_mass_notify/sls_desktop_paging.php';
+        return new \\SLS\\MassNotify\\DesktopPaging(ROOT.'/desktop-pages',ROOT.'/desktop-presence.json');
+    }
     protected function checkCallerCue(string $request,string $mode='--cue-stdin'): array {
         $this->cueProofCalls++;
         if ($this->cueProofCalls===2 && $this->variable('${SLS_FIXTURE_CASE}')==='immediate_speech') usleep(1000000);
@@ -285,22 +310,27 @@ static=yes
 writeprotect=yes
 [fixture-caller]
 exten => s,1,Answer()
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?MixMonitor('''+str(root/'caller.wav')+''',r('''+str(root/'caller-read.wav')+''')))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech" | "${SLS_FIXTURE_CASE}"="desktop_fallback"]?MixMonitor('''+str(root/'caller.wav')+''',r('''+str(root/'caller-read.wav')+''')))
  same => n,Wait(0.5)
  same => n,SendDTMF(${SLS_FIXTURE_SELECTION},100,100)
  same => n,Wait(${SLS_FIXTURE_MENU_WAIT})
  same => n,SendDTMF(${SLS_FIXTURE_PIN}#,100,100)
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?SendDTMF(A,100,100))
+ same => n,GotoIf($["${SLS_FIXTURE_CASE}"="desktop_only" | "${SLS_FIXTURE_CASE}"="no_desktop"]?desktop)
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech" | "${SLS_FIXTURE_CASE}"="desktop_fallback"]?SendDTMF(A,100,100))
  same => n,Wait(0.3)
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?Wait(0.1):SendDTMF(${SLS_FIXTURE_PIN}#,100,100))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech" | "${SLS_FIXTURE_CASE}"="desktop_fallback"]?Wait(0.1):SendDTMF(${SLS_FIXTURE_PIN}#,100,100))
  same => n,Wait(0.3)
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?Wait(0.1):SendDTMF(${SLS_FIXTURE_PIN}#,100,100))
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?SendDTMF(A,100,100))
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="immediate_speech"]?EAGI('''+str(cue_listener)+''','''+str(root/'speech-start.json')+'''))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech" | "${SLS_FIXTURE_CASE}"="desktop_fallback"]?Wait(0.1):SendDTMF(${SLS_FIXTURE_PIN}#,100,100))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech" | "${SLS_FIXTURE_CASE}"="desktop_fallback"]?SendDTMF(A,100,100))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="immediate_speech" | "${SLS_FIXTURE_CASE}"="desktop_fallback"]?EAGI('''+str(cue_listener)+''','''+str(root/'speech-start.json')+'''))
  same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected"]?AGI('''+str(speech_marker)+'''))
- same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech"]?Playback(fixture-speech):Wait(8))
+ same => n,ExecIf($["${SLS_FIXTURE_CASE}"="visual_connected" | "${SLS_FIXTURE_CASE}"="no_text_connected" | "${SLS_FIXTURE_CASE}"="immediate_speech" | "${SLS_FIXTURE_CASE}"="desktop_fallback"]?Playback(fixture-speech):Wait(8))
  same => n,SendDTMF(D,100,100)
  same => n,Wait(1)
+ same => n,Hangup()
+ same => n(desktop),Wait(1.0)
+ same => n,Playback(fixture-speech)
+ same => n,Wait(0.4)
  same => n,Hangup()
 [sls-live-paging-external]
 exten => s,1,Set(CALLERID(num)=${SLS_FIXTURE_NUMBER})
@@ -648,6 +678,9 @@ raise SystemExit(module.main())
                      ('group_ten','5125550123','allowed','0123','page_ended','ivr-1'),
                      ('visual_connected','5125550123','allowed','0123','page_ended','ivr-1'),
                      ('immediate_speech','5125550123','allowed','0123','page_ended','ivr-1'),
+                     ('desktop_only','5125550123','allowed','0123','page_ended','ivr-1'),
+                     ('no_desktop','5125550123','allowed','0123','desktop_page_unavailable','ivr-1'),
+                     ('desktop_fallback','5125550123','allowed','0123','page_ended','ivr-1'),
                      ('no_text_connected','5125550123','allowed','0123','page_ended','ivr-1'),
                      ('ready_unanswered','5125550123','allowed','0123','page_ended','ivr-1'),
                      ('offline','5125550123','allowed','0123','no_reachable_recipients','ivr-1'),
@@ -655,13 +688,22 @@ raise SystemExit(module.main())
                      ('wrong_pin','+15125550123','allowed','9999','invalid_pin','ivr-1'),
                      ('unselected_ivr','+15125550124','allowed','0123','external_ivr_not_approved','ivr-2')]
             if os.environ.get('SLS_PAGING_VISUAL_ONLY')=='1':
-                cases=[case for case in cases if case[0] in ('visual_connected','immediate_speech')]
+                cases=[case for case in cases if case[0] in ('visual_connected','immediate_speech','desktop_only','no_desktop','desktop_fallback')]
             for case, number, presentation, pin, expected, ivr in cases:
                 wait_collector_ready('case '+case)
                 behavior['answer'] = case in ('visual_connected','no_text_connected','immediate_speech')
                 sip_start=len(sip_evidence);rtp_start=len(rtp_evidence)
                 for name in ('cue-result.json','cue-results.jsonl','cue-events.jsonl','caller.wav','caller-read.wav','speech-start.json','admission-rejection.json'):(root/name).unlink(missing_ok=True)
                 current=json.loads(json.dumps(settings))
+                old_audio=set((root/'desktop-pages').glob('*.sln16'))
+                if case in ('immediate_speech','desktop_only','no_desktop','desktop_fallback'):
+                    current['desktop_clients']=[{'username':'desk','client_id':'desk_fixture','enabled':'1'}]
+                    current['live_paging']['groups'][0]['desktop_client_ids']=['desk_fixture']
+                    (root/'desktop-presence.json').write_text(json.dumps({'desk':{'client_id':'desk_fixture',
+                        'client_report':{'live_paging':1,'reported_at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())}}}))
+                if case in ('desktop_only','no_desktop'):
+                    current['live_paging']['groups'][0].update(extensions=[],notify_extensions=[])
+                    if case=='no_desktop': (root/'desktop-presence.json').unlink()
                 if case=='no_text_connected':
                     for group in current['live_paging']['groups']:group['notify_extensions']=[]
                 (root/'settings.json').write_text(json.dumps(current))
@@ -696,7 +738,15 @@ raise SystemExit(module.main())
                         if path.exists(): diagnostics[label] = path.read_text()[-8000:]
                     raise AssertionError(diagnostics)
                 if expected == 'external_caller_not_approved': assert evidence['evidence'] == ['denied'], evidence
-                elif case in ('approved','single_digit','legacy_empty','group_ten','reregistered','visual_connected','no_text_connected','immediate_speech','ready_unanswered'): assert evidence['evidence'] == ['menu','pin_prompt','admission','page'], evidence
+                elif case in ('approved','single_digit','legacy_empty','group_ten','reregistered','visual_connected','no_text_connected','immediate_speech','desktop_fallback','ready_unanswered'): assert evidence['evidence'] == ['menu','pin_prompt','admission','page'], evidence
+                elif case in ('desktop_only','no_desktop'):
+                    assert evidence['evidence']==['menu','pin_prompt'],evidence
+                    assert not any(item['method'] in ('NOTIFY','INVITE') for item in sip_evidence[sip_start:])
+                    if case=='desktop_only':
+                        assert_desktop_pcm(root,old_audio,evidence)
+                    else:
+                        assert evidence['result']['desktop_page']=='no_listener'
+                        assert not (set((root/'desktop-pages').glob('*.sln16'))-old_audio)
                 elif case == 'offline':
                     assert evidence['evidence'] == ['menu','pin_prompt','no_receivers'], evidence
                     assert evidence['result']['phone_admission_error'] == 'phone_no_registered_contacts', evidence
@@ -738,6 +788,7 @@ raise SystemExit(module.main())
                     listener=json.loads((root/'speech-start.json').read_text())
                     speech_started=listener['at']
                     if case=='immediate_speech':
+                        assert_desktop_pcm(root,old_audio,evidence)
                         marker_packets=sum(item['leading_marker'] for item in rtp_evidence[rtp_start:])
                         stopped=[float(stamp) for stamp in re.findall(
                             r'^\[([0-9]+\.[0-9]+)\].*Executing \[s@sls-live-paging-ready:2\] StopPlayTones\(',
@@ -769,6 +820,11 @@ raise SystemExit(module.main())
                         assert contacts and seen[0]['at'] >= max(row['joined_at'] for row in contacts), (contacts,seen)
                         assert any(item['method']=='ACK' and item['at']<=seen[0]['at'] for item in case_sip), case_sip
                         assert origins and completed and seen[1]['at']>=min(completed), (evidence,origins,seen)
+                elif case=='desktop_fallback':
+                    cue=json.loads((root/'cue-result.json').read_text())
+                    assert cue['result']=='desktop',cue
+                    assert_desktop_pcm(root,old_audio,evidence)
+                    assert not any(item['method']=='NOTIFY' for item in case_sip),case_sip
                 elif case=='ready_unanswered':
                     cue=json.loads((root/'cue-result.json').read_text())
                     assert cue['result']=='unavailable', cue

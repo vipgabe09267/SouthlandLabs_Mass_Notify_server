@@ -14,6 +14,13 @@ Send a page to desk phones, show a message on desktops, and notify people by ema
 
 [Install or update](#install-or-update) · [Requirements](#requirements) · [Features](#features) · [Service commands](#service-commands) · [Documentation](#documentation)
 
+## Desktop audio in 0.2.5-beta
+
+The minimum supported Windows app is **1.0.16-beta**. Two new features need **1.0.17-beta** on the desktop.
+
+- **Announcements** can request silence, a local chime, speech or both. Local mute still applies. Earlier clients may read a message even when you select silence.
+- **Dial-in Paging** can include selected desktops alongside phones or on their own. The user must enable listening in the app. See [Desktop listeners](docs/PAGING.md#desktop-listeners).
+
 ## Additional weather alerts in 0.2.5-beta
 
 Under **Weather Alerts → Additional NWS events**, select the products you want and review each zone’s recipients before applying. These choices apply to every matching zone. None are selected on upgrade.
@@ -103,7 +110,7 @@ The speech engine requires x86-64-v2 on every available CPU. AVX is optional. Al
 | Operators and incidents | Assign scoped accounts, use passkeys or TOTP, run drills and track responses. |
 | Enterprise Labs | Enable SSO, remote-site coordination, device integrations and automation on Standard. |
 
-The [desktop app](https://github.com/vipgabe09267/SouthlandServers_Mass_Notify_app) is a separate download. Email uses local Postfix. SMS and cloud services require provider accounts.
+The [desktop app](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app) is a separate download. Email uses local Postfix. SMS and cloud services require provider accounts.
 
 Delivery reports distinguish submission from confirmed receipt. For example, a mail server can accept a message without delivering it to the inbox. Check **Notification Logs** before retrying an uncertain submission. [How delivery works](docs/DELIVERY.md)
 
@@ -135,7 +142,7 @@ Run `sudo slsconsole uninstall` to remove the module offline while keeping confi
 - [Installation](INSTALL.md) · [Resource requirements](docs/RESOURCES.md) · [Troubleshooting](docs/INSTALLER_OPERATIONS.md)
 - [Paging](docs/PAGING.md) · [Scheduling](docs/SCHEDULING.md) · [Locations](docs/LOCATIONS.md)
 - [Operators](docs/OPERATORS.md) · [Incidents](docs/INCIDENT_API.md) · [Triggers](docs/TRIGGERS.md)
-- [Control API](docs/CONTROL_API.md) · [OpenAPI](docs/openapi.json) · [Desktop compatibility](docs/DESKTOP_READINESS.md)
+- [Control API](docs/CONTROL_API.md) · [OpenAPI](docs/openapi.json) · [Desktop compatibility](docs/DESKTOP_READINESS.md) · [App developer guide](docs/DESKTOP_APP_1.0.17-beta.md)
 - [Enterprise setup](docs/ENTERPRISE_INTEGRATIONS.md) · [Identity](docs/ENTERPRISE_IDENTITY.md) · [Remote sites](docs/ENTERPRISE_CLUSTER.md)
 - [Security policy](SECURITY.md) · [Qualification results](docs/QUALIFICATION_MATRIX.md) · [Development and validation](docs/VALIDATION.md)
 

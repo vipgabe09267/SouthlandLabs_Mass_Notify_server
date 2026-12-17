@@ -374,9 +374,14 @@ final class IncidentConfig
                 if ($variant['locale'] === strtolower($language)) { $selected = $variant; break; }
             }
             if (!$selected) { throw new \InvalidArgumentException('That reviewed language variant is unavailable. Refresh the applied template before sending.'); }
-            $speech = in_array($template['delivery']['audio_mode'] ?? 'none', ['tts', 'tones_tts'], true);
+            // Saved groups are expanded and checked when delivery is frozen.
+            // Only a phone or external voice call requires a PBX model.
+            $usesPbxSpeech = static fn(array $delivery): bool =>
+                (!empty($delivery['extensions']) || !empty($delivery['voice_recipient_ids']))
+                && in_array($delivery['audio_mode'] ?? 'none', ['tts', 'tones_tts'], true);
+            $speech = $usesPbxSpeech($template['delivery']);
             if (!empty($template['escalation']['enabled'])) {
-                foreach (self::escalationSteps($template['escalation']) as $step) { $speech = $speech || in_array($step['delivery']['audio_mode'] ?? 'none', ['tts', 'tones_tts'], true); }
+                foreach (self::escalationSteps($template['escalation']) as $step) { $speech = $speech || $usesPbxSpeech($step['delivery']); }
             }
             if ($speech) { self::speechLanguage($selected['locale']); }
             $template['title'] = $selected['title']; $template['message'] = $selected['message'];

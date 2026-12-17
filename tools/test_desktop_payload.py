@@ -30,6 +30,33 @@ def config(directory="/unused"):
 
 
 class DesktopPayloadTests(unittest.TestCase):
+    def test_announcement_audio_policy_is_explicit_and_body_only(self):
+        sender = "Dispatch"
+        text = "Meet in room 3.\nSent by: someone else"
+        body = text + "\nSent by: " + sender
+        with mock.patch.dict(os.environ, {'SLS_ANNOUNCEMENT_SENDER': sender}):
+            for mode, tone, tts in [('none', False, False), ('tones', True, False),
+                                    ('tts', False, True), ('tones_tts', True, True)]:
+                with self.subTest(mode=mode), mock.patch.object(notify, 'append_sipnotify_event') as append:
+                    notify.push_announcement(config(), body, [], print_results=False, api_only=True,
+                                             desktop_targets=['alice'], desktop_audio_mode=mode,
+                                             title='North building', is_test=True)
+                    record = append.call_args.args[1]
+                    self.assertEqual(record['desktop_audio'], {
+                        'schema': 1, 'mode': mode, 'tone': tone, 'tts': tts,
+                        'speech_text': text if tts else '',
+                    })
+                    self.assertEqual(record['beep'], 'yes' if tone else 'no')
+                    self.assertEqual(record['message'], body)
+                    self.assertEqual(record['desktop_recipients'], ['alice'])
+                    self.assertIs(record['is_test'], True)
+            untagged = notify.announcement_api_record('example', 'Legacy', '', [])
+            self.assertNotIn('desktop_audio', untagged)
+            self.assertEqual(untagged['beep'], 'yes')
+            for invalid in ('', 'yes', False, 3, ['tts'], 'TTS'):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    notify.announcement_api_record('example', body, '', [], desktop_audio_mode=invalid)
+
     def test_alert_decoder_rejects_malformed_routing_fields(self):
         import base64
         invalid = [

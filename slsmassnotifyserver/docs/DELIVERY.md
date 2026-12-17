@@ -141,17 +141,22 @@ them or restoring older delivery state.
 
 ## Desktop delivery
 
-The [reviewed app at c9baa8e](https://github.com/vipgabe09267/SouthlandServers_Mass_Notify_app/tree/c9baa8eaf11fa1bd524dd7fcaa07ae4484ab25aa)
-uses live-only delivery. Each SSE connection starts at the current tail;
-messages missed while disconnected, asleep or shut down are skipped.
-After stalled streams or HTTP 429, it honors `Retry-After` and uses five-second
-JSON snapshots. Initial/recovery snapshots establish a baseline without replay.
+The [reviewed 1.0.16 app](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/tree/953e643ab4e44025b94b2e6270cac31d40aa5120)
+starts with an authenticated polling baseline. It follows the server’s transport
+preference and keeps the cursor across planned stream renewals. Sleep and real
+disconnects start a fresh live baseline. The client skips missed messages.
+
+With server 0.2.5-beta, desktop app 1.0.17-beta can follow the sender’s tone
+and speech choices. Local preferences can silence either. Older apps can still
+read an announcement marked silent. Live paging requires a separate opt-in.
+See the [desktop protocol and implementation guide](DESKTOP_APP_1.0.17-beta.md).
 
 | Route | Purpose |
 | --- | --- |
 | `/api/sipnotify/desktop/stream` | Authenticated SSE with approximately 15-second heartbeats. |
 | `/api/sipnotify/desktop` | Uncached JSON polling with an HTTP Date header. |
 | `/api/sipnotify/desktop/ack` | Durable receipt for the exact event and desktop identity. |
+| `/api/sipnotify/desktop/page` | Current live page audio for an opted-in, selected desktop. No event receipt. |
 
 All routes enforce recipients. Duplicate acknowledgments retain their original
 timestamp. Successful replies include `ok: true` and matching `event_id`;

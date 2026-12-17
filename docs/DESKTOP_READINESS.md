@@ -1,5 +1,12 @@
 # Desktop readiness reporting
 
+The server minimum is **1.0.16-beta**. Local tone and speech control and live
+paging need desktop app **1.0.17-beta**. The optional `X-SLS-Live-Paging: 1`
+header means the receiver is ready to play a live page. The fleet report
+returns `live_paging_ready: true` only for an enabled enrollment with a matching
+report in the last 45 seconds. It does not verify a listener heard the page.
+See the [app guide](DESKTOP_APP_1.0.17-beta.md) for the complete exchange.
+
 The existing Basic authentication, endpoint paths, payload schema 1 and SSE
 protocol 2 remain unchanged. Compatible apps can attach these optional headers
 to polling, streaming and acknowledgement requests:
@@ -17,15 +24,15 @@ The version is limited to 64 characters and protocol numbers to three digits.
 Invalid metadata is ignored without blocking notification delivery.
 
 Help & Diagnostics shows the current desktop app minimum and each client's
-reported readiness. The server minimum is `1.0.15-beta`. Administrators can set
+reported readiness. The server minimum is `1.0.16-beta`. Administrators can set
 a higher `desktop_minimum_version` in General Settings. On upgrade, a blank,
 missing or lower saved value uses the server minimum immediately. Reading
 readiness leaves the protected configuration file untouched.
 
 The administrator setting accepts `major.minor.patch` or an alpha, beta or rc
 prerelease such as `1.2.3-beta.1`. Use canonical numeric components without
-leading zeros. A desktop reporting `1.0.15-beta`, `1.0.15-rc.1` or `1.0.15`
-meets the server minimum. A desktop reporting `1.0.14` or `1.0.15-alpha.1`
+leading zeros. A desktop reporting `1.0.16-beta`, `1.0.16-rc.1` or `1.0.16`
+meets the server minimum. A desktop reporting `1.0.15` or `1.0.16-alpha.1`
 shows **Update required**. Build metadata in a client report has no effect on
 precedence. Older clients can still authenticate, poll, stream and acknowledge
 notifications. The client's Enabled control continues to govern revocation.

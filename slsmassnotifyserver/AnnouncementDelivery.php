@@ -1342,6 +1342,7 @@ trait SlsAnnouncementDelivery
             if (empty($request['desktops'])) { return; }
             $command = $this->buildAnnouncementVisualPushCommand($visualMessage, [], $displayTimeout, [
                 'mode' => 'api_only', 'desktop_clients' => $request['desktops'],
+                'desktop_audio_mode' => $request['audio_mode'],
                 'desktop_client_ids' => $request['desktop_client_ids'] ?? [],
                 'schedule_deadline_at' => $scheduleDeadline,
                 'incident_context' => $request['incident_context'] ?? null,

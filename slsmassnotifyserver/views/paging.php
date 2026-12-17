@@ -5,6 +5,16 @@ foreach (($paging['groups'] ?? []) as $index => $group) {
     unset($paging['groups'][$index]['pin_hash'], $paging['groups'][$index]['pin']);
 }
 $extensions = array_values((array)($available_extensions ?? []));
+$desktopListeners = [];
+foreach ($settings['desktop_clients'] ?? [] as $desktop) {
+    $id = $desktop['client_id'] ?? '';
+    if (empty($desktop['enabled']) || !is_string($id) || !preg_match('/^[a-z0-9_-]{1,32}$/D', $id)) { continue; }
+    $report = $desktop_readiness[$id] ?? [];
+    $username = (string)($desktop['username'] ?? '');
+    $recent = ($report['username'] ?? null) === $username && !empty($report['live_paging_ready']);
+    $desktopListeners[] = ['id'=>$id, 'label'=>trim((string)($desktop['name'] ?? '')) . ' · ' . $username,
+        'recent'=>$recent];
+}
 $inventory = is_array($phone_inventory ?? null) ? $phone_inventory : [];
 $readinessInventory = ['available'=>($inventory['available'] ?? false) === true, 'observed_at'=>(string)($inventory['observed_at'] ?? ''),
     'expires_at'=>(int)($inventory['expires_at'] ?? 0), 'endpoints'=>[]];
@@ -155,7 +165,7 @@ $help = static function (string $id, string $text) use ($escape): void {
                 <div class="form-group">
                     <input type="hidden" name="live_paging[voicemail_enabled]" value="0">
                     <label class="sls-paging-pin-toggle" for="sls-paging-voicemail"><input type="checkbox" id="sls-paging-voicemail" name="live_paging[voicemail_enabled]" value="1" <?php echo in_array($paging['voicemail_enabled'] ?? '1', [true, 1, '1'], true) ? 'checked' : ''; ?> aria-describedby="sls-paging-voicemail-help"> <i class="fa fa-envelope-o" aria-hidden="true"></i> <?php echo _('Record live pages for voicemail'); ?></label>
-                    <p class="help-block" id="sls-paging-voicemail-help"><?php echo _('Enabled by default. Records the caller’s live page and saves it after hangup to selected extensions with enabled FreePBX mailboxes that did not answer. The caller is excluded. Turn this off to prevent recording.'); ?></p>
+                    <p class="help-block" id="sls-paging-voicemail-help"><?php echo _('Enabled by default. After hangup, unanswered extensions with active mailboxes receive a recording. The caller is excluded. This controls phone voicemail only.'); ?></p>
                 </div>
             </div>
         </section>
@@ -174,9 +184,9 @@ $help = static function (string $id, string $text) use ($escape): void {
         <section class="sls-paging-card" aria-labelledby="sls-paging-groups-title">
             <div class="sls-paging-card-title"><h2 id="sls-paging-groups-title"><i class="fa fa-users text-primary" aria-hidden="true"></i> <?php echo _('Paging groups'); ?></h2><button type="button" class="btn btn-primary btn-sm" id="sls-paging-add"><i class="fa fa-plus" aria-hidden="true"></i> <?php echo _('Add paging group'); ?></button></div>
             <div class="sls-paging-card-body">
-                <p class="text-muted"><?php echo _('Choose each group’s audio recipients, phone text recipients, authorized callers, and PIN. A phone can belong to more than one group.'); ?></p>
+                <p class="text-muted"><?php echo _('Choose who can page, which phones or desktops will hear the caller, and which phones will display a message.'); ?></p>
                 <div class="sls-paging-group-grid" id="sls-paging-rows"></div>
-                <div class="sls-paging-empty" id="sls-paging-empty"><i class="fa fa-bullhorn" aria-hidden="true"></i><strong><?php echo _('Create your first paging group'); ?></strong><span><?php echo _('Add a name, choose the phones, and share its generated PIN with authorized callers.'); ?></span></div>
+                <div class="sls-paging-empty" id="sls-paging-empty"><i class="fa fa-bullhorn" aria-hidden="true"></i><strong><?php echo _('Create your first paging group'); ?></strong><span><?php echo _('Name the group, choose phones or desktop listeners, and give the PIN to authorized callers.'); ?></span></div>
                 <span class="help-block"><?php echo _('The calling phone is excluded from live audio. A busy group is declined so an existing page is not interrupted.'); ?></span>
                 <div class="sls-paging-legacy" id="sls-paging-legacy-callers" hidden>
                     <div class="sls-paging-label"><h3 id="sls-paging-legacy-callers-title"><i class="fa fa-link text-primary" aria-hidden="true"></i> <?php echo _('Callers for linked legacy groups'); ?></h3><?php $help('sls-paging-legacy-tip', _('Existing linked groups retain their announcement-group phones and this shared caller list. Use Convert to independent group inside a group editor to give that group its own recipients, text message, and callers.')); ?></div>
@@ -209,12 +219,18 @@ $help = static function (string $id, string $text) use ($escape): void {
                     <div class="form-group"><div class="sls-paging-label"><label for="sls-paging-menu-number"><?php echo _('Menu number'); ?></label><?php $help('sls-paging-number-tip', _('Give every group a different number from 1 through 10. Callers enter that number to select the group.')); ?></div><select class="form-control sls-paging-short" id="sls-paging-menu-number"><?php for ($n = 1; $n <= 10; $n++): ?><option value="<?php echo $n; ?>"><?php echo $n; ?></option><?php endfor; ?></select></div>
                 </div>
                 <div id="sls-paging-independent-fields" data-sls-picker="paging">
-                    <div class="sls-paging-editor-section"><h3><i class="fa fa-bullhorn text-primary" aria-hidden="true"></i> <?php echo _('Recipients and phone text'); ?></h3><div class="sls-paging-grid">
-                        <div><div class="sls-paging-label"><label id="sls-paging-audio-label"><?php echo _('Live audio recipients'); ?></label><?php $help('sls-paging-audio-tip', _('Choose at least one internal extension. Registered phones can hear live audio. With voicemail recording enabled, unanswered extensions with enabled mailboxes can receive the recording, including offline phones. The caller is excluded. Search by extension number or name. Up to 1,000 recipients.')); ?></div><div id="sls-paging-audio-selector"></div><span class="help-block"><?php echo _('Extensions receiving live audio or an eligible voicemail recording. At least one required.'); ?></span></div>
-                        <div><div class="sls-paging-label"><label id="sls-paging-notify-label"><?php echo _('Phone text recipients'); ?></label><?php $help('sls-paging-notify-tip', _('Optional: send this group’s saved message to selected phones using SIP NOTIFY when paging starts. These phones may differ from the audio recipients. Display support depends on the phone. Up to 1,000 recipients.')); ?></div><div id="sls-paging-notify-selector"></div><span class="help-block"><?php echo _('Optional phones that display the saved message.'); ?></span></div>
+                    <div class="sls-paging-editor-section"><h3><i class="fa fa-bullhorn text-primary" aria-hidden="true"></i> <?php echo _('Phone recipients'); ?></h3><div class="sls-paging-grid">
+                        <div><div class="sls-paging-label"><label id="sls-paging-audio-label"><?php echo _('Audio phones'); ?></label><?php $help('sls-paging-audio-tip', _('Choose internal extensions to receive audio. Registered phones can hear live audio. With voicemail recording enabled, unanswered extensions with enabled mailboxes can receive the recording, including offline phones. The caller is excluded. Search by extension number or name. Up to 1,000 recipients.')); ?></div><div id="sls-paging-audio-selector"></div><span class="help-block"><?php echo _('Optional when paging desktops only.'); ?></span></div>
+                        <div><div class="sls-paging-label"><label id="sls-paging-notify-label"><?php echo _('Phone text recipients'); ?></label><?php $help('sls-paging-notify-tip', _('Optional: send this group’s saved message to selected phones using SIP NOTIFY when paging starts. These phones may differ from the audio recipients. Display support depends on the phone. Up to 1,000 recipients.')); ?></div><div id="sls-paging-notify-selector"></div><span class="help-block"><?php echo _('Select at least one audio phone to use phone text.'); ?></span></div>
                     </div></div>
                     <div class="sls-paging-editor-section">
-                        <div class="form-group"><div class="sls-paging-label"><label for="sls-paging-text-message"><?php echo _('Saved phone text message'); ?></label><?php $help('sls-paging-message-tip', _('This message is saved with the group and sent to its phone text recipients when a live page starts. It does not change the live audio or the spoken menu. Up to 1,000 bytes.')); ?></div><textarea class="form-control" id="sls-paging-text-message" rows="5" maxlength="1000" aria-describedby="sls-paging-text-help"></textarea><span class="help-block" id="sls-paging-text-help"><?php echo _('Used for SIP NOTIFY phone displays when this group is paged.'); ?></span></div>
+                        <h3 id="sls-paging-desktop-label"><i class="fa fa-desktop text-primary" aria-hidden="true"></i> <?php echo _('Desktop listeners'); ?></h3>
+                        <p class="help-block"><?php echo _('Choose desktops that should hear the caller after the ready tone. Requires live paging enabled in app 1.0.17-beta or later. Leave empty for phone-only paging.'); ?></p>
+                        <div id="sls-paging-desktop-selector"></div>
+                        <span class="help-block"><?php echo _('“Recent opt-in” means the app reported listening within 45 seconds of loading this page. The PBX temporarily buffers audio in memory. Desktops receive no voicemail copy.'); ?></span>
+                    </div>
+                    <div class="sls-paging-editor-section">
+                        <div class="form-group"><div class="sls-paging-label"><label for="sls-paging-text-message"><?php echo _('Page message for phones and desktops'); ?></label><?php $help('sls-paging-message-tip', _('The group message appears on selected desktops and phone displays during a page. It does not change the caller’s audio or spoken menu. Up to 1,000 bytes.')); ?></div><textarea class="form-control" id="sls-paging-text-message" rows="5" maxlength="1000" aria-describedby="sls-paging-text-help"></textarea><span class="help-block" id="sls-paging-text-help"><?php echo _('Shown with the live page on desktops and sent to phone text recipients by SIP NOTIFY.'); ?></span></div>
                     </div>
                 </div>
                 <div class="sls-paging-editor-section">
@@ -248,11 +264,16 @@ $help = static function (string $id, string $text) use ($escape): void {
     var rows = <?php echo json_encode(array_values((array)($paging['groups'] ?? [])), $jsonFlags); ?>;
     var announcementGroups = <?php echo json_encode(array_values((array)($announcement_groups ?? [])), $jsonFlags); ?>;
     var phones = <?php echo json_encode($extensions, $jsonFlags); ?>;
+    var desktopListeners = <?php echo json_encode($desktopListeners, $jsonFlags); ?>;
     var legacyCallers = <?php echo json_encode(array_values((array)($paging['allowed_callers'] ?? [])), $jsonFlags); ?>;
     var readinessInventory = <?php echo json_encode($readinessInventory, $jsonFlags); ?>;
     var labels = <?php echo json_encode([
         'edit' => _('Edit group'), 'remove' => _('Remove group'), 'add' => _('New paging group'), 'menu' => _('Menu'),
         'selected' => _('selected'), 'groups' => _('of 10 groups'), 'linked' => _('Linked announcement group'),
+        'desktop' => _('desktop listeners'), 'oneDesktop' => _('desktop listener'), 'noDesktopMatch' => _('No matching desktops.'), 'desktopSearch' => _('Find desktops'), 'recent' => _('Recent opt-in'),
+        'emptyDesktops' => _('Enable a desktop in General Settings to add it here.'),
+        'desktopOnly' => _('Desktop-only page. At least one selected app must be listening when the page starts.'),
+        'textNeedsPhone' => _('Select an audio phone to send phone text, or clear the phone text list.'),
         'audio' => _('audio phones'), 'notify' => _('text phones'), 'callers' => _('authorized callers'),
         'pinOn' => _('PIN required'), 'pinOff' => _('No PIN'), 'pinSaved' => _('PIN saved — leave blank to keep'),
         'externalPin' => _('External access always requires a PIN'), 'externalCallers' => _('approved external callers'),
@@ -267,8 +288,8 @@ $help = static function (string $id, string $text) use ($escape): void {
         'emptyPhones' => _('No internal phone extensions are available.'), 'noMatch' => _('No matching extensions.'),
         'unavailable' => _('unavailable extension'), 'tooMany' => _('Choose no more than 1,000 extensions in each list.'),
         'name' => _('Enter a group name of up to 64 bytes.'), 'number' => _('Choose a unique menu number from 1 through 10.'),
-        'targets' => _('Select at least one live audio recipient and one authorized caller.'),
-        'message' => _('Enter a saved phone text message of up to 1,000 bytes.'),
+        'targets' => _('Select an audio phone or desktop and at least one authorized caller.'),
+        'message' => _('Enter a page message of up to 1,000 bytes.'),
         'maximum' => _('You can save up to ten paging groups.'), 'tooLarge' => _('The paging selection is too large to save.'),
         'enabled' => _('Add at least one paging group and enter a paging extension before enabling paging.'),
         'legacy' => _('Audio phones and authorized callers follow the linked announcement group and shared caller list until you convert this group.'),
@@ -276,7 +297,7 @@ $help = static function (string $id, string $text) use ($escape): void {
         'snapshotUnavailable' => _('Registration snapshot unavailable or stale. Check the phone-event collector in Help.'),
         'registeredExtensions' => _('receiving extensions registered'), 'contacts' => _('registered contacts'),
         'detectedDevices' => _('Detected devices'), 'unknownContacts' => _('unknown contacts'), 'offlineRecipients' => _('Unavailable extensions'),
-        'noReceivers' => _('No receiving phones are registered. Live audio requires a registered recipient phone.'),
+        'noReceivers' => _('No receiving phones are registered. Check the selected phones before relying on phone audio.'),
         'offlineVoicemail' => _('Voicemail recording is selected. Eligible unanswered mailboxes can receive a recording; this snapshot does not verify mailboxes.'),
         'registrationRechecked' => _('Registration is checked again when dialing; the caller’s phone is excluded.'),
         'snapshotObserved' => _('Snapshot'),
@@ -325,14 +346,18 @@ $help = static function (string $id, string $text) use ($escape): void {
         var observed = new Date(readinessInventory.observed_at);
         panel.append($('<p>', {'class':'help-block'}).text((Number.isFinite(observed.getTime()) ? labels.snapshotObserved + ': ' + observed.toLocaleString() + '. ' : '') + labels.registrationRechecked));
     }
-    function createSelector(target, titleId, chosen) {
+    function createSelector(target, titleId, chosen, desktop) {
         var selected = new Set((chosen || []).map(String)), id = 'sls-paging-selector-' + (++selectorSerial);
-        var map = {}, options = [];
-        phones.forEach(function (phone) { var value = String(phone.extension); if (!map[value]) { map[value] = true; options.push({value:value, label:value + (phone.name ? ' · ' + phone.name : '')}); } });
+        var map = Object.create(null), options = [];
+        (desktop ? desktopListeners : phones).forEach(function (item) {
+            var value = desktop ? item.id : String(item.extension);
+            var label = desktop ? item.label : value + (item.name ? ' · ' + item.name : '');
+            if (!map[value]) { map[value] = true; options.push({value:value, label:label, recent:desktop && item.recent}); }
+        });
         selected.forEach(function (value) { if (!map[value]) { options.push({value:value, label:value + ' · ' + labels.unavailable}); } });
         var wrap = $('<div>', {'class':'sls-paging-selector', role:'group', 'aria-labelledby':titleId});
         var toolbar = $('<div>', {'class':'sls-paging-selector-toolbar'});
-        var search = $('<input>', {type:'search', 'class':'form-control', placeholder:labels.search, 'aria-label':labels.search, 'aria-describedby':titleId});
+        var search = $('<input>', {type:'search', 'class':'form-control', placeholder:desktop ? labels.desktopSearch : labels.search, 'aria-label':desktop ? labels.desktopSearch : labels.search, 'aria-describedby':titleId});
         var count = $('<span>', {'aria-live':'polite'}), all = $('<button>', {type:'button'}).text(labels.all), clear = $('<button>', {type:'button'}).text(labels.clear);
         var list = $('<div>', {'class':'sls-paging-options', id:id});
         var empty = $('<div>', {'class':'sls-paging-selector-empty'});
@@ -341,6 +366,9 @@ $help = static function (string $id, string $text) use ($escape): void {
         options.forEach(function (option, index) {
             var input = $('<input>', {type:'checkbox', id:id + '-' + index, value:option.value}).prop('checked', selected.has(option.value));
             var label = $('<label>', {'class':'sls-paging-option', 'for':id + '-' + index}).append(input, $('<span>').text(option.label));
+            if (option.recent) {
+                label.append($('<span>', {'class':'sls-paging-badge'}).text(labels.recent));
+            }
             input.on('change', function () {
                 if (this.checked && selected.size >= 1000) { this.checked = false; error(labels.tooMany, !editor.prop('hidden')); return; }
                 if (this.checked) { selected.add(option.value); } else { selected.delete(option.value); } update();
@@ -350,7 +378,7 @@ $help = static function (string $id, string $text) use ($escape): void {
         function filter() {
             var query = search.val().toLowerCase().trim(), visible = 0;
             elements.forEach(function (item) { var show = item.search.indexOf(query) !== -1; item.node.prop('hidden', !show); if (show) { visible++; } });
-            empty.text(options.length ? labels.noMatch : labels.emptyPhones).prop('hidden', visible > 0);
+            empty.text(options.length ? (desktop ? labels.noDesktopMatch : labels.noMatch) : (desktop ? labels.emptyDesktops : labels.emptyPhones)).prop('hidden', visible > 0);
             all.prop('disabled', !visible);
         }
         search.on('input', filter);
@@ -380,10 +408,16 @@ $help = static function (string $id, string $text) use ($escape): void {
             if (independent) { stats.append($('<span>').append(icon('fa-comment-o'), ' ' + row.notify_extensions.length + ' ' + labels.notify)); }
             stats.append($('<span>').append(icon('fa-phone'), ' ' + (independent ? row.allowed_callers : shared.values()).length + ' ' + labels.callers));
             if (row.allow_external === '1') { stats.append($('<span>').append(icon('fa-globe'), ' ' + (row.external_callers || []).length + ' ' + labels.externalCallers)); }
+            if (independent && row.desktop_client_ids && row.desktop_client_ids.length) {
+                stats.append($('<span>').append(icon('fa-desktop'), ' ' + row.desktop_client_ids.length + ' ' + (row.desktop_client_ids.length === 1 ? labels.oneDesktop : labels.desktop)));
+            }
             card.append(stats);
             var recipients = independent ? row.extensions : group.extensions || [];
             var readiness = $('<div>', {'class':'sls-paging-readiness',role:'status','aria-live':'polite'}).data('recipients', recipients);
-            renderReadiness(readiness, recipients); card.append(readiness);
+            if (recipients.length) { renderReadiness(readiness, recipients); card.append(readiness); }
+            else if (independent && row.desktop_client_ids && row.desktop_client_ids.length) {
+                card.append($('<p>', {'class':'help-block'}).text(labels.desktopOnly));
+            }
             var pinStatus = row.require_pin !== '0' ? labels.pinOn : labels.pinOff;
             if (row.pin) { pinStatus += ' · ' + labels.unsaved; }
             if (row.allow_external === '1') { pinStatus += ' · ' + labels.externalPin; }
@@ -409,6 +443,7 @@ $help = static function (string $id, string $text) use ($escape): void {
         $('#sls-paging-legacy-summary').text(labels.legacy);
         if (independent) {
             selectors.audio = createSelector('#sls-paging-audio-selector', 'sls-paging-audio-label', draft.extensions);
+            selectors.desktop = createSelector('#sls-paging-desktop-selector', 'sls-paging-desktop-label', draft.desktop_client_ids, true);
             selectors.notify = createSelector('#sls-paging-notify-selector', 'sls-paging-notify-label', draft.notify_extensions);
             selectors.callers = createSelector('#sls-paging-authorized-selector', 'sls-paging-authorized-label', draft.allowed_callers);
             $('#sls-paging-text-message').val(draft.text_message);
@@ -462,8 +497,9 @@ $help = static function (string $id, string $text) use ($escape): void {
         if (!Number.isInteger(Number(row.menu_number)) || Number(row.menu_number) < 1 || Number(row.menu_number) > 10 || rows.some(function (other, otherIndex) { return otherIndex !== index && Number(other.menu_number) === Number(row.menu_number); })) { return labels.number; }
         if (standalone(row)) {
             if (!row.name.trim() || byteLength(row.name) > 64) { return labels.name; }
-            if (!row.extensions.length || !row.allowed_callers.length) { return labels.targets; }
-            if ([row.extensions, row.notify_extensions, row.allowed_callers].some(function (values) { return values.length > 1000; })) { return labels.tooMany; }
+            if ((!row.extensions.length && !(row.desktop_client_ids || []).length) || !row.allowed_callers.length) { return labels.targets; }
+            if (!row.extensions.length && row.notify_extensions.length) { return labels.textNeedsPhone; }
+            if ([row.extensions, row.notify_extensions, row.allowed_callers, row.desktop_client_ids || []].some(function (values) { return values.length > 1000; })) { return labels.tooMany; }
             if (!row.text_message.trim() || byteLength(row.text_message) > 1000) { return labels.message; }
         }
         if (row.pin && (!/^[0-9]{4,8}$/.test(row.pin) || row.pin.length !== Number(row.pin_length))) { return labels.pinLength; }
@@ -504,7 +540,7 @@ $help = static function (string $id, string $text) use ($escape): void {
         draft.pin_length = Number($('#sls-paging-pin-length').val()); draft.pin = $('#sls-paging-pin').val().trim();
         if (standalone(draft)) {
             draft.name = $('#sls-paging-group-name').val().trim(); draft.text_message = $('#sls-paging-text-message').val().trim();
-            draft.extensions = selectors.audio.values(); draft.notify_extensions = selectors.notify.values(); draft.allowed_callers = selectors.callers.values();
+            draft.desktop_client_ids = selectors.desktop.values(); draft.extensions = selectors.audio.values(); draft.notify_extensions = selectors.notify.values(); draft.allowed_callers = selectors.callers.values();
         }
         var problem = rowError(draft, editing); if (problem) { error(problem, true); return; }
         if (editing < 0) { rows.push(draft); } else { rows[editing] = draft; }
@@ -536,7 +572,7 @@ $help = static function (string $id, string $text) use ($escape): void {
             var payload = rows.map(function (row, index) {
                 var problem = rowError(row, index); if (problem) { throw new Error(groupName(row) + ': ' + problem); }
                 var output = {group_id:row.group_id, menu_number:row.menu_number, require_pin:row.require_pin, allow_external:row.allow_external || '0', external_callers:row.external_callers || [], pin_length:row.pin_length, pin:row.pin || ''};
-                if (standalone(row)) { ['name','extensions','notify_extensions','allowed_callers','text_message'].forEach(function (key) { output[key] = row[key]; }); }
+                if (standalone(row)) { ['name','extensions','notify_extensions','allowed_callers','text_message','desktop_client_ids'].forEach(function (key) { output[key] = row[key]; }); }
                 return output;
             });
             var encoded = JSON.stringify(payload), callers = JSON.stringify(shared.values());

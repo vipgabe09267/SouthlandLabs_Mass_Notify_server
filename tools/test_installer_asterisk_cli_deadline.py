@@ -668,8 +668,13 @@ time.sleep(10)
         for source in ('tools/install_release.sh','tools/uninstall_release.sh'):
             with self.subTest(source=source),tempfile.TemporaryDirectory(dir='/run',prefix='sls-final-output-') as name:
                 base=Path(name);base.chmod(0o755);entry,invoke=self.entry(base,source)
-                adapter=base/'adapter.py';adapter.write_text('import fcntl,sys\nfrom pathlib import Path\nbody=Path(sys.argv[1]).read_text();sys.argv=sys.argv[1:]\noriginal=fcntl.fcntl\ndef failed(fd,operation,*args):\n if operation==fcntl.F_GETPIPE_SZ:raise OSError("private final-drain failure")\n return original(fd,operation,*args)\nfcntl.fcntl=failed\nexec(compile(body,"native-final-output-fixture","exec"),{"__name__":"__main__"})\n')
-                text=entry.read_text();boundary='/usr/bin/python3 -I /dev/fd/3';text=text.replace(boundary,'/usr/bin/python3 -I '+shlex.quote(str(adapter))+' /dev/fd/3',1);entry.write_text(text)
+                # An immediate exit can deliver EOF on both pipes before poll()
+                # reports success. Inject at the transition, even with no pipes.
+                text=entry.read_text()
+                transition="            draining = True\n"
+                self.assertEqual(text.count(transition),1)
+                entry.write_text(text.replace(transition, transition +
+                    '            if status == 0: raise OSError("private final-drain failure")\n'))
                 result=subprocess.run(['/bin/bash','-c','source "$1"; '+invoke+' /usr/bin/true','fixture',str(entry)],capture_output=True,timeout=2)
                 self.assertNotEqual(result.returncode,0)
                 self.assertIn(b'Native PBX command supervision failed',result.stderr)

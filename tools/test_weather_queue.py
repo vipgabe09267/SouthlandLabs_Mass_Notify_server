@@ -638,6 +638,16 @@ def mark(event, name):
 def inert(job_id, job):
     name=job['payload']['feature']['id']; behavior=behaviors.get(name,{})
     mark('start',name)
+    if behavior.get('peer'):
+        # Check simultaneous dispatch without assuming which child imports first.
+        # A serial dispatcher still fails because its first child times out.
+        (trace.parent/(name+'.started')).touch()
+        peer=trace.parent/(behavior['peer']+'.started')
+        deadline=time.monotonic()+2
+        while not peer.exists():
+            if time.monotonic()>=deadline:
+                raise RuntimeError('The other area did not start concurrently')
+            time.sleep(0.01)
     if behavior.get('grandchild'):
         child_code="import os,signal,time; from pathlib import Path; signal.signal(signal.SIGTERM,signal.SIG_IGN); Path(os.environ['DATA_DIR']+'/grandchild.pid').write_text(str(os.getpid())); time.sleep(30)"
         subprocess.Popen(['/usr/bin/timeout','30',sys.executable,'-c',child_code])
@@ -691,12 +701,16 @@ raise SystemExit(q.deliver_claim(sys.argv[3],sys.argv[4]))
         overlap, _ = self.add('overlap', 'south', issued=now-20)
         independent, _ = self.add('independent', 'west', issued=now-10)
         self.recipients(slow, ['1000']); self.recipients(overlap, ['1000']); self.recipients(independent, ['1001'])
-        launch = self.process_launcher({'slow': {'sleep': 0.7}, 'independent': {'sleep': 0.05}})
+        launch = self.process_launcher({'slow': {'peer': 'independent', 'sleep': 0.1},
+                                        'independent': {'peer': 'slow'}})
         with mock.patch.object(queue, 'start_delivery', side_effect=launch), \
              mock.patch.object(queue, 'DISPATCH_SECONDS', 8), mock.patch.object(queue, 'DELIVERY_SECONDS', 5):
             self.assertEqual(queue.dispatch(), 0)
         trace = self.traces()
-        event_time = lambda kind, name: next(row['time'] for row in trace if row['event'] == kind and row['name'] == name)
+        def event_time(kind, name):
+            matches=[row['time'] for row in trace if row['event'] == kind and row['name'] == name]
+            self.assertEqual(len(matches), 1, (kind, name, trace))
+            return matches[0]
         self.assertLess(event_time('start','independent'), event_time('end','slow'))
         self.assertLess(event_time('end','slow'), event_time('start','overlap'))
         self.assertEqual(len([row for row in trace if row['event']=='start']),3)

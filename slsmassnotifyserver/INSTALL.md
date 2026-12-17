@@ -261,6 +261,10 @@ No. The module uses the private Asterisk context `sls-alert-audio`.
 
 Use the authenticated `/api/sipnotify/desktop/stream` server-sent-event endpoint. It uses the same per-client Basic credentials and target filtering as the `/api/sipnotify/desktop` JSON fallback.
 
+The desktop readiness minimum is **1.0.16-beta**. Per-announcement sound and live paging require a receiver with **1.0.17-beta** support. Older apps may still read a message even when you choose visual delivery only.
+
+For dial-in pages, select the enrolled computers in **Paging → Desktop listeners** and enable live paging in the app. Apply Config before testing. The installer checks the local route to `/api/sipnotify/desktop/page` without sending audio. If you use a reverse proxy, also allow this path through the same HTTPS origin as the desktop feed. See [Paging](docs/PAGING.md) and [desktop readiness](docs/DESKTOP_READINESS.md).
+
 ### How are credentials generated?
 
 Fresh installation generates random Control API, desktop encryption, desktop client, and AMI credentials when missing. These are stored in the central `.config` and preserved during updates.

@@ -498,12 +498,16 @@ foreach ($desktopClients as $desktopClient) {
 				<div class="sls-option-box">
 					<div class="form-group">
 						<label for="dashboard_announcement_audio_mode"><?php echo _('Audio'); ?></label>
-						<select class="form-control" id="dashboard_announcement_audio_mode" name="announcement_audio_mode">
+						<select class="form-control" id="dashboard_announcement_audio_mode" name="announcement_audio_mode" aria-describedby="sls-desktop-audio-help">
 							<option value="none"><?php echo _('None (visual/text only)'); ?></option>
 							<option value="tones"><?php echo _('Tones only'); ?></option>
 							<option value="tts"><?php echo _('TTS only'); ?></option>
 							<option value="tones_tts" selected><?php echo _('Tones and TTS'); ?></option>
 						</select>
+						<p class="help-block sls-compact-help" id="sls-desktop-audio-help">
+							<span id="sls-desktop-sound" role="status"><?php echo _('Selected desktops play a local tone, then read the message.'); ?></span>
+							<?php echo _('Requires desktop app 1.0.17-beta or later. Local mute still applies. Older apps may still read the message.'); ?>
+						</p>
 					</div>
 					<label class="checkbox-inline" style="display:block; margin-left:0;">
 						<input type="checkbox" id="dashboard_announcement_colored" name="announcement_colored" value="1">
@@ -873,6 +877,15 @@ foreach ($desktopClients as $desktopClient) {
 	}
 	function renderAudioOptions() {
 		if (audioMode && toneOptions) {
+			var desktopHint = document.getElementById('sls-desktop-sound');
+			if (desktopHint) {
+				desktopHint.textContent = <?php echo json_encode([
+					'none' => _('Selected desktops show the message silently.'),
+					'tones' => _('Selected desktops play a local tone without speech.'),
+					'tts' => _('Selected desktops read the message without a tone.'),
+					'tones_tts' => _('Selected desktops play a local tone, then read the message.'),
+				], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>[audioMode.value] || '';
+			}
 			var showTones = audioMode.value === 'tones' || audioMode.value === 'tones_tts';
 			toneOptions.style.display = showTones ? '' : 'none';
 			toneOptions.setAttribute('aria-hidden', showTones ? 'false' : 'true');
