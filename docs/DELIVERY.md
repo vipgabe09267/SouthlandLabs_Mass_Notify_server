@@ -266,10 +266,18 @@ Already submitted playback is not cut off and uncertainty is not replayed.
 
 For a forecast zone, use [NWS Public Zone Maps](https://www.weather.gov/pimar/PubZone):
 combine the state abbreviation, `Z` and three-digit number, such as `TXZ163`.
-Adaptive lightning polling follows current alerts/forecast periods and provider
-quotas. Weather.gov outages default to Standby after usable data and grace expire.
-Optional five-minute fallback polling lasts 15–120 minutes, default 30, using a
-durable per-area deadline that restarts/settings changes cannot renew.
+Adaptive lightning polling checks Weather.gov each minute using recent alerts
+and cached forecasts. During a qualifying storm and its grace period, SLL checks
+Xweather every four minutes or Tempest and Meteomatics every five minutes.
+The saved continuous period applies when adaptive protection is off. The dashboard
+warns if a poll is overdue by more than two minutes. Standby checks can be current
+even when the last lightning observation is older.
+
+After usable weather data and grace expire, polling defaults to standby. Optional
+fallback uses the same storm interval. Each area has a deadline of 15–120 minutes
+and one attempt per five minutes of allowance, rounded up. The default is 30
+minutes and six attempts. Either limit can stop polling first. A restart or
+settings change does not renew the allowance.
 Missing weather coverage is not clear and never creates an all-clear.
 See [alert setup and configuration](../INSTALL.md).
 

@@ -82,6 +82,22 @@ class XweatherGroupTests(unittest.TestCase):
         self.assertEqual(groups[1]["recipients"], ["1001"])
         self.assertEqual(groups[1]["radius_miles"], 7)
 
+    def test_area_priority_rotates_by_actual_round_in_adaptive_mode(self):
+        settings = dict(fixture_config(), query_interval_minutes=1, adaptive_free_tier="1")
+        first = []
+        with mock.patch.object(worker, "load_config", return_value=({}, settings)), \
+                mock.patch.dict(worker.os.environ, {}, clear=True):
+            for tick in (2400, 2640, 2880):
+                calls = []
+                def run_one():
+                    calls.append(os.environ["XWEATHER_ACTIVE_GROUP_ID"])
+                    return 0
+                with mock.patch.object(worker.time, "time", return_value=tick), \
+                        mock.patch.object(worker, "main", side_effect=run_one):
+                    self.assertEqual(worker.run_configured_group_cycle(), 0)
+                first.append(calls[0])
+        self.assertEqual(first, ["north", "south", "north"])
+
     def test_legacy_singleton_uses_the_php_compatible_selection_id(self):
         legacy = {
             "enabled": "1",

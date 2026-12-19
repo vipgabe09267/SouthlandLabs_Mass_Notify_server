@@ -3223,14 +3223,45 @@ class Slsmassnotifyserver implements \BMO
 		);
 	}
 
+	// Mirrors lightning_query_minutes() in the polling worker. Adaptive mode
+	// preserves the continuous period for later use without applying it.
+	private function lightningQueryIntervalMinutes(array $xweather): int
+	{
+		$usesXweather = !in_array($xweather['provider'] ?? 'xweather', ['tempest', 'meteomatics'], true);
+		$default = $usesXweather ? 4 : 5;
+		if (($xweather['adaptive_free_tier'] ?? '1') === '1') {
+			return $default;
+		}
+		return min($usesXweather ? 4 : 10, max(1, (int)($xweather['query_interval_minutes'] ?? $default)));
+	}
+
+	private function lightningPollWarning(array $xweather, array $status, int $now, string $provider, ?string $area = null): ?string
+	{
+		$timestamp = $this->parseTimestamp($status['last_xweather_poll_at'] ?? '');
+		if ($timestamp === null) {
+			return $area === null
+				? sprintf(_('%s Lightning polling has not reported status yet'), $provider)
+				: sprintf(_('Lightning trigger area %s has not reported polling status yet'), $area);
+		}
+		if ($now - $timestamp > $this->lightningQueryIntervalMinutes($xweather) * 60 + 120) {
+			return $area === null
+				? sprintf(_('%s Lightning polling status is stale'), $provider)
+				: sprintf(_('Lightning trigger area %s polling status is stale'), $area);
+		}
+		$state = strtolower(trim((string)($status['last_xweather_poll_status'] ?? '')));
+		if (!in_array($state, ['fault', 'quota_guard', 'gate_unavailable', 'fallback_exhausted'], true)) {
+			return null;
+		}
+		$message = $this->normalizeStatusMessage($status['last_xweather_poll_message'] ?? '', sprintf(_('%s Lightning polling needs attention'), $provider));
+		return $area === null ? $message : sprintf('%s: %s', $area, $message);
+	}
+
 	private function buildXweatherApiUsageSummary(array $status, array $settings, $now = null)
 	{
 		$now = $now === null ? time() : max(0, (int)$now);
 		$limit = max(0, (int)($status['xweather_rate_limit_period'] ?? 0));
 		$remaining = max(0, (int)($status['xweather_rate_remaining_period'] ?? 0));
-		$provider = (string)($settings['xweather']['provider'] ?? 'xweather');
-		if (!in_array($provider, ['xweather', 'tempest', 'meteomatics'], true)) { $provider = 'xweather'; }
-		$interval = min($provider === 'xweather' ? 4 : 10, max(1, (int)($settings['xweather']['query_interval_minutes'] ?? 4)));
+		$interval = $this->lightningQueryIntervalMinutes((array)($settings['xweather'] ?? []));
 		$queryCost = max(0, (int)($status['xweather_last_query_cost_tokens'] ?? 0));
 		$resetAt = trim((string)($status['xweather_rate_reset_period'] ?? ''));
 		$resetTimestamp = max(0, (int)($status['xweather_rate_reset_epoch'] ?? 0));
@@ -6049,27 +6080,18 @@ class Slsmassnotifyserver implements \BMO
 					if (in_array(strtolower((string)($groupStatus['last_xweather_external_status'] ?? '')), ['fault', 'uncertain'], true)) {
 						$warnings[] = sprintf('%s: %s', $groupName, $this->normalizeStatusMessage($groupStatus['last_xweather_external_message'] ?? '', _('External delivery remains unconfirmed.')));
 					}
-					$xweatherPollTimestamp = $this->parseTimestamp($groupStatus['last_xweather_poll_at'] ?? '');
-					$pollState = strtolower(trim((string)($groupStatus['last_xweather_poll_status'] ?? '')));
-					if ($xweatherPollTimestamp === null) {
-						$warnings[] = sprintf(_('Lightning trigger area %s has not reported polling status yet'), $groupName);
-					} elseif (($now - $xweatherPollTimestamp) > (($queryInterval * 60) + 120)) {
-						$warnings[] = sprintf(_('Lightning trigger area %s polling status is stale'), $groupName);
-					} elseif (in_array($pollState, ['fault', 'quota_guard'], true)) {
-							$warnings[] = sprintf('%s: %s', $groupName, $this->normalizeStatusMessage($groupStatus['last_xweather_poll_message'] ?? '', sprintf(_('%s polling needs attention'), $lightningProvider)));
+					$warning = $this->lightningPollWarning($xweather, $groupStatus, $now, $lightningProvider, $groupName);
+					if ($warning !== null) {
+						$warnings[] = $warning;
 					}
 					if (strtolower(trim((string)($groupStatus['last_xweather_delivery_status'] ?? ''))) === 'fault') {
 						$warnings[] = sprintf('%s: %s', $groupName, $this->normalizeStatusMessage($groupStatus['last_xweather_delivery_message'] ?? '', _('Lightning alert delivery reported a fault')));
 					}
 				}
 			} else {
-				$xweatherPollTimestamp = $this->parseTimestamp($statusData['last_xweather_poll_at'] ?? '');
-				if ($xweatherPollTimestamp === null) {
-						$warnings[] = sprintf(_('%s Lightning polling has not reported status yet'), $lightningProvider);
-				} elseif (($now - $xweatherPollTimestamp) > (($queryInterval * 60) + 120)) {
-						$warnings[] = sprintf(_('%s Lightning polling status is stale'), $lightningProvider);
-				} elseif (in_array(strtolower(trim((string)($statusData['last_xweather_poll_status'] ?? ''))), ['fault', 'quota_guard'], true)) {
-						$warnings[] = $this->normalizeStatusMessage($statusData['last_xweather_poll_message'] ?? '', sprintf(_('%s Lightning polling needs attention'), $lightningProvider));
+				$warning = $this->lightningPollWarning($xweather, $statusData, $now, $lightningProvider);
+				if ($warning !== null) {
+					$warnings[] = $warning;
 				}
 				if (strtolower(trim((string)($statusData['last_xweather_delivery_status'] ?? ''))) === 'fault') {
 					$warnings[] = $this->normalizeStatusMessage($statusData['last_xweather_delivery_message'] ?? '', _('Lightning alert delivery reported a fault'));
@@ -6081,14 +6103,12 @@ class Slsmassnotifyserver implements \BMO
 			if (!empty($usageSummary['snapshot_current']) && $rateLimit > 0 && $rateRemaining <= max(10, (int)floor($rateLimit * 0.1))) {
 				$warnings[] = sprintf(_('Xweather API quota is low: %d of %d usage tokens remain'), $rateRemaining, $rateLimit);
 			}
-			$queryCost = max(0, (int)($statusData['xweather_last_query_cost_tokens'] ?? 0));
 			$resetAt = strtotime((string)($statusData['xweather_rate_reset_period'] ?? '')) ?: 0;
-			$intervalMinutes = min(($xweather['provider'] ?? 'xweather') === 'xweather' ? 4 : 10, max(1, (int)($xweather['query_interval_minutes'] ?? 4)));
-			$estimatedDailyCost = $queryCost * (int)ceil(1440 / $intervalMinutes);
+			$estimatedDailyCost = $usageSummary['estimated_tokens_per_day'];
 			$daysUntilReset = $resetAt > $now ? (($resetAt - $now) / 86400) : 0;
 			$estimatedDailyCost *= max(1, count($enabledLightningGroups));
 			if (!empty($usageSummary['snapshot_current']) && ($xweather['adaptive_free_tier'] ?? '1') !== '1' && $estimatedDailyCost > 0 && $daysUntilReset > 0 && $rateRemaining < ($estimatedDailyCost * $daysUntilReset)) {
-				$warnings[] = sprintf(_('Xweather quota may not last to the account reset at the current %d-minute query period'), $intervalMinutes);
+				$warnings[] = sprintf(_('Xweather quota may not last to the account reset at the current %d-minute query period'), $usageSummary['interval_minutes']);
 			}
 		}
 		if (strtolower(trim((string)($statusData['last_delivery_status'] ?? ''))) === 'fault') {
@@ -14387,6 +14407,7 @@ PY;
 		if ($closingTone === 'use_default') {
 			$closingTone = '';
 		}
+		$defaultInterval = $provider === 'xweather' ? 4 : 5;
 		$groups = $this->normalizeXweatherGroups(
 			array_key_exists('groups', $value) ? $value['groups'] : null,
 			$value
@@ -14406,7 +14427,7 @@ PY;
 			'client_secret' => $cleanSecret($value['client_secret'] ?? ''),
 			'location' => $location,
 			'radius_miles' => !empty($groups) ? (int)$groups[0]['radius_miles'] : $this->normalizeInt($value['radius_miles'] ?? 25, 1, 62, 25),
-			'query_interval_minutes' => $this->normalizeInt($value['query_interval_minutes'] ?? 4, 1, $provider === 'xweather' ? 4 : 10, 4),
+			'query_interval_minutes' => $this->normalizeInt($value['query_interval_minutes'] ?? $defaultInterval, 1, $provider === 'xweather' ? 4 : 10, $defaultInterval),
 			'adaptive_free_tier' => $this->normalizeStoredFlag($value['adaptive_free_tier'] ?? '1', '1', _('Lightning free-tier adaptation')),
 			'adaptive_grace_minutes' => $this->normalizeInt($value['adaptive_grace_minutes'] ?? 60, 5, 120, 60),
 			'adaptive_gate_failure_policy' => ($value['adaptive_gate_failure_policy'] ?? 'standby') === 'bounded_poll' ? 'bounded_poll' : 'standby',

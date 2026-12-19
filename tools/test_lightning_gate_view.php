@@ -11,7 +11,7 @@ $render = static function (array $policy): string {
 $default = $render([]);
 $bounded = $render(['adaptive_gate_failure_policy' => 'bounded_poll', 'adaptive_fallback_minutes' => 45]);
 foreach ([$default, $bounded] as $html) {
-    foreach (['name="xweather[adaptive_gate_failure_policy]"', 'name="xweather[adaptive_fallback_minutes]"', 'Fallback exhausted', 'Fallback attempts: 6 / 6.', 'Allowance ends', '&lt;script&gt;unsafe&lt;/script&gt;', 'An outage never generates an all-clear.'] as $required) {
+    foreach (['name="xweather[adaptive_gate_failure_policy]"', 'name="xweather[adaptive_fallback_minutes]"', 'Fallback exhausted', 'Fallback attempts: 6 / 6.', 'Allowance ends', '&lt;script&gt;unsafe&lt;/script&gt;', 'An outage never generates an all-clear.', 'Continuous query period', 'every four minutes for Xweather', 'six attempts'] as $required) {
         if (strpos($html, $required) === false) throw new RuntimeException('Missing rendered policy/status: ' . $required);
     }
     if (strpos($html, '<script>unsafe</script>') !== false) throw new RuntimeException('Coverage message not escaped');

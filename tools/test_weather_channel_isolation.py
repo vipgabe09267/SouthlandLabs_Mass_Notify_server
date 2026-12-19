@@ -91,6 +91,15 @@ class IsolationTests(unittest.TestCase):
                 self.assertEqual(result[0], 'cancelled')
                 self.assertEqual(order, [])
 
+    def test_delayed_lightning_uses_active_period_not_saved_continuous_period(self):
+        observation = {'last_observed_at': time.time() - 720, 'active': True, 'cluster_started': 1}
+        settings = {'provider': 'tempest', 'query_interval_minutes': 10, 'adaptive_free_tier': '1'}
+        result, order = self.queued_lightning(observation=observation, area_changes=settings)
+        self.assertEqual((result[0], order), ('cancelled', []))
+        settings['adaptive_free_tier'] = '0'
+        result, order = self.queued_lightning(observation=observation, area_changes=settings)
+        self.assertEqual(result[0], 'complete')
+
     def test_lightning_audio_failure_still_submits_visual(self):
         with mock.patch.object(lightning, 'queue_audio', side_effect=RuntimeError('spool unavailable')), \
              mock.patch.object(lightning, 'send_visual') as visual:

@@ -71,10 +71,52 @@ $tempest = $method->invoke($fixture, [
 	'xweather_rate_reset_epoch' => strtotime('Thu, 17 Sep 2026 00:00:00 GMT'),
 	'xweather_rate_observed_at' => '2026-08-21T23:00:00+00:00',
 	'xweather_last_query_cost_tokens' => 10,
-], ['xweather'=>['provider'=>'tempest','query_interval_minutes'=>10]], $now);
+], ['xweather'=>['provider'=>'tempest','adaptive_free_tier'=>'0','query_interval_minutes'=>10]], $now);
 if (($tempest['interval_minutes'] ?? 0) !== 10 || ($tempest['max_queries_per_day'] ?? 0) !== 144
 	|| ($tempest['estimated_tokens_per_day'] ?? 0) !== 1440 || ($tempest['estimated_days_remaining'] ?? null) !== 10.4) {
 	xweather_usage_fail('A non-Xweather provider was incorrectly costed at the Xweather four-minute ceiling.');
+}
+
+// A saved continuous interval must not set the deadline in storm mode.
+$intervals = [
+	['xweather', '1', 1, 4], ['xweather', '1', 4, 4],
+	['tempest', '1', 1, 5], ['meteomatics', '1', 10, 5],
+	['xweather', '0', 1, 1], ['xweather', '0', 10, 4],
+	['tempest', '0', 10, 10], ['meteomatics', '0', 2, 2],
+];
+foreach ($intervals as [$provider, $adaptive, $saved, $effective]) {
+	$policy = ['provider'=>$provider, 'adaptive_free_tier'=>$adaptive, 'query_interval_minutes'=>$saved];
+	$usage = $method->invoke($fixture, [], ['xweather'=>$policy], $now);
+	if ($usage['interval_minutes'] !== $effective || $usage['max_queries_per_day'] !== (int)ceil(1440 / $effective)) {
+		xweather_usage_fail("Wrong usage estimate for $provider adaptive=$adaptive saved=$saved.");
+	}
+}
+$warning = $reflection->getMethod('lightningPollWarning');
+foreach ($intervals as [$provider, $adaptive, $saved, $effective]) {
+	$policy = ['provider'=>$provider, 'adaptive_free_tier'=>$adaptive, 'query_interval_minutes'=>$saved];
+	$deadline = 60 * $effective + 120;
+	foreach ([null, 'Area'] as $area) {
+		foreach ([0, 181, 201, $deadline - 1, $deadline, $deadline + 1, 421, 901] as $age) {
+			$row = ['last_xweather_poll_at'=>gmdate('c', $now - $age), 'last_xweather_poll_status'=>'ok'];
+			$message = $warning->invoke($fixture, $policy, $row, $now, $provider, $area);
+			if ($age > $deadline ? !str_contains((string)$message, 'stale') : $message !== null) {
+				xweather_usage_fail("Wrong dashboard warning for $provider at $age seconds, adaptive=$adaptive saved=$saved.");
+			}
+		}
+	}
+}
+foreach ([null, 'Area'] as $area) {
+	foreach (['standby', 'ok', 'gate_unavailable', 'fallback_exhausted', 'fault', 'quota_guard'] as $state) {
+		$row = ['last_xweather_poll_at'=>gmdate('c', $now), 'last_xweather_poll_status'=>$state,
+			'last_xweather_poll_message'=>'Fixture status'];
+		$message = $warning->invoke($fixture, [], $row, $now, 'Xweather', $area);
+		if (in_array($state, ['standby', 'ok'], true) ? $message !== null : !str_contains((string)$message, 'Fixture status')) {
+			xweather_usage_fail("Wrong health for recent $state.");
+		}
+	}
+	if (!str_contains((string)$warning->invoke($fixture, [], [], $now, 'Xweather', $area), 'has not reported')) {
+		xweather_usage_fail('Missing poll history appeared healthy.');
+	}
 }
 
 $unknown = $method->invoke($fixture, [

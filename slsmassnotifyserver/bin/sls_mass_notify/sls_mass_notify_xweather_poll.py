@@ -762,7 +762,7 @@ def adaptive_gate_outage(state, now, xweather):
         state["adaptive_gate_status"] = "fallback_exhausted"
         return False, "Weather.gov gate unavailable: bounded fallback expired or reached its query limit. Paid polling paused; restore Weather.gov data or explicitly select continuous monitoring."
     state["adaptive_gate_status"] = "fallback"
-    return True, "Weather.gov gate unavailable: temporary five-minute fallback polling is active, subject to the shared quota budget."
+    return True, "Weather.gov is unavailable. Temporary polling is active until the time or query limit is reached, subject to quota."
 
 
 def adaptive_gate_status_patch(state, now):
@@ -1406,6 +1406,23 @@ def commit_local_event_state(state, event_kind, now):
     atomic_json_update(STATE_FILE, state)
 
 
+def adaptive_enabled(settings):
+    return str(settings.get("adaptive_free_tier", "1")) not in {"0", "false", "False"}
+
+
+def lightning_query_minutes(settings):
+    """Use the same period for polling, area rotation and delayed delivery."""
+    xweather = settings.get("provider", "xweather") == "xweather"
+    if adaptive_enabled(settings):
+        return 4 if xweather else 5
+    requested = int(settings.get("query_interval_minutes", 4 if xweather else 5))
+    return min(4 if xweather else 10, max(1, requested))
+
+
+def lightning_observation_max_age(settings):
+    return max(660, 2 * lightning_query_minutes(settings) * 60 + 60)
+
+
 def main():
     requested_group_id = os.environ.get("XWEATHER_ACTIVE_GROUP_ID", "").strip()
     try:
@@ -1509,15 +1526,13 @@ def main():
     if not location or not has_test_destination or (test_event not in {"entry", "clear"} and (not client_id or (xweather.get("provider", "xweather") != "tempest" and not client_secret))):
         log("enabled integration is missing credentials, location, or recipients")
         return 1
-    adaptive = str(xweather.get("adaptive_free_tier", "1")) not in {"0", "false", "False"}
+    adaptive = adaptive_enabled(xweather)
     settings = {
         "provider": xweather.get("provider", "xweather"),
         "location": location,
         "radius_miles": min(62, max(1, int(xweather.get("radius_miles", 25)))),
         "strike_type": str(xweather.get("strike_type") or "cloud_to_ground") if str(xweather.get("strike_type") or "cloud_to_ground") in STRIKE_FILTERS else "cloud_to_ground",
-        "query_interval_minutes": (4 if adaptive else min(4,max(1,int(xweather.get("query_interval_minutes",4)))))
-            if xweather.get("provider","xweather")=="xweather"
-            else (5 if adaptive else min(10,max(1,int(xweather.get("query_interval_minutes",5))))),
+        "query_interval_minutes": lightning_query_minutes(xweather),
         "client_id": client_id,
         "client_secret": client_secret,
     }
@@ -1642,7 +1657,6 @@ def main():
             return 1
     last_observed = int(state.get("last_observed_at", 0) or 0)
     clear_seconds = max(5, min(120, int(xweather.get("all_clear_minutes", 10) or 10))) * 60
-    expected_interval = settings["query_interval_minutes"] * 60
     observation_gap = max(0, observation_start-last_observed) if last_observed else 0
     continuous_since=int(state.get("continuous_observation_since",observation_start) or observation_start)
     if observation_gap or continuous_since>observation_end:
@@ -1654,7 +1668,7 @@ def main():
             "xweather_observation_gap_seconds": observation_gap,
             "xweather_observed_record_count": len(records),
         })
-    if test_event == "" and last_observed and now - last_observed > max(660, clear_seconds, 2 * expected_interval + 60) and not state.get("local_dispatch_intent"):
+    if test_event == "" and last_observed and now - last_observed > max(clear_seconds, lightning_observation_max_age(xweather)) and not state.get("local_dispatch_intent"):
         # We cannot claim continuity across an unobserved storm. A fresh strike
         # after this gap rearms once; never announce an all-clear for the gap.
         state.update(active=False, notified=False, empty_polls=0, rearmed_after_gap=True)
@@ -2037,8 +2051,7 @@ def deliver_queued_event(record):
     if record['configuration_identity'] != lightning_area_identity(config, area) or quiet_hours_active(area):
         return 'cancelled', 'Lightning area changed or quiet hours now apply.'
     observation = read_state()
-    interval = max(1, min(10, int(area.get('query_interval_minutes', 5) or 5))) * 60
-    if not 0 <= time.time() - observation.get('last_observed_at', 0) <= max(660, 2 * interval + 60):
+    if not 0 <= time.time() - observation.get('last_observed_at', 0) <= lightning_observation_max_age(area):
         return 'cancelled', 'Lightning observation is stale; no delayed alert was sent.'
     if record['event_kind'] == 'entry':
         if not observation.get('active') or observation.get('cluster_started') != record['cluster_started']:
@@ -2158,7 +2171,7 @@ def run_configured_group_cycle():
     # Rotate by query round, not minute: five areas with a five-minute interval
     # would otherwise keep exactly the same first area on every due query.
     if selected and not test_event and not verify_only:
-        interval = max(1, min(10, int(xweather.get('query_interval_minutes', 5) or 5))) * 60
+        interval = lightning_query_minutes(xweather) * 60
         offset = (int(time.time()) // interval) % len(selected)
         selected = selected[offset:] + selected[:offset]
     for group in selected:

@@ -25,6 +25,7 @@
 - The beta and Enterprise Labs warnings explain the risks in plain language. Existing acknowledgments still apply. The Labs countdown pauses when you leave the tab.
 - Wall displays rotate groups of ten and offer previous, next and pause controls. System Recording searches retain the chosen item and explain incomplete results or expired sessions.
 - Switching schedule types retains draft dates. Calendar import accepts translated holiday names and checks for one calendar version.
+- Fixed false stale warnings during adaptive lightning polling. The dashboard now reports weather-data outages when polling pauses. Delayed alerts and area rotation use the active provider interval.
 - Added nine optional weather events. All start off. Existing zones and quiet hours still control delivery.
 - Improved setup labels, mobile file uploads, integration controls and trigger validation. Updated the offline sensor build dependencies.
 

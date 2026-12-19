@@ -181,6 +181,8 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
     def test_lightning_preserves_period_and_limits_provider_choices(self):
         self.page.goto(self.url+'/?lightning=1')
         period=self.page.locator('#sls-lightning-query-interval')
+        self.assertEqual(self.page.locator('label[for=sls-lightning-query-interval]').inner_text(), 'Continuous query period')
+        self.assertIn('every four minutes for Xweather', self.page.locator('body').inner_text())
         self.assertEqual(period.input_value(),'2')
         self.page.locator('#sls-lightning-adaptive').locator('..').click()
         self.page.locator('#sls-lightning-adaptive').locator('..').click()
@@ -218,6 +220,8 @@ if ($_SERVER['REQUEST_METHOD']==='POST') {
     def test_setup_polling_choices_match_the_selected_provider(self):
         self.page.goto(self.url+'/?setup=1')
         period=self.page.locator('[name="xweather[query_interval_minutes]"]')
+        self.assertEqual(period.get_attribute('aria-label'), 'Continuous period')
+        self.assertIn('every five minutes for Tempest', self.page.locator('body').text_content())
         self.assertEqual(period.input_value(),'2')
         self.assertEqual(period.locator('option:not([disabled])').count(),4)
         self.page.locator('#sls-setup-lightning-provider').select_option('meteomatics')

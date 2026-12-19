@@ -92,6 +92,20 @@ class GatePolicy(unittest.TestCase):
         self.cache(self.now+302)
         self.assertFalse(self.gate(state, self.now+302)[0]); self.assertIsNone(state['adaptive_gate_outage'])
 
+    def test_storm_polling_keeps_its_period_with_a_shorter_continuous_setting(self):
+        for provider, seconds in [('xweather', 240), ('tempest', 300), ('meteomatics', 300)]:
+            with self.subTest(provider=provider):
+                self.cfg.update(provider=provider, adaptive_free_tier='1', query_interval_minutes=1)
+                self.cache(self.now, active=True)
+                self.assertEqual(self.poll(self.now), 1)
+                status = m.read_json_object(m.STATUS_FILE)['xweather_groups']['area']
+                self.assertEqual(status['last_xweather_poll_status'], 'ok')
+                self.assertEqual(self.poll(self.now + seconds - 1), 0)
+                held = m.read_json_object(m.STATUS_FILE)['xweather_groups']['area']
+                self.assertEqual(held['last_xweather_poll_at'], status['last_xweather_poll_at'])
+                self.assertEqual(self.poll(self.now + seconds), 1)
+                self.now += 1000
+
     def test_real_polling_interval_budget_restart_and_recovery(self):
         self.assertEqual(self.poll(self.now), 1)
         self.assertEqual(self.poll(self.now+1), 0)

@@ -1680,12 +1680,11 @@ def validate_external_weather(record, config, directory, now=None):
                 return "cancelled", "source_superseded", group
             critical = str((record.get("payload") or {}).get("event", "")) in (group.get("quiet_critical_events") or [])
         else:
-            from sls_mass_notify_xweather_poll import lightning_area_identity
+            from sls_mass_notify_xweather_poll import lightning_area_identity, lightning_observation_max_age
             if validity.get("configuration_identity") != lightning_area_identity(config, group):
                 return "cancelled", "source_area_changed", group
             observation = _read_weather_observation(Path(directory) / f"xweather-lightning-state-{validity['group_id']}.json", 2 * 1024 * 1024)
-            interval = max(1, min(10, int(group.get("query_interval_minutes", 5) or 5))) * 60
-            if not 0 <= now - float(observation.get("last_observed_at", 0)) <= max(660, 2 * interval + 60):
+            if not 0 <= now - float(observation.get("last_observed_at", 0)) <= lightning_observation_max_age(group):
                 return "deferred", "source_observation_stale", group
             if observation.get("cluster_started") != validity.get("cluster_started"):
                 return "cancelled", "source_superseded", group

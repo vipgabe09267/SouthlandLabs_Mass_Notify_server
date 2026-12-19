@@ -46,6 +46,18 @@ class ChildBoundary(unittest.TestCase):
             'desktop':{'client_ids':json.dumps({'alice':'cli_'+'a'*24})}})
 
     def save(self):self.path.write_text(json.dumps(self.observation));self.path.chmod(0o640)
+    def test_retry_uses_active_provider_interval(self):
+        policy = self.settings['xweather']
+        policy.update(provider='meteomatics', query_interval_minutes=10, adaptive_free_tier='1')
+        group = lightning.select_group(policy, 'north')
+        self.context['source_validity']['configuration_identity'] = lightning.lightning_area_identity(self.settings, group)
+        self.clock = 1100 + 660
+        self.assertEqual(self.current(), 'eligible')
+        self.clock += 1
+        self.assertEqual(self.current(), 'deferred')
+        policy['adaptive_free_tier'] = '0'
+        self.assertEqual(self.current(), 'eligible')
+
     def current(self):return destinations.validate_external_weather(self.context,self.settings,self.root,now=self.clock)[0]
     def clear(self):self.observation['active']=False;self.save()
 
