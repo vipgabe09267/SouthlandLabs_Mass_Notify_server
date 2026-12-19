@@ -10,7 +10,7 @@ Include the SLL, FreePBX and Asterisk versions, which interface was affected, wh
 
 ## Supported releases
 
-The supported prerelease is currently `0.2.4-beta`. Use its [signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.4-beta). The older `V0.1.9-beta` and `v0.1.10-beta` downloads were withdrawn.
+The supported prerelease is currently `0.2.5-beta`. Use its [signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.5-beta). The older `V0.1.9-beta` and `v0.1.10-beta` downloads were withdrawn.
 
 Verify the bootstrap checksum and use `--upgrade` on installed systems. The installer checks the publisher signature and the installer and package hashes. The updater skips equal versions. Use the authenticated manual installer for an approved same-version correction. [Release verification](docs/RELEASE_TRUST.md)
 
@@ -38,7 +38,7 @@ Active and staged configuration use AES-256-GCM. Protect the [keyring and settin
 | Password-protected configuration export | Store the passphrase separately. SLL cannot recover it. |
 | Compatibility `.config` download | Treat the file as plaintext credentials. |
 
-Test [restore](docs/RECOVERY.md) on an isolated PBX first. Review schedules, automation, phone permissions and client URLs before enabling delivery. In 0.2.4-beta a native restore cannot enable the optional page or reopen a locally paused page. The signed installer controls which interfaces are installed.
+Test [restore](docs/RECOVERY.md) on an isolated PBX first. Review schedules, automation, phone permissions and client URLs before enabling delivery. In 0.2.5-beta a native restore cannot enable the optional page or reopen a locally paused page. The signed installer controls which interfaces are installed.
 
 ## Protected runtime, installation and removal
 

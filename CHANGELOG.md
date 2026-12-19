@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.5-beta (unpublished)
+## 0.2.5-beta
 
 ### Installation and recovery
 

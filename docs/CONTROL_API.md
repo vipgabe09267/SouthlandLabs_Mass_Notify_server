@@ -1,8 +1,6 @@
 # SLL Mass Notify Server Control API
 
-The unpublished 0.2.5-beta candidate keeps the v1 routes. System Recording searches accept up to 200 Unicode characters.
-
-The published [0.2.4-beta release](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.4-beta) keeps the API contract from 0.2.3-beta.
+The published [0.2.5-beta release](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.5-beta) keeps the v1 routes. System Recording searches accept up to 200 Unicode characters.
 
 The API contract remains additive: notification
 payload schema **1** and desktop SSE protocol **2** are unchanged. Labs features

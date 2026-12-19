@@ -1,6 +1,6 @@
 # Installation Notes
 
-The 0.2.5-beta candidate is unpublished. For the published release, use the [0.2.4-beta installation or upgrade command](README.md#install-or-update) for your PBX. Back up an existing system before upgrading.
+Use the [0.2.5-beta installation or upgrade command](README.md#install-or-update) for your PBX. Back up an existing system before upgrading.
 
 ## Administration modes
 
@@ -78,7 +78,7 @@ The profile and integration descriptions below document the released design. Sta
 
 The updater resolves a release tag to its commit, verifies the publisher’s Ed25519 signature on `release-manifest.json`, checks both the installer and TGZ hashes, and hands the already verified local archive to the installer. Each release must publish `release-manifest.json` and `release-manifest.sig` alongside the TGZ. A fresh download still requires trusting the initial installer and its embedded public key. FreePBX’s locally generated module signatures serve a separate purpose.
 
-For the published 0.2.4-beta release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.4-beta.tgz` to `v0.2.4-beta`. Use the matching manifest and signature from the release.
+For the published 0.2.5-beta release, the signed manifest binds the installer and `slsmassnotifyserver-0.2.5-beta.tgz` to `v0.2.5-beta`. Use the matching manifest and signature from the release.
 
 Unsupported nonstandard FreePBX runtime layouts fail early with the required path/capability instead of being rewritten speculatively. A custom-built Asterisk that already provides a required capability is accepted; a missing unmanaged provider requires administrator repair. The installer does not replace custom Asterisk binaries, alter SIP peers, disable device security, or upgrade unrelated installed FreePBX modules.
 
@@ -179,7 +179,7 @@ The signed installer handles a missing `mass-notifications.config.lock` and reco
 
 Portable `.config` exports include schedule definitions but not the PBX-local execution history, so importing one disables its schedules for review. Native FreePBX backups include the execution journal and use the replay-safe restore path described below.
 
-The native FreePBX 17 backup adapter includes the protected config, schedule execution journal, custom module tones, SMS continuity when present, and a bounded operational evidence archive in module-based backup jobs. Historical queues, desktop inbox entries, storm state and incidents are archived for review, never reactivated. Weather/lightning automation and external voice remain disabled after restore until reviewed. See [recovery policy and acceptance checks](docs/RECOVERY.md). The published 0.2.4-beta installer adds SLL to existing module jobs. Starting with 0.2.5-beta, installation and repair preserve existing selections. Choose Mass Notifications and a storage destination in **Backup & Restore**. Verify a saved archive and test restoration on an isolated PBX. Restores validate manifest records, SHA-256 hashes, size limits, config structure, credentials, and WAV data before an atomic replacement, then run post-restore integration repair. Due or completed occurrences are not replayed. FreePBX cannot download an unknown custom module from this project automatically, so install `slsmassnotifyserver` on a replacement PBX before restoring its archive and keep an independent `.config` backup.
+The native FreePBX 17 backup adapter includes the protected config, schedule execution journal, custom module tones, SMS continuity when present, and a bounded operational evidence archive in module-based backup jobs. Historical queues, desktop inbox entries, storm state and incidents are archived for review, never reactivated. Weather/lightning automation and external voice remain disabled after restore until reviewed. See [recovery policy and acceptance checks](docs/RECOVERY.md). Installation and repair preserve each job’s module selections. Choose Mass Notifications and a storage destination in **Backup & Restore**. Verify a saved archive and test restoration on an isolated PBX. Restores validate manifest records, SHA-256 hashes, size limits, config structure, credentials, and WAV data before an atomic replacement, then run post-restore integration repair. Due or completed occurrences are not replayed. FreePBX cannot download an unknown custom module from this project automatically, so install `slsmassnotifyserver` on a replacement PBX before restoring its archive and keep an independent `.config` backup.
 
 For a root-started native backup on a group-only filesystem, use `runuser -u asterisk -- fwconsole backup` with the original backup options and a destination writable by Asterisk. Check that FreePBX reports a successful backup. Its exit status can be zero even when it reports that the module produced no data.
 
@@ -344,4 +344,4 @@ The supported adapter remains Debian 12, FreePBX 17 and the documented runtime p
 
 ### Version transitions
 
-Use the signed 0.2.4-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).
+Use the signed 0.2.5-beta installer to upgrade an existing PBX. The updater skips equal and older versions. For a same-version repair or an unfinished transaction, follow the [recovery procedure](docs/INSTALLER_OPERATIONS.md#interrupted-installations).

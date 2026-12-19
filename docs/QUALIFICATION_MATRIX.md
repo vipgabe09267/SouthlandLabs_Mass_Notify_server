@@ -1,8 +1,23 @@
 # Qualification boundaries
 
-## 0.2.5-beta (unpublished)
+## 0.2.5-beta (published)
 
-The local candidate adds checks for interrupted fresh installs, retained backup files, single-module restore, recording limits, calendar imports, desktop streams and display overflow. The release and hardware results below apply to the versions named in each section. A software receipt records delivery to the display client. It cannot establish that an operator saw the message.
+[Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.5-beta) · [Installation requirements](../INSTALL.md#administration-modes)
+
+The desktop tests cover opt-in, group membership, polling through PHP-FPM, live audio over HTTPS, hangup and expiry. A private Asterisk test checks which audio reaches listeners. Verify the microphone, network and speakers on each deployment. A software receipt cannot establish that someone heard a page.
+
+The storage tests run the weather worker and media cleanup together. They check that a newly queued recording survives, that expired files can be removed and that a persistent or unreadable queue still raises a warning. Backup tests cover retained files, archive verification, recording limits and single-module restore.
+
+The earlier 0.2.5-beta installation passed all 16 Doctor checks. The final package differs from that installation in the media cleanup helper and packaged changelog. The updated helper was tested in isolation. The installer, administration page and package identities below refer to the published files.
+
+| Release file | SHA-256 |
+| --- | --- |
+| install_bootstrap.sh | `6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d10837bba930114` |
+| install_release.sh | `03cabe89ca390428e86e5552104ea36e22d37e697f8ea4a67914cd8cff4fecda` |
+| slsmassnotifyserver-0.2.5-beta.tgz | `080647ff0bcd7d41632f7946de63eaba346c448f7e5076ccdbeaa422ff988e2c` |
+| sll-admin.html | `22feaa7b87a67f758f4858eca6e781a88f3dd869f173ab3ddb87d83f25e505b4` |
+| release-manifest.json | `14e857f5523b8b96fc2e18e5d7e2bc83e01e6c9cd368ea3d6ea5c2ffde31dcca` |
+| release-manifest.sig | `4dddafc192864a95fa13d68104dbe145bc6a9755fe7ac8f1dd79bc3cd0c75685` |
 
 ## 0.2.4-beta (published)
 

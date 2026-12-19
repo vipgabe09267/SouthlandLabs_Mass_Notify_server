@@ -1,6 +1,6 @@
-# Verify 0.2.4-beta before installation
+# Verify 0.2.5-beta before installation
 
-Use tag `v0.2.4-beta`. The signed release includes the versioned module archive, installer, manifest and signature. [GitHub release](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.4-beta).
+Use tag `v0.2.5-beta`. The signed release includes the versioned module archive, installer, manifest and signature. [GitHub release](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.5-beta).
 
 ## Publisher identity and retained evidence
 
@@ -19,11 +19,11 @@ The bootstrap SHA-256 is `6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d1083
 ```bash
 # Verify the tagged bootstrap.
 curl --fail --location --proto '=https' --tlsv1.2 -o sls-bootstrap.sh \
-  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.4-beta/tools/install_bootstrap.sh &&
+  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.5-beta/tools/install_bootstrap.sh &&
 printf '%s\n' '6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d10837bba930114  sls-bootstrap.sh' | sha256sum --check
 ```
 
-The bootstrap verifies the signed manifest and installer. The installer verifies `slsmassnotifyserver-0.2.4-beta.tgz` against that manifest. Existing installations use `--upgrade` to verify against their protected publisher policy. The exact release hashes are recorded in the [qualification matrix](QUALIFICATION_MATRIX.md).
+The bootstrap verifies the signed manifest and installer. The installer verifies `slsmassnotifyserver-0.2.5-beta.tgz` against that manifest. Existing installations use `--upgrade` to verify against their protected publisher policy. The exact release hashes are recorded in the [qualification matrix](QUALIFICATION_MATRIX.md).
 
 ## Interrupted installation
 
