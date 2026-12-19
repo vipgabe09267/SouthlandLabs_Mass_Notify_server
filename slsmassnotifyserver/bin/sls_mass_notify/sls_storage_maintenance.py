@@ -91,7 +91,11 @@ def read_at(directory_fd, name, maximum):
         if len(raw) > maximum:
             raise RuntimeError('Retention reference exceeds its limit')
         current = os.fstat(handle.fileno())
-        named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        try:
+            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            # Only absence at open can mean an optional reference never existed.
+            raise RuntimeError('Retention reference disappeared during inspection') from None
         fields = ('st_dev', 'st_ino', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_mode')
         if (any(getattr(metadata, field) != getattr(current, field) for field in fields)
                 or any(getattr(current, field) != getattr(named, field) for field in fields)):
@@ -163,7 +167,20 @@ def media_references(directory, spool, now):
             value = read_object(descriptor, filename, required=filename == 'mass-notifications.config')
             if value is not None:
                 names.update(reference_names(value))
-        weather = read_object(descriptor, 'weather-delivery.json', 16 * 1024 * 1024)
+        # The weather writer replaces the JSON under a permanent sidecar lock.
+        # Locking the old JSON inode alone cannot coordinate with that rename.
+        budget = [remaining]
+        try:
+            weather = weather_snapshot_at(descriptor, budget=budget)
+        except FileNotFoundError:
+            weather = None
+        except SummaryInspectionError as error:
+            if error.code == 'snapshot_busy':
+                raise BlockingIOError('Weather queue is busy') from error
+            if error.code == 'scan_limit':
+                raise RuntimeError('Weather media references exceeded the byte or time limit') from error
+            raise
+        remaining = budget[0]
         if weather is not None:
             jobs = weather.get('jobs')
             if not isinstance(jobs, dict):
@@ -677,10 +694,17 @@ def read_locked_object_at(parent, name, limit=4 * 1024 * 1024):
     return value
 
 class SummaryInspectionError(ValueError):
-    """Fixed, non-sensitive reason why an observational snapshot is unavailable."""
+    """Fixed, non-sensitive reason why a storage snapshot is unavailable."""
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+
+
+def weather_snapshot_at(parent, *, budget=None):
+    """Use the same queue, history marker and bounded reads for retention and health."""
+    return summary_object_at(parent, 'weather-delivery.json', limit=16 * 1024 * 1024,
+                             lock_name='weather-delivery.lock', marker=b'SLS_WEATHER_OUTBOX_V1\n',
+                             optional=True, budget=budget)
 
 
 def summary_object_at(parent, name, limit=4 * 1024 * 1024, *, lock_name,
@@ -690,11 +714,13 @@ def summary_object_at(parent, name, limit=4 * 1024 * 1024, *, lock_name,
     Writers replace JSON under permanent mutexes. Lock that existing mutex
     before opening the JSON, retaining inode checks for legacy state without a
     mutex. Only contention or an observed replacement gets a bounded retry.
-    Retention's stricter read_at remains unchanged.
+    Every attempt counts against the caller's byte and time limits.
     """
     deadline = time.monotonic() + DIRECTORY_SCAN_SECONDS if deadline is None else deadline
     budget = [limit] if budget is None else budget
     seen = False
+    established = False
+    mutex_seen = False
     fields = ('st_dev', 'st_ino', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_mode', 'st_uid')
 
     def identity(info):
@@ -708,16 +734,19 @@ def summary_object_at(parent, name, limit=4 * 1024 * 1024, *, lock_name,
 
     for attempt in range(3):
         mutex = source = None
+        missing_optional = False
         try:
             if time.monotonic() > deadline:
                 raise SummaryInspectionError('scan_limit')
-            established = False
             try:
                 mutex = os.open(lock_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                                 dir_fd=parent)
             except FileNotFoundError:
-                pass
+                # A retry must not mistake a lost writer lock for legacy data.
+                if mutex_seen:
+                    raise SummaryInspectionError('unreadable') from None
             if mutex is not None:
+                mutex_seen = True
                 mutex_before = os.fstat(mutex)
                 safe(mutex_before, 64)
                 fcntl.flock(mutex, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -731,12 +760,13 @@ def summary_object_at(parent, name, limit=4 * 1024 * 1024, *, lock_name,
                 # A read-only Weather query may create an empty mutex without
                 # ever writing history. Only its nonempty protocol marker
                 # proves initialization; audit mutexes have no such marker.
-                established = marker is not None and bool(lock_marker)
+                established = established or (marker is not None and bool(lock_marker))
             try:
                 named_before = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 seen = True
             except FileNotFoundError:
                 if optional and not seen and not established:
+                    missing_optional = True
                     raise
                 raise SummaryInspectionError('unreadable')
             safe(named_before, limit)
@@ -793,9 +823,9 @@ def summary_object_at(parent, name, limit=4 * 1024 * 1024, *, lock_name,
         except SummaryInspectionError as error:
             problem = error
         except FileNotFoundError:
-            if optional and not seen and not established:
+            if missing_optional:
                 raise
-            problem = SummaryInspectionError('snapshot_changed' if seen else 'unreadable')
+            problem = SummaryInspectionError('snapshot_changed' if seen or mutex is not None else 'unreadable')
         except OSError as error:
             problem = SummaryInspectionError('unsafe' if error.errno in (errno.ELOOP, errno.ENOTDIR) else 'unreadable')
         except (ValueError, UnicodeError, RecursionError):
@@ -1296,8 +1326,7 @@ def collect_storage_summary(directory, now, destination, failed_stages=()):
                    weather_oldest_running_age_seconds=0, weather_deadline_misses=0,
                    weather_dispatch_updated_at=0)
     try:
-        weather = summary_object_at(destination, 'weather-delivery.json', limit=16 * 1024 * 1024,
-                                    lock_name='weather-delivery.lock', marker=b'SLS_WEATHER_OUTBOX_V1\n', optional=True)
+        weather = weather_snapshot_at(destination)
         metrics = weather.get('dispatch_metrics', {})
         if isinstance(metrics, dict):
             summary['weather_max_workers'] = max(0, min(2, int(metrics.get('max_workers', 0))))
@@ -1515,6 +1544,8 @@ def main():
             print('Storage retention %s deferred while another SLL writer holds its lock.' % stage)
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, OverflowError, ImportError) as error:
             detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+            if stage == 'generated_media' and isinstance(error, SummaryInspectionError):
+                detail = 'Weather queue inspection failed (%s)' % error.code
             print('Storage retention %s deferred: %s' % (stage, detail))
             failed_stages.append(stage)
             failed = True

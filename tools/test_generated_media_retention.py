@@ -40,6 +40,87 @@ class RetentionTests(unittest.TestCase):
     def clean(self):
         return storage.prune_generated_media(self.data, self.web, self.spool, self.now)
 
+    def test_weather_writer_keeps_cleanup_out_until_commit(self):
+        audio = self.stale(self.audio, 'nws_pending.wav')
+        queue = self.data / 'weather-delivery.json'
+        queue.write_text('{"jobs":{}}')
+        mutex = self.data / 'weather-delivery.lock'
+        mutex.write_bytes(b'SLS_WEATHER_OUTBOX_V1\n')
+        with mutex.open('rb') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.clean()
+            self.assertTrue(audio.exists())
+            queue.write_text(json.dumps({'jobs': {'one': {'state': 'queued', 'sound': audio.name}}}))
+        self.assertEqual(self.clean()['audio_removed'], 0)
+        self.assertTrue(audio.exists())
+
+    def test_weather_history_absence_requires_an_uninitialized_queue(self):
+        audio = self.stale(self.audio, 'nws_pending.wav')
+        mutex = self.data / 'weather-delivery.lock'
+        for contents in (b'SLS_WEATHER_OUTBOX_V1\n', b'invalid'):
+            with self.subTest(contents=contents):
+                mutex.write_bytes(contents)
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.clean()
+                self.assertTrue(audio.exists())
+        mutex.write_bytes(b'')
+        self.assertEqual(self.clean()['audio_removed'], 1)
+        self.assertFalse((self.data / 'weather-delivery.json').exists())
+
+    def test_legacy_weather_replacement_retries_are_bounded_and_charged_to_scan(self):
+        audio = self.stale(self.audio, 'nws_queued.wav')
+        orphan = self.stale(self.audio, 'nws_orphan.wav')
+        queue = self.data / 'weather-delivery.json'
+        new = json.dumps({'jobs': {'one': {'state': 'queued', 'sound': audio.name}}})
+        real_flock = fcntl.flock
+        for changes, budget, expected_reads in ((1, 1, 1), (10, 10, 3), (1, 2, 2)):
+            with self.subTest(changes=changes, budget=budget):
+                queue.write_text('{"jobs":{}}'.ljust(len(new)))
+                reads = []
+                def replace(fd, operation):
+                    result = real_flock(fd, operation)
+                    descriptor = fd if isinstance(fd, int) else fd.fileno()
+                    if os.readlink('/proc/self/fd/' + str(descriptor)) == str(queue):
+                        reads.append(True)
+                        if len(reads) <= changes:
+                            replacement = self.data / 'replacement'
+                            replacement.write_text(new)
+                            os.replace(replacement, queue)
+                    return result
+                limit = self.config.stat().st_size + budget * len(new)
+                with mock.patch.object(fcntl, 'flock', side_effect=replace), \
+                        mock.patch.object(storage, 'MAX_REFERENCE_BYTES', limit):
+                    if changes > 1 or budget == 1:
+                        with self.assertRaises((RuntimeError, ValueError)):
+                            self.clean()
+                        self.assertTrue(orphan.exists())
+                    else:
+                        self.assertEqual(self.clean()['audio_removed'], 1)
+                self.assertEqual(len(reads), expected_reads)
+                self.assertTrue(audio.exists())
+                self.assertFalse((self.data / 'weather-delivery.lock').exists())
+
+    def test_disappearing_optional_media_references_cannot_authorize_cleanup(self):
+        real_flock = fcntl.flock
+        for path in (self.data / 'weather-delivery.json', self.data / 'weather-delivery.lock',
+                     self.data / 'mass-notifications.pending.config',
+                     self.data / 'sipnotify/sipnotify_events.jsonl'):
+            with self.subTest(reference=path.name):
+                audio = self.stale(self.audio, 'nws_pending.wav')
+                path.parent.mkdir(exist_ok=True)
+                path.write_text('SLS_WEATHER_OUTBOX_V1\n' if path.suffix == '.lock' else '{"jobs":{}}')
+                def remove_after_open(fd, operation):
+                    descriptor = fd if isinstance(fd, int) else fd.fileno()
+                    if os.readlink('/proc/self/fd/' + str(descriptor)) == str(path):
+                        path.unlink()
+                    return real_flock(fd, operation)
+                with mock.patch.object(fcntl, 'flock', side_effect=remove_after_open):
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        self.clean()
+                self.assertFalse(path.exists())
+                self.assertTrue(audio.exists())
+
     def test_index_protects_old_job_audio_until_marker_repair(self):
         media = self.stale(self.audio, 'announcement_tts_queued.wav')
         jobs = self.data / 'announcement-jobs'

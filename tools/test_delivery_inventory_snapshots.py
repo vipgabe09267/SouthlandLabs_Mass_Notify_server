@@ -63,6 +63,10 @@ with lease as value:
     if kind=='weather':
         value['dispatch_metrics']={'updated_at':1800000000,'max_workers':2,'running':0,
             'oldest_queued_age_seconds':0,'oldest_running_age_seconds':0,'deadline_misses':0}
+        if sys.argv[3]=='media':
+            value['jobs']['a'*64]={'state':'queued','service':'nws','group_id':'fixture','key':'fixture',
+                'created_at':1800000000,'updated_at':1800000000,'priority':[0,0],
+                'payload':{'audio':'nws_protected.wav'}}
     else:
         value=external._load_retry_state(target)
         value['attempt_sequence']+=1
@@ -81,14 +85,25 @@ class DeliveryInventorySnapshots(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             return json.loads(result.stdout),result.stderr
 
-    def raced_summary(self, kind):
+    def raced_summary(self, kind, *, cleanup=False):
         # Removing proper snapshot coordination must reproduce the original
         # false inventory fault using a real production atomic writer.
         body=r'''
 kind=KIND
+cleanup=CLEANUP
 target=write('weather-delivery.json',{'schema':1,'jobs':{},'snapshots':{}}) if kind=='weather' else write('external-deliveries-fixture.json',{'version':1,'attempt_sequence':0,'deliveries':{}})
+if cleanup:
+    storage.DATA=data
+    storage.OUTGOING=root/'spool'
+    storage.EVENT_LOGS=()
+    (data/'mass-notifications.config').write_bytes(storage._config_crypto.encode_config({'enabled':'0'}))
+    audio=data/'sounds/tts'
+    audio.mkdir(parents=True)
+    for name in ('nws_protected.wav','nws_expired.wav'):
+        (audio/name).write_bytes(b'fixture')
+        os.utime(audio/name,(now-400000,now-400000))
 before=target.stat().st_ino
-writer=subprocess.Popen([sys.executable,'-I','-c',__WRITER_BODY__,str(target),kind],stdin=subprocess.PIPE,
+writer=subprocess.Popen([sys.executable,'-I','-c',__WRITER_BODY__,str(target),kind,'media' if cleanup else 'summary'],stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
 real_flock=fcntl.flock;released=[]
 try:
@@ -102,14 +117,29 @@ try:
             out,err=writer.communicate(timeout=5)
             assert writer.returncode==0,err
         return real_flock(fd,operation)
-    with mock.patch.object(fcntl,'flock',side_effect=synchronized):observed=summary()
+    with mock.patch.object(fcntl,'flock',side_effect=synchronized):
+        if cleanup:
+            with contextlib.redirect_stdout(sys.stderr), mock.patch.object(storage.time,'time',return_value=now):
+                status=storage.main()
+            observed=json.loads((data/'storage-summary.json').read_bytes())
+            observed.update(status=status,remaining=sorted(p.name for p in audio.iterdir()))
+        else:
+            observed=summary()
     assert released, 'Summary never inspected the actual source'
     assert target.stat().st_ino!=before, 'Production writer did not replace the inode'
     emit(observed)
 finally:
     if writer.poll() is None:writer.kill();writer.wait(timeout=2)
-'''.replace('KIND',repr(kind)).replace('__WRITER_BODY__',repr(WRITER))
+'''.replace('KIND',repr(kind)).replace('CLEANUP',repr(cleanup)).replace('__WRITER_BODY__',repr(WRITER))
         return self.native(body)
+
+    def test_weather_commit_during_media_cleanup_protects_new_work_without_a_fault(self):
+        result,log=self.raced_summary('weather',cleanup=True)
+        self.assertEqual(result['status'],0,log)
+        self.assertEqual(result['maintenance_failed_stages'],[])
+        self.assertEqual(result['inspection_issues'],[])
+        self.assertEqual(result['pending_weather'],1)
+        self.assertEqual(result['remaining'],['nws_protected.wav'])
 
     def test_actual_weather_atomic_commit_does_not_become_external_inventory_fault(self):
         result,_=self.raced_summary('weather')
@@ -117,6 +147,47 @@ finally:
         self.assertFalse(result['queue_scan_incomplete'])
         self.assertFalse(result.get('weather_scan_incomplete'))
         self.assertEqual(result.get('inspection_issues'),[])
+
+    def test_weather_contention_defers_cleanup_but_persistent_or_corrupt_queues_alert(self):
+        result,log=self.native(r'''
+import datetime
+import sls_system_notifications as notifications
+storage.DATA=data;storage.OUTGOING=root/'spool';storage.EVENT_LOGS=()
+write('mass-notifications.config',{'enabled':'0'})
+queue=write('weather-delivery.json',{'jobs':{}})
+lock=data/'weather-delivery.lock'
+lock.write_bytes(b'SLS_WEATHER_OUTBOX_V1\n')
+audio=data/'sounds/tts/nws_old.wav';audio.parent.mkdir(parents=True)
+audio.write_bytes(b'keep');os.utime(audio,(now-400000,now-400000))
+calls=[]
+def sender(*args,**kwargs):calls.append(args[2]);return True
+def check(at):
+    with contextlib.redirect_stdout(sys.stderr),mock.patch.object(storage.time,'time',return_value=at):
+        status=storage.main()
+    report=json.loads((data/'storage-summary.json').read_bytes())
+    worker={'ok':True,'checked_at':datetime.datetime.fromtimestamp(at,datetime.timezone.utc).isoformat()}
+    faults=notifications.collect_health_faults(worker,report,now=at)
+    mail=notifications.process_faults({'system_notification_emails':'fixture@example.invalid'},faults,
+        data/'private-email-state.json',sender=sender,now=at)
+    return [status,report['maintenance_failed_stages'],mail['sent'],audio.exists()]
+with lock.open('rb') as writer:
+    fcntl.flock(writer,fcntl.LOCK_EX)
+    transient=check(now)
+    persistent=check(now+120)
+queue.write_text(json.dumps({'jobs':{'one':{'state':'queued','sound':audio.name}}}))
+recovered=check(now+180)
+queue.write_text('{private-queue-value')
+# A second storage email can only be submitted after the daily repeat limit.
+corrupt=check(now+240+notifications.REPEAT_SUPPRESSION_SECONDS)
+emit({'transient':transient,'persistent':persistent,'recovered':recovered,'corrupt':corrupt,'calls':calls})
+''')
+        self.assertEqual(result['transient'],[0,[],0,True])
+        self.assertEqual(result['persistent'],[0,[],1,True])
+        self.assertEqual(result['recovered'],[0,[],0,True])
+        self.assertEqual(result['corrupt'],[1,['generated_media'],1,True])
+        self.assertIn('Weather delivery inventory',result['calls'][0])
+        self.assertIn('generated_media',result['calls'][1])
+        self.assertNotIn('private-queue-value',log+repr(result['calls']))
 
     def test_actual_external_outbox_atomic_commit_has_complete_counts(self):
         result,_=self.raced_summary('external')

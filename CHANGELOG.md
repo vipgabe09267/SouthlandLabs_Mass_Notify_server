@@ -10,6 +10,7 @@
 - Fixed backups after an Operator Access change, restored the full encrypted configuration size allowance and queued integration repair after a single-module restore. Doctor reports unfinished repairs.
 - Large announcement histories no longer block an upgrade just because 12,500 completed jobs also have 12,500 lock files.
 - Incident history can use the operational backup budget. File locks no longer count as retained records. Importing a new System Recording now checks the backup limits first.
+- Fixed a storage warning when weather polling updated the delivery queue during media cleanup. Cleanup now checks the latest queue and keeps generated files if it cannot confirm which ones are in use.
 
 ### Desktop delivery
 
