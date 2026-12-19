@@ -14,8 +14,8 @@
 ### Desktop delivery
 
 - Fixed repeated desktop disconnects under Apache with PHP-FPM. An idle poll now returns the JSON the app expects, including any live page, instead of an empty HTTP 304.
-- Raised the supported app minimum to 1.0.16-beta. Existing clients keep receiving alerts and report their version in the fleet view.
-- Added a per-announcement audio request for the upcoming 1.0.17-beta app. The sender chooses a local chime, speech, both or neither. Desktop-only messages and drills work without a phone recording or PBX voice model.
+- Raised the minimum desktop app version to 1.0.17-beta. Older clients show **Update required** and can still receive and acknowledge alerts.
+- Added a per-announcement audio request for the 1.0.17-beta app. The sender chooses a local chime, speech, both or neither. Desktop-only messages and drills work without a phone recording or PBX voice model.
 - Added opt-in desktop listeners to independent dial-in paging groups. A group can page phones, desktops or both. The PBX keeps the live audio out of notification history and backups.
 
 ### Messages and administration

@@ -282,7 +282,7 @@ if(isset($_GET['desktop_delete'])){
 }
 if($_SERVER['REQUEST_METHOD']==='POST'){file_put_contents(__DIR__.'/general-post.json',json_encode($_POST));header('Content-Type: text/plain');echo 'Inert UI fixture: request captured; no update or notification.';return;}
 ?><!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;font:14px Arial;color:#334155}.container-fluid{padding:0 15px}table{width:100%;border-collapse:collapse}td,th{padding:8px;text-align:left}.label{padding:3px 6px;border-radius:4px}.label-info{background:#dbeafe}.label-warning{background:#fef3c7}.label-danger{color:#b91c1c}.panel{border:1px solid #ddd;border-radius:6px;margin:12px 0}.panel-heading,.panel-body{padding:12px}.btn{padding:9px 12px;border:1px solid #aaa;border-radius:4px;display:inline-block}.row{display:flex;flex-wrap:wrap}.col-md-4{width:33.333%;padding:12px}.col-md-12{width:100%;padding:12px}.form-control{display:block;width:100%;padding:8px;min-height:36px;border:1px solid #ccc;border-radius:4px}.help-block{font-size:13px;line-height:1.5;color:#64748b}label{display:block}@media(max-width:600px){.col-md-4{width:100%}}</style></head><body><?php
-$minimum=($_GET['minimum']??'')==='higher' ? '1.2.3' : '1.0.13-beta';
+$minimum=($_GET['minimum']??'')==='higher' ? '1.2.3' : '1.0.16-beta';
 if(isset($_GET['settings'])){
  $settings=['desktop_minimum_version'=>$minimum,'log_retention_days'=>90,'phone_device_limit'=>25,'desktop_client_limit'=>25,'updates'=>['github_enabled'=>'0','channel'=>'beta']];$csrf_token='fixture-csrf';$package_version='0.1.9-beta';$package_update_status=['state'=>'update','label'=>'Fixture update available','message'=>'Synthetic release; no installation.'];
  if(isset($_GET['desktop_delete'])){
@@ -774,10 +774,10 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
     def test_desktop_policy_in_settings_and_help(self):
         page = self.context.new_page()
         try:
-            for saved, expected in [('inherited', '1.0.16-beta'), ('higher', '1.2.3')]:
+            for saved, expected in [('inherited', '1.0.17-beta'), ('higher', '1.2.3')]:
                 page.goto(self.browser_url + '/diagnostics.php?settings=1&minimum=' + saved + '#settings-desktops')
                 field = page.get_by_label('Minimum desktop app version')
-                self.assertEqual(field.get_attribute('placeholder'), '1.0.16-beta')
+                self.assertEqual(field.get_attribute('placeholder'), '1.0.17-beta')
                 self.assertEqual(field.input_value(), expected)
                 page.goto(self.browser_url + '/diagnostics.php?minimum=' + saved)
                 self.assertTrue(page.get_by_text('The minimum desktop app version for this PBX is ' + expected + '.', exact=False).is_visible())

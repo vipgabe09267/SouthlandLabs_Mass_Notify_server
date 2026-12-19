@@ -16,7 +16,7 @@ Send a page to desk phones, show a message on desktops, and notify people by ema
 
 ## Desktop audio in 0.2.5-beta
 
-The minimum supported Windows app is **1.0.16-beta**. Two new features need **1.0.17-beta** on the desktop.
+Use Windows app **1.0.17-beta or later**. Older versions show **Update required** in Help & Diagnostics and can still receive alerts.
 
 - **Announcements** can request silence, a local chime, speech or both. Local mute still applies. Earlier clients may read a message even when you select silence.
 - **Dial-in Paging** can include selected desktops alongside phones or on their own. The user must enable listening in the app. See [Desktop listeners](docs/PAGING.md#desktop-listeners).

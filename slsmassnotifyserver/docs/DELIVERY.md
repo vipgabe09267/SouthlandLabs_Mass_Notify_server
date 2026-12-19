@@ -141,7 +141,9 @@ them or restoring older delivery state.
 
 ## Desktop delivery
 
-The [reviewed 1.0.16 app](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/tree/953e643ab4e44025b94b2e6270cac31d40aa5120)
+Server 0.2.5-beta requires **1.0.17-beta or later** for desktop support.
+Older clients remain connected and show **Update required** in Help & Diagnostics.
+The [previous 1.0.16 app](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/tree/953e643ab4e44025b94b2e6270cac31d40aa5120)
 starts with an authenticated polling baseline. It follows the server’s transport
 preference and keeps the cursor across planned stream renewals. Sleep and real
 disconnects start a fresh live baseline. The client skips missed messages.

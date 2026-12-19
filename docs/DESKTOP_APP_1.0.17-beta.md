@@ -2,12 +2,12 @@
 
 Use this guide with SLL Mass Notify Server **0.2.5-beta**. The server changes give a sender control over the local chime and speech for one announcement. They also let a paging group send the caller’s live voice to selected desktop enrollments.
 
-The Windows implementation is a separate deliverable. Start from [desktop source 953e643](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/tree/953e643ab4e44025b94b2e6270cac31d40aa5120). Its `src/sll_version.py` says `1.0.16`. The server’s **minimum supported version is 1.0.16-beta**, so that stable build meets the floor. A site can set a higher minimum. The floor drives fleet warnings. Existing clients can still receive and acknowledge alerts. A reported version alone never authorizes audio.
+The Windows implementation is a separate deliverable. Start from [desktop source 953e643](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/tree/953e643ab4e44025b94b2e6270cac31d40aa5120). Its `src/sll_version.py` says `1.0.16`. The server requires **1.0.17-beta or later** for a supported client. The 1.0.16 build should show **Update required**. A site can set a higher minimum. Existing clients can still receive and acknowledge alerts. A reported version alone never authorizes audio.
 
 | Server and client | Expected behavior |
 | --- | --- |
 | Older server, new app | Keep existing local sound and speech preferences when the new fields are absent. Hide or explain unavailable live paging. |
-| 0.2.5-beta, 1.0.16 app | The existing `beep` field controls the chime. The app still makes its own speech decision. It receives no page audio. |
+| 0.2.5-beta, 1.0.16 app | **Update required.** The existing `beep` field controls the chime. The app still makes its own speech decision. It receives no page audio. |
 | 0.2.5-beta, 1.0.17-beta app | Respect the announcement mode and local preferences. A separately enabled listener can play live pages. |
 
 **Roll out the app before relying on a silent announcement.** Earlier apps with speech enabled may still read it. A desktop receipt confirms software delivery only. It cannot confirm audio playback or human safety.
