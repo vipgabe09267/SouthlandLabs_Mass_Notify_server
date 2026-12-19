@@ -42,7 +42,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != 'ce285ce7f2443d145f66342e3f5386d5d71313606810e7af91ee53a16f51ddb5'):
+                        or hashlib.sha256(source).hexdigest() != '8201029ad671a7aac0da8dea1656f8f202ab53998453e7808a68bb51bbc9fcb0'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.

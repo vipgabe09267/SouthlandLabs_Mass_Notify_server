@@ -37,7 +37,7 @@ DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 
 class DesktopHttpFleetTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
+    def setUpClass(cls, *, fpm=False):
         subprocess.run(['ip','link','set','lo','up'],check=True,timeout=5)
         cls.count=int(os.environ.get('SLS_FLEET_CLIENTS','25'))
         if not 2 <= cls.count <= 1000: raise RuntimeError('Fixture client count must be 2–1000.')
@@ -74,6 +74,26 @@ echo json_encode(['ok'=>true,'registered'=>count($extensions)]);
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=10)
         with socket.socket() as lease:lease.bind(('127.0.0.1',0));cls.port=lease.getsockname()[1]
         config=cls.root/'httpd.conf'
+        # Test both the embedded PHP handler and the Apache/FastCGI response path.
+        handler = 'application/x-httpd-php'
+        if fpm:
+            address = cls.root / 'php.sock'
+            handler = f'"proxy:unix:{address}|fcgi://localhost"'
+            pool = cls.root / 'php-fpm.conf'
+            pool.write_text(f'''[global]
+error_log = {cls.server_root}/fpm.log
+[desktop]
+user = asterisk
+group = asterisk
+listen = {address}
+listen.owner = asterisk
+listen.group = asterisk
+pm = static
+pm.max_children = 2
+php_admin_value[memory_limit] = 64M
+php_admin_flag[display_errors] = off
+php_admin_value[error_log] = {cls.server_root}/php-error.log
+''')
         config.write_text(f'''ServerRoot "{cls.server_root}"
 ServerName localhost
 Listen 127.0.0.1:{cls.port}
@@ -88,6 +108,8 @@ LoadModule setenvif_module /usr/lib/apache2/modules/mod_setenvif.so
 LoadModule socache_shmcb_module /usr/lib/apache2/modules/mod_socache_shmcb.so
 LoadModule ssl_module /usr/lib/apache2/modules/mod_ssl.so
 LoadModule php_module /usr/lib/apache2/modules/libphp8.2.so
+LoadModule proxy_module /usr/lib/apache2/modules/mod_proxy.so
+LoadModule proxy_fcgi_module /usr/lib/apache2/modules/mod_proxy_fcgi.so
 User asterisk
 Group {grp.getgrgid(cls.runtime.pw_gid).gr_name}
 StartServers 2
@@ -110,7 +132,7 @@ Require all granted
 AllowOverride None
 AcceptPathInfo On
 <FilesMatch "\\.php$">
-SetHandler application/x-httpd-php
+SetHandler {handler}
 </FilesMatch>
 </Directory>
 php_admin_value memory_limit 64M
@@ -131,8 +153,17 @@ php_admin_value error_log "{cls.server_root}/php-error.log"
             'observed_at':dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),'expires_at':time.time()+90,
             'endpoints':{'1000':{'formats':['yealink'],'contacts':[{'format':'yealink'}]}}}).encode())
         cls.context=ssl.create_default_context(cafile=str(cert))
-        cls.process=subprocess.Popen(['/usr/sbin/apache2','-f',str(config),'-DFOREGROUND'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,start_new_session=True)
+        cls.fpm = cls.process = None
         try:
+            if fpm:
+                cls.fpm = subprocess.Popen(['/usr/sbin/php-fpm8.2', '--nodaemonize', '--fpm-config', str(pool)],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True)
+                deadline = time.monotonic() + 5
+                while not address.is_socket():
+                    if cls.fpm.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError('Private PHP-FPM socket unavailable.')
+                    time.sleep(.05)
+            cls.process=subprocess.Popen(['/usr/sbin/apache2','-f',str(config),'-DFOREGROUND'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,start_new_session=True)
             deadline=time.monotonic()+5
             while time.monotonic()<deadline:
                 if cls.process.poll() is not None:raise RuntimeError(cls.process.stderr.read().decode())
@@ -148,10 +179,15 @@ php_admin_value error_log "{cls.server_root}/php-error.log"
 
     @classmethod
     def tearDownClass(cls):
-        if hasattr(cls,'process'):
-            cls.process.terminate()
-            try:cls.process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:cls.process.kill();cls.process.communicate(timeout=5)
+        for child in (cls.process, cls.fpm):
+            if child is None:
+                continue
+            child.terminate()
+            try:
+                child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.communicate(timeout=5)
         if hasattr(cls,'temp'):cls.temp.cleanup()
 
     @classmethod

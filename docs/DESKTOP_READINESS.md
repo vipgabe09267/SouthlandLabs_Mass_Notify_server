@@ -108,7 +108,8 @@ A successful SSE handshake advertises `transport: "live_sse"`,
 `protocol_version: 2` and `heartbeat_seconds: 15`.
 
 The authenticated ETag fast path returns HTTP 200 with `unchanged: true` and
-an empty event list. It can omit `transport_capabilities`, `source` and `client`.
+an empty event list. Save the latest ETag on each poll, even if the cursor stays
+put. A changed ETag alone does not signal an announcement. The response can omit `transport_capabilities`, `source` and `client`.
 Keep previously negotiated capabilities for that exact origin, account and
 enrollment; absence does not mean SSE became available. Keep existing popups
 and pending receipts. Process every new event and drain `has_more` pages using

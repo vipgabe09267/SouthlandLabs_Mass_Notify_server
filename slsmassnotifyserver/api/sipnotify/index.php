@@ -818,9 +818,8 @@ function desktop_journal_failure(string $error): void
     respond(503, ['ok' => false, 'error' => $error, 'retryable' => true]);
 }
 
-function desktop_feed_validator(array $settings,array $client,string $cursor): ?string
+function desktop_feed_generation(): ?array
 {
-    if(!desktop_event_id_valid($cursor)&&$cursor!=='@sls:empty'){return null;}
     $identity=[];
     foreach([EVENTS_FILE,SETTINGS_FILE] as $path){
         clearstatcache(true,$path);$info=@lstat($path);
@@ -828,10 +827,30 @@ function desktop_feed_validator(array $settings,array $client,string $cursor): ?
             ||!in_array($info['uid'],[0,posix_geteuid()],true)||realpath($path)!==$path){return null;}
         $identity[]=[$info['dev'],$info['ino'],$info['size'],$info['mtime'],$info['ctime']];
     }
-    $key=base64_decode((string)($settings['desktop_auth_key']??''),true);
-    if(!is_string($key)||strlen($key)!==32){return null;}
-    $payload=[$identity,$client['username']??'',$client['client_id']??'',$cursor,retention_days($settings),intdiv(time(),60)];
-    return '"sls-feed-v1-'.hash_hmac('sha256',json_encode($payload,JSON_THROW_ON_ERROR),$key).'"';
+    return [$identity, intdiv(time(), 60)];
+}
+
+/** Two interchangeable feed tags for the same authenticated cursor and generation. */
+function desktop_feed_validators(array $settings, array $client, string $cursor, array $generation): ?array
+{
+    if (!desktop_event_id_valid($cursor) && $cursor !== '@sls:empty') { return null; }
+    $key = base64_decode((string)($settings['desktop_auth_key'] ?? ''), true);
+    if (!is_string($key) || strlen($key) !== 32) { return null; }
+    [$identity, $minute] = $generation;
+    $payload = [$identity, $client['username'] ?? '', $client['client_id'] ?? '', $cursor, retention_days($settings), $minute];
+    $data = json_encode($payload, JSON_THROW_ON_ERROR);
+    return [
+        '"sls-feed-v1-' . hash_hmac('sha256', $data, $key) . '"',
+        '"sls-feed-v1-' . hash_hmac('sha256', 'poll:' . $data, $key) . '"',
+    ];
+}
+
+function desktop_poll_etag(array $tags, string $provided): void
+{
+    // Apache's FastCGI handler turns a matching ETag into a bodyless 304.
+    // Even an unchanged feed carries live page state. Return the other tag
+    // so subsequent polls can still skip the journal and receive that JSON.
+    header('ETag: ' . ($provided === $tags[0] ? $tags[1] : $tags[0]));
 }
 
 function retained_events(array $settings): array
@@ -1735,11 +1754,13 @@ if ($resumeCursor === '') {
     $resumeCursor = trim($queryCursor);
 }
 if ($resumeCursor !== '' && $resumeCursor !== '@sls:empty' && !desktop_event_id_valid($resumeCursor)) { respond(400, ['ok' => false, 'error' => 'invalid_cursor']); }
-$feedGeneration=desktop_feed_validator($settings,$client,'@sls:empty');
-$expectedValidator=$cursorRequested?desktop_feed_validator($settings,$client,$resumeCursor):null;
-$providedValidator=request_header_value('If-None-Match');
-if($expectedValidator!==null&&strlen($providedValidator)<128&&hash_equals($expectedValidator,$providedValidator)){
-    header('ETag: '.$expectedValidator);
+$providedValidator = request_header_value('If-None-Match');
+$singleTag = preg_match('/^"sls-feed-v1-[a-f0-9]{64}"$/D', $providedValidator) === 1;
+$feedGeneration = desktop_feed_generation();
+$expected = $cursorRequested && $singleTag && $feedGeneration !== null
+    ? desktop_feed_validators($settings, $client, $resumeCursor, $feedGeneration) : null;
+if ($expected !== null && (hash_equals($expected[0], $providedValidator) || hash_equals($expected[1], $providedValidator))) {
+    desktop_poll_etag($expected, $providedValidator);
     respond(200,desktop_live_snapshot($desktopPaging ?? null,$settings,$client) + ['ok'=>true,'events'=>[],'latest'=>null,'count'=>0,'last_event_id'=>$resumeCursor,'cursor_gap'=>false,'has_more'=>false,'eligible_count'=>0,'window_truncated'=>false,'unchanged'=>true,'transport'=>'json_poll','poll_interval_seconds'=>5]);
 }
 $journalEvents = retained_events($settings);
@@ -1759,9 +1780,13 @@ try{$pollBatch=desktop_bound_poll_page($events,$pollBatch,$cursorRequested);$eve
 catch(Throwable $error){header('Retry-After: 5');respond(503,['ok'=>false,'error'=>'desktop_page_unavailable','retryable'=>true]);}
 $latest = empty($events) ? null : $events[count($events) - 1];
 
-if(empty($pollBatch['has_more'])&&$feedGeneration!==null&&$feedGeneration===desktop_feed_validator($settings,$client,'@sls:empty')){
-    $validator=desktop_feed_validator($settings,$client,(string)$pollBatch['last_event_id']);
-    if($validator!==null){header('ETag: '.$validator);}
+if (empty($pollBatch['has_more']) && ($providedValidator === '' || $singleTag) && $feedGeneration !== null
+    && $feedGeneration === desktop_feed_generation()) {
+    // Only tag the generation we read, even if a writer publishes immediately afterwards.
+    $tags = desktop_feed_validators($settings, $client, (string)$pollBatch['last_event_id'], $feedGeneration);
+    if ($tags !== null) {
+        desktop_poll_etag($tags, $providedValidator);
+    }
 }
 $publicHost = trim((string)($settings['public_pbx_host'] ?? ''));
 respond(200, desktop_live_snapshot($desktopPaging ?? null,$settings,$client) + [

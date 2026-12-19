@@ -378,8 +378,10 @@ class FleetLoad(unittest.TestCase):
                 # Validators intentionally expire each minute. A long benchmark
                 # may need one full read before receiving the current validator.
                 self.assertIn("etag", metadata)
-                if metadata["etag"] == validators[0]:
-                    self.assertTrue(unchanged.get("unchanged"), unchanged)
+                self.assertNotEqual(metadata["etag"], validators[0])
+                if not unchanged.get("unchanged"):
+                    unchanged, _metadata, _ = fetch(address, script, "fleet0", metadata["etag"])
+                self.assertTrue(unchanged.get("unchanged"), unchanged)
                 # Current authentication is mandatory even when an old validator matches.
                 settings["desktop_clients"][0]["enabled"] = False
                 (data / "settings.json").write_text(json.dumps(settings))

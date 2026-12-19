@@ -713,7 +713,8 @@ Consumers must drain `has_more` pages using each returned `last_event_id` before
 waiting for the next poll. Retain original IDs, timestamps and absolute expiry.
 Establish a fresh baseline after disconnection or sleep; do not replay history.
 An optional returned `ETag` can be sent as `If-None-Match` with that exact cursor.
-The authenticated unchanged response is HTTP 200 with an empty `events` array
+Replace the saved tag after each poll, even if the cursor stays the same. Clear it
+when a response omits it. The authenticated unchanged response is HTTP 200 with an empty `events` array
 and `unchanged:true`, never a cached HTTP 304. Authentication and revocation are
 still checked. The signed derived feed cache is optional and never authoritative.
 
