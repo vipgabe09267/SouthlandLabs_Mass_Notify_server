@@ -263,7 +263,17 @@ Use the authenticated `/api/sipnotify/desktop/stream` server-sent-event endpoint
 
 The minimum supported desktop app is **1.0.17-beta**. General Settings preserves a higher site minimum. Help & Diagnostics flags older clients without blocking alert delivery. Older apps may still read a message even when you choose visual delivery only.
 
-For dial-in pages, select the enrolled computers in **Paging → Desktop listeners** and enable live paging in the app. Apply Config before testing. The installer checks the local route to `/api/sipnotify/desktop/page` without sending audio. If you use a reverse proxy, also allow this path through the same HTTPS origin as the desktop feed. See [Paging](docs/PAGING.md) and [desktop readiness](docs/DESKTOP_READINESS.md).
+For dial-in pages, select the enrolled computers in **Dial-in Paging → Desktop listeners** and enable live paging in the app. Apply Config before testing. The installer checks the local route to `/api/sipnotify/desktop/page` without sending audio. If you use a reverse proxy, also allow this path through the same HTTPS origin as the desktop feed. See [Paging](docs/PAGING.md) and [desktop readiness](docs/DESKTOP_READINESS.md).
+
+Desktop paging needs MixMonitor, signed linear audio and a working conversion path to 16 kHz. On a minimal Asterisk installation, a phone can play the page while the desktop gets no audio. Check that these modules are running before testing with a narrowband phone.
+
+```bash
+sudo asterisk -rx 'module show like app_mixmonitor.so'
+sudo asterisk -rx 'module show like format_sln.so'
+sudo asterisk -rx 'module show like codec_resample.so'
+```
+
+On Sangoma’s Asterisk 22 packages, `asterisk22-resample` supplies the converter separately. Use the package that matches your installed Asterisk build. If you maintain a custom build, check its audio converters with your Asterisk administrator.
 
 ### How are credentials generated?
 
