@@ -788,6 +788,10 @@
         {
           "name": "sls:upstream-archive-sha256",
           "value": "284796ef0bf256f751e424a1f14763bc459cfe9fada8a0eb5eb3d2762587be0e"
+        },
+        {
+          "name": "sls:also-used-by",
+          "value": "isolated-passkey-worker"
         }
       ],
       "purl": "pkg:composer/symfony/deprecation-contracts@v3.8.1",
@@ -1253,36 +1257,6 @@
       "version": "v7.4.21"
     },
     {
-      "bom-ref": "pkg:composer/symfony/deprecation-contracts@v3.7.1",
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/symfony/deprecation-contracts.git"
-        }
-      ],
-      "licenses": [
-        {
-          "license": {
-            "id": "MIT"
-          }
-        }
-      ],
-      "name": "symfony/deprecation-contracts",
-      "properties": [
-        {
-          "name": "sls:source-revision",
-          "value": "f3202fa1b5097b0af062dc978b32ecf63404e31d"
-        },
-        {
-          "name": "sls:execution-boundary",
-          "value": "isolated-passkey-worker"
-        }
-      ],
-      "purl": "pkg:composer/symfony/deprecation-contracts@v3.7.1",
-      "type": "library",
-      "version": "v3.7.1"
-    },
-    {
       "bom-ref": "pkg:composer/symfony/polyfill-ctype@v1.37.0",
       "externalReferences": [
         {
@@ -1583,7 +1557,7 @@
       "version": "v7.4.20"
     },
     {
-      "bom-ref": "pkg:composer/symfony/serializer@v7.4.25",
+      "bom-ref": "pkg:composer/symfony/serializer@v7.4.27",
       "externalReferences": [
         {
           "type": "vcs",
@@ -1601,16 +1575,16 @@
       "properties": [
         {
           "name": "sls:source-revision",
-          "value": "95bea3dda2008f543f12087a31ad20281d6e1689"
+          "value": "3218a8720e83838f9b0343581b775145463ee5de"
         },
         {
           "name": "sls:execution-boundary",
           "value": "isolated-passkey-worker"
         }
       ],
-      "purl": "pkg:composer/symfony/serializer@v7.4.25",
+      "purl": "pkg:composer/symfony/serializer@v7.4.27",
       "type": "library",
-      "version": "v7.4.25"
+      "version": "v7.4.27"
     },
     {
       "bom-ref": "pkg:composer/symfony/string@v7.4.21",
@@ -1831,7 +1805,7 @@
       },
       {
         "name": "sls:passkey-vendor-baseline-sha256",
-        "value": "deff5fd0218d18d900c0fd1058d6e83907a7b67993bc8e77b04f8ad36f2b2346"
+        "value": "affddc1c4089f4584da773714ec96be78442f081f0646608c00659a5f60f287d"
       },
       {
         "name": "sls:scope",
@@ -1839,7 +1813,7 @@
       }
     ]
   },
-  "serialNumber": "urn:uuid:6f3a8660-ffc2-5f81-bb6a-066dd19fbc59",
+  "serialNumber": "urn:uuid:f44039fd-a25f-5f79-be89-806e5563cdcc",
   "specVersion": "1.6",
   "version": 1
 }

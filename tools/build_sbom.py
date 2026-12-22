@@ -51,6 +51,29 @@ def version_key(value):
 
 
 def strict_json(raw, source):
+    if isinstance(raw, bytes):
+        raw = raw.decode('utf-8')
+    # The C JSON decoder accepts nesting deeper than Python's normal recursion
+    # limit on some builds. Bound manifest complexity before decoding it.
+    depth = 0
+    quoted = False
+    escaped = False
+    for char in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in '[{':
+            depth += 1
+            if depth > 256:
+                raise ValueError(source + ' is not valid JSON: nesting exceeds 256 levels')
+        elif char in ']}':
+            depth -= 1
     def unique(pairs):
         result = {}
         for key, value in pairs:
