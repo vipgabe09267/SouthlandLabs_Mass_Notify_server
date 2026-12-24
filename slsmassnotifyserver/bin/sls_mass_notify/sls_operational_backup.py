@@ -546,8 +546,9 @@ def captured_snapshot(data, output):
     created = False
     total = written = 0
     try:
-        descriptor = os.open(Path(output).name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
+        descriptor = os.open(Path(output).name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
         created = True
+        expected = hashlib.sha256()
         with os.fdopen(descriptor, 'wb', closefd=False) as stream:
             def append(row):
                 nonlocal written
@@ -556,6 +557,7 @@ def captured_snapshot(data, output):
                     raise RecoveryError('Operational backup grew beyond 128 MiB during capture. No partial backup was accepted; retry after activity settles or review retention.')
                 if stream.write(row) != len(row):
                     raise RecoveryError('Operational backup write failed. Check available space; source evidence was preserved.')
+                expected.update(row)
             append(line({'format': FORMAT, 'started_at': start, 'policy': 'evidence_only_no_replay'}))
             for name in names:
                 path = Path(data) / name
@@ -580,6 +582,22 @@ def captured_snapshot(data, output):
             append(line({'complete': True, 'files': len(names), 'source_bytes': total, 'finished_at': int(time.time())}))
             stream.flush()
             os.fsync(descriptor)
+        # Verify the same open file, including its final record, before the
+        # native backup adapter hashes and accepts the snapshot. Bound memory
+        # independently of the size of the incident and phone histories.
+        before = os.fstat(descriptor)
+        actual = hashlib.sha256()
+        offset = 0
+        while offset < written:
+            block = os.pread(descriptor, min(1024 * 1024, written - offset), offset)
+            if not block:
+                raise RecoveryError('Operational snapshot readback was incomplete. Source history was preserved.')
+            actual.update(block)
+            offset += len(block)
+        named = os.stat(Path(output).name, dir_fd=parent, follow_symlinks=False)
+        if (before.st_size != written or named.st_nlink != 1 or not os.path.samestat(before, named)
+                or before.st_ctime_ns != named.st_ctime_ns or actual.digest() != expected.digest()):
+            raise RecoveryError('Operational snapshot changed during verification. Source history was preserved.')
         os.fsync(parent)
     except BaseException:
         if created:

@@ -11,9 +11,13 @@ foreach ($settings['desktop_clients'] ?? [] as $desktop) {
     if (empty($desktop['enabled']) || !is_string($id) || !preg_match('/^[a-z0-9_-]{1,32}$/D', $id)) { continue; }
     $report = $desktop_readiness[$id] ?? [];
     $username = (string)($desktop['username'] ?? '');
-    $recent = ($report['username'] ?? null) === $username && !empty($report['live_paging_ready']);
+    if ($username === '' || ($report['username'] ?? null) !== $username) { $report = []; }
+    $recent = !empty($report['live_paging_ready'])
+        && in_array($report['connection'] ?? '', ['streaming','recent'], true);
+    $seen = strtotime((string)($report['last_seen_at'] ?? ''));
     $desktopListeners[] = ['id'=>$id, 'label'=>trim((string)($desktop['name'] ?? '')) . ' · ' . $username,
-        'recent'=>$recent];
+        'recent'=>$recent, 'lastSeen'=>$seen !== false && $seen > 0 && $seen <= time()
+            ? gmdate('Y-m-d H:i', $seen) . ' UTC' : ''];
 }
 $inventory = is_array($phone_inventory ?? null) ? $phone_inventory : [];
 $readinessInventory = ['available'=>($inventory['available'] ?? false) === true, 'observed_at'=>(string)($inventory['observed_at'] ?? ''),
@@ -100,7 +104,8 @@ $help = static function (string $id, string $text) use ($escape): void {
 #sls-live-paging .sls-paging-selector {border:1px solid #dfe5ec;border-radius:7px;overflow:hidden;background:#fff}
 #sls-live-paging .sls-paging-selector-toolbar {padding:10px;background:#f8fafc;border-bottom:1px solid #e8edf2}
 #sls-live-paging .sls-paging-selection-actions {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#475569}
-#sls-live-paging .sls-paging-selection-buttons {display:flex;gap:10px}
+#sls-live-paging .sls-paging-selection-buttons {display:flex;flex-wrap:wrap;gap:10px}
+#sls-live-paging .sls-paging-option small {display:block;font-size:12px;color:#475569}
 #sls-live-paging .sls-paging-selection-buttons button {border:0;background:transparent;color:#286090;font-size:12px;padding:2px 0;text-decoration:underline}
 #sls-live-paging .sls-paging-options {max-height:174px;overflow-y:auto;min-height:48px}
 #sls-live-paging .sls-paging-option {display:flex;align-items:center;gap:9px;padding:8px 11px;margin:0;border-bottom:1px solid #edf1f5;cursor:pointer;font-size:12px;font-weight:400;line-height:1.5;overflow-wrap:anywhere}
@@ -228,7 +233,7 @@ $help = static function (string $id, string $text) use ($escape): void {
                         <h3 id="sls-paging-desktop-label"><i class="fa fa-desktop text-primary" aria-hidden="true"></i> <?php echo _('Desktop listeners'); ?></h3>
                         <p class="help-block"><?php echo _('Choose desktops that should hear the caller after the ready tone. Requires live paging enabled in app 1.0.17-beta or later. Leave empty for phone-only paging.'); ?></p>
                         <div id="sls-paging-desktop-selector"></div>
-                        <span class="help-block"><?php echo _('“Recent opt-in” means the app reported listening within 45 seconds of loading this page. The PBX temporarily buffers audio in memory. Desktops receive no voicemail copy.'); ?></span>
+                        <span class="help-block"><?php echo _('Active apps reported listening within 45 seconds of page load. Selected desktops stay in the group when offline. Refresh to check again. The PBX buffers audio in memory. Desktops receive no voicemail copy.'); ?></span>
                     </div>
                     <div class="sls-paging-editor-section">
                         <div class="form-group"><div class="sls-paging-label"><label for="sls-paging-text-message"><?php echo _('Page message for phones and desktops'); ?></label><?php $help('sls-paging-message-tip', _('The group message appears on selected desktops and phone displays during a page. It does not change the caller’s audio or spoken menu. Up to 1,000 bytes.')); ?></div><textarea class="form-control" id="sls-paging-text-message" rows="5" maxlength="1000" aria-describedby="sls-paging-text-help"></textarea><span class="help-block" id="sls-paging-text-help"><?php echo _('Shown with the live page on desktops and sent to phone text recipients by SIP NOTIFY.'); ?></span></div>
@@ -273,6 +278,9 @@ $help = static function (string $id, string $text) use ($escape): void {
         'selected' => _('selected'), 'groups' => _('of 10 groups'), 'linked' => _('Linked announcement group'),
         'desktop' => _('desktop listeners'), 'oneDesktop' => _('desktop listener'), 'noDesktopMatch' => _('No matching desktops.'), 'desktopSearch' => _('Find desktops'), 'recent' => _('Recent opt-in'),
         'emptyDesktops' => _('Enable a desktop in General Settings to add it here.'),
+        'inactive' => _('Inactive'), 'showInactive' => _('Show inactive'), 'hideInactive' => _('Hide inactive'),
+        'lastSeen' => _('Last contact'), 'activeOnly' => _('Select active'),
+        'noActive' => _('No active listeners. Show inactive desktops to add one for future pages.'),
         'desktopOnly' => _('Desktop-only page. At least one selected app must be listening when the page starts.'),
         'textNeedsPhone' => _('Select an audio phone to send phone text, or clear the phone text list.'),
         'audio' => _('audio phones'), 'notify' => _('text phones'), 'callers' => _('authorized callers'),
@@ -353,7 +361,7 @@ $help = static function (string $id, string $text) use ($escape): void {
         (desktop ? desktopListeners : phones).forEach(function (item) {
             var value = desktop ? item.id : String(item.extension);
             var label = desktop ? item.label : value + (item.name ? ' · ' + item.name : '');
-            if (!map[value]) { map[value] = true; options.push({value:value, label:label, recent:desktop && item.recent}); }
+            if (!map[value]) { map[value] = true; options.push({value:value, label:label, recent:desktop && item.recent, lastSeen:item.lastSeen}); }
         });
         selected.forEach(function (value) { if (!map[value]) { options.push({value:value, label:value + ' · ' + labels.unavailable}); } });
         var wrap = $('<div>', {'class':'sls-paging-selector', role:'group', 'aria-labelledby':titleId});
@@ -361,36 +369,57 @@ $help = static function (string $id, string $text) use ($escape): void {
         var search = $('<input>', {type:'search', 'class':'form-control', placeholder:desktop ? labels.desktopSearch : labels.search, 'aria-label':desktop ? labels.desktopSearch : labels.search, 'aria-describedby':titleId});
         var count = $('<span>', {'aria-live':'polite'}), all = $('<button>', {type:'button'}).text(labels.all), clear = $('<button>', {type:'button'}).text(labels.clear);
         var list = $('<div>', {'class':'sls-paging-options', id:id});
+        var includeInactive = false, toggle = $('<button>', {type:'button', 'aria-controls':id});
+        if (desktop) { all.text(labels.activeOnly); }
         var empty = $('<div>', {'class':'sls-paging-selector-empty'});
         var elements = [];
-        function update() { count.text(selected.size + ' ' + labels.selected); clear.prop('disabled', !selected.size); }
+        function update() {
+            count.text(selected.size + ' ' + labels.selected);
+            clear.prop('disabled', !selected.size);
+            if (desktop) { filter(); }
+        }
         options.forEach(function (option, index) {
             var input = $('<input>', {type:'checkbox', id:id + '-' + index, value:option.value}).prop('checked', selected.has(option.value));
             var label = $('<label>', {'class':'sls-paging-option', 'for':id + '-' + index}).append(input, $('<span>').text(option.label));
             if (option.recent) {
                 label.append($('<span>', {'class':'sls-paging-badge'}).text(labels.recent));
+            } else if (desktop) {
+                label.find('span').append($('<small>').text(labels.inactive +
+                    (option.lastSeen ? ' · ' + labels.lastSeen + ' ' + option.lastSeen : '')));
             }
             input.on('change', function () {
                 if (this.checked && selected.size >= 1000) { this.checked = false; error(labels.tooMany, !editor.prop('hidden')); return; }
                 if (this.checked) { selected.add(option.value); } else { selected.delete(option.value); } update();
             });
-            list.append(label); elements.push({value:option.value, search:option.label.toLowerCase(), input:input, node:label});
+            list.append(label); elements.push({value:option.value, search:option.label.toLowerCase(), input:input, node:label, active:!desktop || !!option.recent});
         });
         function filter() {
-            var query = search.val().toLowerCase().trim(), visible = 0;
-            elements.forEach(function (item) { var show = item.search.indexOf(query) !== -1; item.node.prop('hidden', !show); if (show) { visible++; } });
-            empty.text(options.length ? (desktop ? labels.noDesktopMatch : labels.noMatch) : (desktop ? labels.emptyDesktops : labels.emptyPhones)).prop('hidden', visible > 0);
-            all.prop('disabled', !visible);
+            var query = search.val().toLowerCase().trim(), visible = 0, active = 0, inactive = 0;
+            elements.forEach(function (item) {
+                var extra = !item.active && !selected.has(item.value);
+                if (extra) { inactive++; }
+                var show = (!extra || includeInactive) && item.search.indexOf(query) !== -1;
+                item.node.prop('hidden', !show);
+                if (show) { visible++; if (item.active) { active++; } }
+            });
+            toggle.prop('hidden', !inactive && !includeInactive).attr('aria-expanded', String(includeInactive))
+                .text(includeInactive ? labels.hideInactive : labels.showInactive + ' (' + inactive + ')');
+            var message = desktop ? (!query && !includeInactive && inactive ? labels.noActive : labels.noDesktopMatch) : labels.noMatch;
+            empty.text(options.length ? message : (desktop ? labels.emptyDesktops : labels.emptyPhones)).prop('hidden', visible > 0);
+            all.prop('disabled', !active);
         }
+        toggle.on('click', function () { includeInactive = !includeInactive; filter(); });
         search.on('input', filter);
         all.on('click', function () {
-            var matches = elements.filter(function (item) { return !item.node.prop('hidden'); });
+            var matches = elements.filter(function (item) { return item.active && !item.node.prop('hidden'); });
             var additions = matches.filter(function (item) { return !selected.has(item.value); }).length;
             if (selected.size + additions > 1000) { error(labels.tooMany, !editor.prop('hidden')); return; }
             matches.forEach(function (item) { selected.add(item.value); item.input.prop('checked', true); }); update();
         });
         clear.on('click', function () { selected.clear(); elements.forEach(function (item) { item.input.prop('checked', false); }); update(); });
-        toolbar.append(search, $('<div>', {'class':'sls-paging-selection-actions'}).append(count, $('<div>', {'class':'sls-paging-selection-buttons'}).append(all, clear)));
+        var buttons = $('<div>', {'class':'sls-paging-selection-buttons'});
+        if (desktop) { buttons.append(toggle); }
+        toolbar.append(search, $('<div>', {'class':'sls-paging-selection-actions'}).append(count, buttons.append(all, clear)));
         wrap.append(toolbar, list.append(empty)); $(target).empty().append(wrap); filter(); update();
         return {values:function () { return Array.from(selected); }};
     }

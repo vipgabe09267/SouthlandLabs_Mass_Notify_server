@@ -50,8 +50,13 @@ final class AutomationPhone
                 }
                 // Admission is durable. A lost acknowledgment must never prompt
                 // the caller to re-submit or strand the accepted event.
-                try { $this->agi->play($prompts['panic_queued']); } catch (\Throwable $ignored) {}
-                try { $this->agi->hangup(); } catch (\Throwable $ignored) {}
+                try {
+                    // The full confirmation window is no longer needed. A
+                    // stalled receipt must not keep this return target busy.
+                    $this->agi->autoHangup(6);
+                    $this->agi->play($prompts['panic_queued']);
+                } catch (\Throwable $ignored) {}
+                try { $this->agi->finishPanicCall(); } catch (\Throwable $ignored) {}
             } finally {
                 \SlsAnnouncementJobStore::unlock($confirmation);
             }

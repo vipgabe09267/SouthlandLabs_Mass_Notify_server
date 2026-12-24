@@ -55,6 +55,7 @@ namespace {
     $reflection = new ReflectionClass(FreePBX\modules\Slsmassnotifyserver::class);
     $methods = '';
 	foreach (['commitNativeRestorePayload', 'backupNativeRestoreTargets', 'restoreNativeRestoreTargets',
+		'postRestoreHook', 'repairInstallation', 'localAmiForRecovery',
 		'writeNativeSnapshotFile', 'syncNativeDirectory', 'setNativeFileMetadata', 'nativeRestoreTargetLimit',
 		'activateNativeRestoreFile', 'removeNativeRestoreTarget', 'readNativeBackupFile', 'removeNativeBackupDirectory',
 		'unlinkNamedFileIfIdentity', 'normalizeDeploymentProfile', 'assertDeploymentProfileUnchanged'] as $name) {
@@ -78,6 +79,10 @@ namespace {
             const PENDING_SETTINGS_JSON=self::PLUGIN_DATA_DIR . "/mass-notifications.pending.config";
             const SCHEDULE_STATE_JSON=self::PLUGIN_DATA_DIR . "/schedule-executions.json";
             const FREEPBX_RESTORE_MARKER=self::PLUGIN_DATA_DIR . "/freepbx-restore-pending.json";
+            const REPAIR_REQUEST_FILE=self::PLUGIN_DATA_DIR . "/repair.request";
+            function loadNativeRestoreMarker(){return json_decode(file_get_contents(self::FREEPBX_RESTORE_MARKER),true);}
+            function writeMaintenanceProgress(...$args){}
+            function stagingActive(){return $this->nativeRestoreStagingDir !== null;}
             const SCHEDULE_LOCK_FILE=self::PLUGIN_DATA_DIR . "/schedule.lock";
             const ANNOUNCEMENT_LOCK_FILE=self::PLUGIN_DATA_DIR . "/announcement.lock";
             const MAINTENANCE_PROGRESS_FILE=self::PLUGIN_DATA_DIR . "/unused-maintenance-marker";
@@ -93,7 +98,9 @@ namespace {
             private $nativeRestoreStagingDir=null;
             function principalRun(){
                 $this->nativeRestoreStagingDir=$this->nativeRestoreStagingDirectory();
-                try { $this->run(); } finally { $this->nativeRestoreStagingDir=null; }
+                $config = ["enabled"=>"0","ami"=>["username"=>"oldpbx","password"=>str_repeat("b",32),"host"=>"127.0.0.1","port"=>5038]];
+                try { $this->commitNativeRestorePayload(json_encode($config), null, false, [], "fixture", [], null, null, null, true); }
+                finally { $this->nativeRestoreStagingDir=null; }
             }
             function snapshotRead($path,$max=1024){return $this->readNativeBackupFile($path,$max,"fixture read refused");}
             function snapshotWrite($path,$body){return $this->writeNativeSnapshotFile($path,$body,0600);}
@@ -215,6 +222,7 @@ namespace {
         recoveryCheck(posix_geteuid() === 0 && $account['uid'] > 0 && $account['gid'] > 0, 'Disposable root/service identities required.');
         $data = $root . '/live';
         $work = $data . '/.sll-native-restore';
+        $original = json_encode(['enabled'=>'1','ami'=>['username'=>'target','password'=>str_repeat('a',32),'host'=>'::1','port'=>5041]]);
         mkdir($data . '/config-backups', 0750);
         foreach ([$root, $data, $data.'/tones', $data.'/config-backups'] as $dir) {
             chown($dir, $account['uid']); chgrp($dir, $account['gid']);
@@ -241,7 +249,23 @@ namespace {
                     if ($expectSuccess) {
                         $published = json_decode(file_get_contents($marker), true);
                         recoveryCheck($published['commit_state'] === 'committed' && file_get_contents($live) !== $original, 'Native service restore did not commit.');
-                        foreach ([$live,$marker] as $path) {
+                        $applied = \FreePBX\modules\SlsConfigCrypto::decodeWithKeyring(file_get_contents($live), $GLOBALS['native_crypto_keyring']);
+                        recoveryCheck($applied['enabled']==='0' && $applied['ami'] === json_decode($original,true)['ami'],
+                            'Native restore replaced the dedicated AMI identity or loopback endpoint on the receiving PBX.');
+                        $repair = $data . '/repair.request';
+                        recoveryCheck($module->postRestoreHook('other') && !file_exists($repair), 'Unrelated restore queued a repair.');
+                        if ($group === 0) {
+                            rename($work, $work . '-missing');
+                            $rejected = false;
+                            try { $module->postRestoreHook('fixture'); }
+                            catch (RuntimeException $error) { $rejected = true; }
+                            finally { rename($work . '-missing', $work); }
+                            recoveryCheck($rejected && !$module->stagingActive() && !file_exists($repair) && is_file($marker)
+                                && $module->status['last_native_restore_status'] === 'fault', 'Missing staging did not prevent a late repair.');
+                        }
+                        recoveryCheck($module->postRestoreHook('fixture') && !$module->stagingActive()
+                            && $module->status['last_native_restore_status'] === 'warning', 'Committed restore did not queue the repair.');
+                        foreach ([$live,$marker,$repair] as $path) {
                             $info = lstat($path);
                             recoveryCheck($info['uid'] === $account['uid'] && $info['gid'] === $account['gid'] && ($info['mode'] & 07777) === 0640, 'Published file has incorrect metadata.');
                         }
@@ -264,7 +288,7 @@ namespace {
             }
             recoveryCheck($pid > 0 && pcntl_waitpid($pid, $status) === $pid && pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0, 'Vendor restore principal regression.');
             if (is_dir($work) && !is_link($work)) { recoveryCheck(count(scandir($work)) === 2, 'Private stage residue remained.'); }
-            if ($expectSuccess) { unlink($data . '/freepbx-restore-pending.json'); }
+            if ($expectSuccess) { unlink($data . '/freepbx-restore-pending.json'); unlink($data . '/repair.request'); }
         }
         principalRestore($account['gid'], true);
         principalRestore(0, false);

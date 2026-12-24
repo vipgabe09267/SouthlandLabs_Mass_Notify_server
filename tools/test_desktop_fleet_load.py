@@ -48,7 +48,7 @@ def fetch(address, script, username=None, etag="", timeout=10):
             "Basic "
             + base64.b64encode((username + ":fixture-password").encode()).decode()
         )
-        values.update({"HTTP_X_SLS_CLIENT_VERSION":"1.0.12-beta",
+        values.update({"HTTP_X_SLS_CLIENT_VERSION":"1.0.17-beta",
             "HTTP_X_SLS_PAYLOAD_SCHEMA":"1","HTTP_X_SLS_SSE_PROTOCOL":"2"})
     if etag:
         values["HTTP_IF_NONE_MATCH"] = etag
@@ -282,6 +282,11 @@ class FleetLoad(unittest.TestCase):
                     )
                 validators = {}
                 results = []
+                # Check the advertised client version before adding competing
+                # writers. Presence updates may be deferred under load.
+                self.assertTrue(fetch(address, script, "fleet0")[0]["ok"])
+                seen = json.loads((data / "seen.json").read_bytes())
+                self.assertEqual(seen["fleet0"]["client_report"]["version"], "1.0.17-beta")
                 for count in tiers:
                     with ThreadPoolExecutor(max_workers=16) as pool:
                         replies = list(
@@ -315,6 +320,7 @@ class FleetLoad(unittest.TestCase):
                     thread = threading.Thread(target=probe)
                     thread.start()
                     latencies = []
+                    deferred = 0
                     try:
                         for wave in range(waves):
                             began = time.monotonic()
@@ -338,6 +344,7 @@ class FleetLoad(unittest.TestCase):
                                 self.assertEqual(body["events"], [])
                                 self.assertEqual(body["last_event_id"], "bench-19")
                                 latencies.append(elapsed)
+                                deferred += headers.get("x-sls-presence-status") == "deferred"
                             if extended:
                                 stop.wait(max(0, 5 - (time.monotonic() - began)))
                     finally:
@@ -351,6 +358,8 @@ class FleetLoad(unittest.TestCase):
                         "workers": 2,
                         "journal_bytes": (data / "events.jsonl").stat().st_size,
                         "polls": len(latencies),
+                        "client_version": seen["fleet0"]["client_report"]["version"],
+                        "presence_updates_deferred": deferred,
                         "poll_p95_ms": round(percentile(latencies, 0.95), 2),
                         "control_probe_p95_ms": round(percentile(control, 0.95), 2),
                         "cpu_core_equivalents": round(

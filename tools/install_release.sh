@@ -177,13 +177,13 @@ if [ -n "${SLS_MASS_NOTIFY_MODULE:-}" ] \
     "SLS_MASS_NOTIFY_MODULE is fixed to the FreePBX raw module name '$MODULE'; refusing an alternate value." >&2
   exit 2
 fi
-INSTALLER_RELEASE_VERSION="0.2.5-beta"
+INSTALLER_RELEASE_VERSION="0.2.6-beta"
 TGZ="${SLS_MASS_NOTIFY_TGZ:-/tmp/slsmassnotifyserver-${INSTALLER_RELEASE_VERSION}.tgz}"
 URL="${SLS_MASS_NOTIFY_TGZ_URL:-${1:-}}"
 SHA256="${SLS_MASS_NOTIFY_SHA256:-}"
 TOKEN="${SLS_MASS_NOTIFY_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
 LOG_FILE="${SLS_MASS_NOTIFY_INSTALL_LOG:-/tmp/slsmassnotifyserver-install.log}"
-EXPECTED_TGZ_SHA256="080647ff0bcd7d41632f7946de63eaba346c448f7e5076ccdbeaa422ff988e2c"
+EXPECTED_TGZ_SHA256="71b3f002b859ffdb49d79e9979cba45f4da220c7e2c85ef68dfdd22005a98c52"
 DATA_DIR="/var/lib/asterisk/SLS_Mass_Notifications_Plugin"
 CONFIG_FILE="$DATA_DIR/mass-notifications.config"
 CONFIG_SNAPSHOT=""
@@ -2543,7 +2543,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '8201029ad671a7aac0da8dea1656f8f202ab53998453e7808a68bb51bbc9fcb0'):
+                        or hashlib.sha256(source).hexdigest() != 'b7a6305a07bd13976054a0caf523e4f5f2cb52f9a6afc16acdfe6fd7137c2a4c'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -2671,8 +2671,13 @@ try {
           detail=" path=$route_path"
           if [ -z "$observed_ports" ]; then detail+=" candidate_ports=none"
           elif [[ "$observed_ports" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4}){0,31}$ ]]; then detail+=" candidate_ports=$observed_ports"; fi
-          local reason_pattern='(document_root|directory_override|directory_access|routing_directive|reverse_mapping|request_header)'
-          if [[ "$codes" =~ ^$reason_pattern(,$reason_pattern){0,5}$ ]]; then detail+=" rejected=$codes"; fi ;;
+          local reason_pattern='(document_root|directory_override|directory_access|routing_directive|reverse_mapping|request_header|ambiguous_vhost_name)'
+          if [[ "$codes" =~ ^$reason_pattern(,$reason_pattern){0,6}$ ]]; then
+            detail+=" rejected=$codes"
+            if [[ ",$codes," == *,ambiguous_vhost_name,* ]]; then
+              detail+=" Check ServerName on earlier virtual hosts sharing the listener, including the default HTTPS site."
+            fi
+          fi ;;
       esac
       log "Apache route preflight failed ($category)$detail. Review the active admin virtual host, API and generated-media paths."
     done <<< "$result"
@@ -7336,6 +7341,11 @@ def measure_tree(path, deadline, maximum_entries=50000, *, cache=None):
                     report['largest_file_bytes'] = max(report['largest_file_bytes'], metadata.st_size)
                     report['files'] += 1
         except PermissionError as error:
+            if directory == Path(MANAGED_TREES['runtime']) / '__pycache__':
+                raise ResourceProbeError('runtime_bytecode_unreadable',
+                    'The PBX account cannot inspect the protected runtime Python cache. '
+                    'Preserve the cache for authenticated installer review and quarantine. '
+                    'Use python3 -B for local maintenance imports.') from error
             relative = directory.relative_to(root).as_posix()
             detail = str(root)
             if re.fullmatch(r'[A-Za-z0-9_./-]{1,120}', relative) and relative != '.':

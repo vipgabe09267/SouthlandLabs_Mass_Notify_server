@@ -330,6 +330,14 @@ class HealthEmailPolicy(unittest.TestCase):
         self.assertEqual(self.state.read_bytes(), before)
         self.assertEqual(self.calls, [])
 
+    def test_unverified_maintenance_cannot_clear_prior_fault(self):
+        failed = MODULE.collect_faults({}, {}, {}, {'action':'repair','state':'failed','message':'Repair failed'})
+        self.assertIn('maintenance', failed)
+        self.assertEqual(self.process(failed, NOW)['sent'], 1)
+        self.assertEqual(self.process({}, NOW+60, preserve_maintenance_fault=True)['active'], 1)
+        self.assertEqual(self.process(failed, NOW+120)['sent'], 0)
+        self.assertEqual(self.process({}, NOW+180)['active'], 0)
+
     def test_main_checks_independent_health_when_weather_json_is_corrupt(self):
         config = self.base / "config.json"
         config.write_text(json.dumps(self.config))
@@ -340,6 +348,9 @@ class HealthEmailPolicy(unittest.TestCase):
         worker_path.write_text(json.dumps(worker(ok=False)))
         storage_path = self.base / "storage.json"
         storage_path.write_text(json.dumps(storage(queue_errors=1)))
+        progress = self.base / 'maintenance.json'
+        progress.write_text(json.dumps({'state':'failed','message':'Never trust group writable progress'}))
+        progress.chmod(0o664)
         observed = []
         def fake_process(config, faults, state_path, **kwargs):
             observed.append((faults, kwargs))
@@ -353,6 +364,7 @@ class HealthEmailPolicy(unittest.TestCase):
             self.assertEqual(MODULE.main(), 0)
         self.assertEqual(set(observed[0][0]), {"announcement_worker", "storage"})
         self.assertTrue(observed[0][1]["preserve_status_faults"])
+        self.assertTrue(observed[0][1]["preserve_maintenance_fault"])
 
 
 if __name__ == "__main__":

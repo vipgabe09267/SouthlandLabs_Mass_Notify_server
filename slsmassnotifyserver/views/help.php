@@ -111,7 +111,7 @@ $controlApiAudit = array_values((array)($diagnostics['control_api_audit'] ?? [])
 	<p><?php echo _('In Phones and address, set Desktop app and API hostname to the HTTPS host your desktop app uses. It also supplies the host for phone images. SIP registration is independent.'); ?></p>
 	</div></details>
 	<details class="sls-help-section"><summary><?php echo _('Installer and recovery'); ?></summary><div class="sls-help-section-body">
-	<p><?php echo _('The 0.2.5-beta development revision preserves backup job choices during installation. In Backup & Restore, select Mass Notifications and storage, then check the retained archive. After a restore, wait for integration repair and run SLL Doctor.'); ?></p>
+	<p><?php echo _('The 0.2.6-beta development revision checks the operational snapshot before FreePBX collects it. In Backup & Restore, select Mass Notifications and storage, then check the retained archive. After a restore, wait for integration repair and run SLL Doctor.'); ?></p>
 	<ul>
 		<li><?php echo _('Official FreePBX full and open-source-only installations use the same supported Asterisk account requirements. Numeric account IDs may differ. A remote console and the actual daemon are checked separately; the installer does not change the running daemon identity.'); ?></li>
 		<li><?php echo _('Installation stops before integration changes when ownership of a mutable native file cannot be preserved by the PBX account. Preserve the reported file and review the supported layout before retrying; do not change ownership broadly to bypass the check.'); ?></li>

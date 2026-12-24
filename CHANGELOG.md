@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.6-beta (unpublished)
+
+- Panic shortcuts explicitly release the confirmation call. The final acknowledgment ends within six seconds, even if a longer recording is installed. An accepted activation stays queued if the caller hangs up.
+- Incident delivery details show the result for each phone contact, including busy, answered and unconfirmed calls. Check these outcomes before repeating an alert.
+- Dial-in Paging hides inactive desktop listeners by default. You can still review and select them individually. Existing group members remain visible.
+- The backup worker reads back the operational snapshot before handing it to FreePBX. Deployment readiness flags failed snapshots. The archive verifier can check the newest file in one job directory and enforce a maximum age.
+- FreePBX restores can queue integration repair when the backup process retains its original group. Deployment Readiness tracks restore verification independently of backup success.
+- The repair worker replaces a progress file whose permissions FreePBX reset during restore. An unreadable progress file no longer interrupts storage and delivery health checks.
+- When moving SLL settings to another PBX, standalone restores and configuration imports keep the receiving PBX’s local Asterisk Manager account and connection settings.
+- Doctor identifies which release verification step failed and explains an unreadable Python cache. The installer still requires an approved file inventory.
+- Updated the passkey worker’s Symfony Serializer and Deprecation Contracts dependencies.
+
 ## 0.2.5-beta
 
 ### Installation and recovery

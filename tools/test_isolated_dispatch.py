@@ -18,6 +18,47 @@ spec.loader.exec_module(dispatch)
 
 
 class DispatchTests(unittest.TestCase):
+    def test_stability_profile_exercises_registered_suites_only(self):
+        required = dispatch.suites(ROOT, dispatch.STABILITY, None)
+        self.assertTrue(set(required).issubset(dispatch.suites(ROOT, [], None)))
+        for name in ("test_desktop_app_compat.py", "test_desktop_fleet_load.py",
+                     "test_live_paging_asterisk.py", "test_incident_replay_restore.php",
+                     "test_scheduled_delivery_jobs.php", "test_operational_backup.py",
+                     "test_lightning_observations.py", "test_weather_queue.py"):
+            self.assertIn(Path("tools") / name, required)
+
+    def test_stability_window_finishes_the_last_round_and_rejects_ambiguous_runs(self):
+        self.assertTrue(dispatch.another_round(1, 2, None, 20))
+        self.assertFalse(dispatch.another_round(2, 2, None, 20))
+        self.assertTrue(dispatch.another_round(2, 1, 100, 99))
+        self.assertFalse(dispatch.another_round(2, 1, 100, 100))
+        for options in (["--hours", "1"], ["--stability", "--hours", "0"],
+                        ["--stability", "--hours", "73"], ["--stability", "--repeat", "2", "--hours", "1"],
+                        ["--stability", "tools/test_operator_auth.php"]):
+            result = subprocess.run(["python3", "-I", str(ROOT / "tools/isolated_dispatch.py"), *options],
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+
+    def test_partial_coverage_is_distinct_from_success_and_failure(self):
+        for output in (
+            b"\nSKIP: no timezone catalogue\n1/1 fixture suites passed.\n",
+            b"SKIPPED optional desktop paging browser checks: no browser\n",
+            b"........s\nOK (skipped=1)\n",
+            b"OK (expected failures=1, skipped=12)\n",
+            b"Desktop cross-repository qualification not run: no reviewed app checkout was supplied.\n",
+        ):
+            self.assertEqual(dispatch.outcome(0, output), "PARTIAL", output)
+            self.assertEqual(dispatch.outcome(1, output), "FAIL", output)
+        for output in (b"all tests passed\n", b"Skipped earlier rule checked.\n",
+                       b"OK (skipped=0)\n", b"test_skip_check ... ok\n"):
+            self.assertEqual(dispatch.outcome(0, output), "PASS", output)
+
+    def test_required_coverage_denies_partials_and_always_denies_failures(self):
+        self.assertEqual(dispatch.exit_status([], [], True), 0)
+        self.assertEqual(dispatch.exit_status([], ["optional"], False), 0)
+        self.assertEqual(dispatch.exit_status([], ["optional"], True), 1)
+        self.assertEqual(dispatch.exit_status(["failed"], [], False), 1)
+
     @unittest.skipUnless(shutil.which('asterisk'), 'Asterisk is unavailable for the nested playback fixture.')
     def test_nested_fixture_preserves_only_public_asterisk_metadata(self):
         environment = {key:value for key,value in os.environ.items()

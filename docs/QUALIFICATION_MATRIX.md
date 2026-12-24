@@ -1,5 +1,11 @@
 # Qualification boundaries
 
+## 0.2.6-beta (unpublished)
+
+Local checks cover early panic confirmation, call release before dispatch, receipt timeouts, per-contact results, desktop listener selection, staged backup corruption and monitoring. The desktop test includes the 1.0.17-beta paging and announcement audio suites. A simulated SIP endpoint cannot confirm playback on a physical phone.
+
+Qualify the exact installer and package together. Record the tested platform, upgrade source, recovery outcome, any skipped checks and the handset and Windows observations separately.
+
 ## 0.2.5-beta (published)
 
 [Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.5-beta) · [Installation requirements](../INSTALL.md#administration-modes)

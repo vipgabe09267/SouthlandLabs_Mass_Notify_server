@@ -44,8 +44,9 @@ def exchange(settings, post=''):
         return;
     }
     $available_extensions=[['extension'=>'1000','name'=>'Security office'],['extension'=>'1001','name'=>'North']];
-    $desktop_readiness=['d_w'=>['username'=>'desk_w','live_paging_ready'=>true,'last_seen_ip'=>'192.0.2.123'],
-                        'd_e'=>['username'=>'previous_name','live_paging_ready'=>true]];
+    $desktop_readiness=['d_w'=>['username'=>'desk_w','live_paging_ready'=>true,'connection'=>'recent','last_seen_ip'=>'192.0.2.123'],
+                        'd_e'=>['username'=>'previous_name','live_paging_ready'=>true,'connection'=>'streaming'],
+                        'd_s'=>['username'=>'desk_s','live_paging_ready'=>false,'connection'=>'inactive','last_seen_at'=>'2025-02-10T13:20:00Z']];
     $active_paging_enabled=$settings['live_paging']['enabled']==='1';
     $active_paging_extension=$settings['live_paging']['extension'];
     $paging=array_replace(\SLS\MassNotify\LivePagingConfig::defaults(),$settings['live_paging']);
@@ -63,6 +64,7 @@ class DesktopListenerEditor(unittest.TestCase):
         settings = {'live_paging': {'enabled':'0','extension':'700','groups':[]}, 'desktop_clients':[
             {'enabled':'1','name':'West <Lobby>','client_id':'d_w','username':'desk_w','password_hash':'fixture-private'},
             {'enabled':'1','name':'East Lobby','client_id':'d_e','username':'desk_e'},
+            {'enabled':'1','name':'Sleeping laptop','client_id':'d_s','username':'desk_s'},
             {'enabled':'0','name':'Unused desktop','client_id':'d_old','username':'old'}]}
         errors, results = [], []
 
@@ -145,6 +147,21 @@ class DesktopListenerEditor(unittest.TestCase):
                 self.assertFalse(results)
                 desktop = field('desktop-selector')
                 search = desktop.get_by_role('searchbox')
+                east = desktop.get_by_label('East Lobby',exact=False)
+                sleeping = desktop.get_by_label('Sleeping laptop',exact=False)
+                expect(east).to_be_hidden()
+                expect(sleeping).to_be_hidden()
+                desktop.get_by_role('button', name='Show inactive', exact=False).click()
+                expect(sleeping).to_be_visible()
+                self.assertIn('2025-02-10', desktop.inner_text())
+                expect(east).to_be_visible()
+                desktop.get_by_role('button', name='Select active').click()
+                expect(east).not_to_be_checked()
+                expect(sleeping).not_to_be_checked()
+                expect(desktop.get_by_label('West <Lobby>',exact=False)).to_be_checked()
+                desktop.get_by_role('button', name='Clear selection').click()
+                desktop.get_by_role('button', name='Hide inactive',exact=False).click()
+                expect(sleeping).to_be_hidden()
                 search.fill('missing desk')
                 self.assertIn('No matching desktops',desktop.inner_text())
                 self.assertNotIn('At least one required',field('editor').inner_text())
@@ -156,7 +173,7 @@ class DesktopListenerEditor(unittest.TestCase):
                 self.assertIn('Recent opt-in',desktop.inner_text())
                 search.fill('')
                 self.assertEqual(desktop.inner_text().count('Recent opt-in'),1)
-                self.assertEqual(desktop.locator('input[type=checkbox]').count(),2)
+                self.assertEqual(desktop.locator('input[type=checkbox]').count(),3)
                 expect(desktop.get_by_label('East Lobby',exact=False)).not_to_be_checked()
                 desktop.scroll_into_view_if_needed()
                 row=save()
@@ -169,10 +186,16 @@ class DesktopListenerEditor(unittest.TestCase):
                 self.assertTrue(page.evaluate('''() => [document.documentElement,
                     document.querySelector('.sls-paging-modal-body')].every(e=>e.scrollWidth <= e.clientWidth+1)'''))
                 field('audio-selector').locator('input[value="1001"]').check()
+                desktop.get_by_role('button', name='Show inactive',exact=False).click()
+                sleeping.check()
                 mixed=save()
-                self.assertEqual((mixed['desktop_client_ids'],mixed['extensions']),(['d_w'],['1001']))
+                self.assertCountEqual(mixed['desktop_client_ids'],['d_w','d_s'])
+                self.assertEqual(mixed['extensions'],['1001'])
                 self.assertEqual(row['pin_hash'],mixed['pin_hash'])
                 page.get_by_role('button',name='Edit group: Front office').click()
+                expect(sleeping).to_be_checked()
+                expect(sleeping).to_be_visible()
+                sleeping.uncheck()
                 west.uncheck()
                 edited=save()
                 self.assertEqual((edited.get('desktop_client_ids',[]),edited['extensions']),([],['1001']))

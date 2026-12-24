@@ -1782,6 +1782,11 @@ def measure_tree(path, deadline, maximum_entries=50000, *, cache=None):
                     report['largest_file_bytes'] = max(report['largest_file_bytes'], metadata.st_size)
                     report['files'] += 1
         except PermissionError as error:
+            if directory == Path(MANAGED_TREES['runtime']) / '__pycache__':
+                raise ResourceProbeError('runtime_bytecode_unreadable',
+                    'The PBX account cannot inspect the protected runtime Python cache. '
+                    'Preserve the cache for authenticated installer review and quarantine. '
+                    'Use python3 -B for local maintenance imports.') from error
             relative = directory.relative_to(root).as_posix()
             detail = str(root)
             if re.fullmatch(r'[A-Za-z0-9_./-]{1,120}', relative) and relative != '.':

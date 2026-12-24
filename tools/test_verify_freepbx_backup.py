@@ -2,6 +2,11 @@
 """Check single and combined FreePBX carriers without extracting private files."""
 import hashlib
 import io
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tarfile
@@ -12,7 +17,7 @@ from verify_freepbx_backup import verify
 
 
 class RetainedBackup(unittest.TestCase):
-    def create(self, *, combined=False, omit='', changed='', stub=False):
+    def create(self, *, combined=False, omit='', changed='', stub=False, age=0):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         path = Path(temp.name)/'backup.tgz'
@@ -35,7 +40,8 @@ class RetainedBackup(unittest.TestCase):
                 records[key] = dict(archive_name=name, type='slsmassnotify-'+kind, bytes=len(payload),
                                     sha256=hashlib.sha256(payload).hexdigest())
                 files.append(dict(pathto=folder, filename=name, type='slsmassnotify-'+kind))
-            data = dict(configs=dict(native_backup=dict(schema_version=1, module=module, files=records)), files=files)
+            timestamp = datetime.fromtimestamp(time.time()-age, timezone.utc).isoformat()
+            data = dict(configs=dict(native_backup=dict(schema_version=1, module=module, files=records,created_at=timestamp)), files=files)
             if not stub:
                 add('modulejson/Slsmassnotifyserver.json',json.dumps(data).encode())
             manifest = dict(modules=[dict(module=module)]) if combined else dict(module=dict(rawname=module),moddata=data)
@@ -47,6 +53,27 @@ class RetainedBackup(unittest.TestCase):
             path = self.create(combined=combined)
             self.assertEqual(verify(path),3)
             self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_monitor_checks_newest_without_falling_back_or_trusting_copy_time(self):
+        path = self.create(combined=True)
+        def run():
+            result = subprocess.run([sys.executable, '-I', str(Path(__file__).with_name('verify_freepbx_backup.py')),
+                '--latest',str(path.parent),'--max-age-hours','24'],capture_output=True,text=True,timeout=10)
+            self.assertNotIn(str(path.parent),result.stdout+result.stderr)
+            return result.returncode
+        self.assertEqual(run(),0)
+        os.utime(path,(10,10))
+        new = path.with_name('recent.tar.gz')
+        for kwargs in [dict(stub=True),dict(omit='key'),dict(age=90000),dict(age=-9000)]:
+            new.write_bytes(self.create(**kwargs).read_bytes())
+            self.assertNotEqual(run(),0,kwargs)
+        new.unlink()
+        new.symlink_to(path)
+        self.assertNotEqual(run(),0)
+        new.unlink()
+        self.assertNotEqual(run(),0)
+        path.unlink()
+        self.assertNotEqual(run(),0)
 
     def test_incomplete_or_changed_archive_is_rejected(self):
         for options in [dict(stub=True),dict(omit='key'),dict(changed='config'),dict(omit='operational')]:

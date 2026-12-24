@@ -8,7 +8,7 @@ required qualification; these fixtures make no production login requests.
 Dashboard browser checks also require a local public jQuery asset through `SLS_UI_JQUERY`. CI installs Debian's `libjs-jquery` and supplies `/usr/share/javascript/jquery/jquery.min.js`. This fixture dependency does not add or replace the PBX's jQuery installation.
 
 The VM controller retains a private report on prerequisite failure and bounded
-logs on scenario failure. It supports fresh installs and 0.1.4 through 0.1.8
+logs on scenario failure. It supports fresh installs and 0.1.4 through 0.2.5
 upgrades, early preparation power
 loss, repair, removal and purge. Controller tests are not successful full PBX
 VM runs. See the [qualification matrix](QUALIFICATION_MATRIX.md).
@@ -18,6 +18,14 @@ VM runs. See the [qualification matrix](QUALIFICATION_MATRIX.md).
 `tools/lint_source.sh` checks PHP, shell and Python syntax and the mirrored documentation. `tools/run_isolated_tests.sh` discovers the behavior/failure suites registered in the release build, then masks PBX state and sockets with disposable mount, network and PID namespaces. Privileged container access is required for those namespaces and is confined to the disposable runner. Do not run CI on this production PBX as a self-hosted runner.
 
 Run focused suites while developing; run the complete registered set before a candidate release. Register new meaningful behavior tests in `tools/build_tgz.sh` so both CI and release preparation exercise them. A signing step is deliberately absent from CI.
+
+Each suite prints its elapsed time and a result. A partial suite reported one or more skips. Review those cases in the job summary and run them where the prerequisites are available. For a required set, use `bash tools/run_isolated_tests.sh --require-complete tools/test_desktop_app_compat.py tools/test_desktop_qualification.py`. A skip, failure or timeout makes this command fail. Both signed and unsigned archive builds require a reviewed desktop checkout.
+
+### Repeated stability checks
+
+Run `bash tools/run_isolated_tests.sh --stability --repeat 2` with the reviewed desktop client. The profile stops at the first failure, timeout or reported skip. It covers desktop polling and streams, panic confirmation, phone fan-out, scheduled and incident delivery, weather queues, cleanup, backups and replay protection. Review the fleet latency, memory, CPU and presence results alongside the Asterisk channel counts.
+
+For a longer run on a disposable lab machine, replace `--repeat 2` with `--hours 48`. The last round finishes before the runner exits. Each test gets fresh state. Keep a separate PBX running under sustained load to measure growth between cycles, collector and database recovery, and delivery after network outages. Record the package hash, client revision, platform and skipped checks for each run.
 
 ## Rebuild the standalone installer
 
@@ -33,6 +41,8 @@ python3 -I tools/build_installer.py --check
 The builder checks shell syntax before replacing the script. The release build rejects a script that differs from these inputs. Review the resulting diff before signing.
 
 ## Desktop compatibility
+
+The validation workflow requires the 1.0.17-beta desktop source at commit `8dc6566dd43e72146170ebf24422fcfaf11ede05`. It runs seven suites including desktop audio and live paging in an isolated network. The client tests use CPython 3.14.9 with pinned tools separate from the PBX runtime. A missing client or incomplete checkout fails the workflow.
 
 Cross-repository desktop qualification uses a reviewed checkout supplied in
 `SLS_DESKTOP_APP_SOURCE`; set `SLS_DESKTOP_APP_REQUIRED=1` to fail instead of

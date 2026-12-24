@@ -87,6 +87,40 @@ final class SlsDeploymentReadiness
             'reason_code'=>$state === 'ok' ? 'healthy' : ($state === 'unknown' ? 'verification_unavailable' : 'attention_required')];
     }
 
+    public static function nativeBackup(array $snapshot, int $now): ?array
+    {
+        $data = $snapshot['data'] ?? [];
+        if (!array_key_exists('last_native_backup_status', $data)) {
+            if (empty($snapshot['error']) || $snapshot['error'] === 'missing') { return null; }
+            return self::check('native_backup', _('FreePBX backup snapshot'), 'unknown',
+                _('Snapshot status could not be read. Check the backup log and retained archive.'));
+        }
+        $at = $data['last_native_backup_at'] ?? null;
+        $time = is_string($at) ? self::timestamp($at) : null;
+        if ($data['last_native_backup_status'] !== 'ok' || $time === null || $time > $now + 60) {
+            return self::check('native_backup', _('FreePBX backup snapshot'), 'warning',
+                _('The latest SLL snapshot failed or has an invalid timestamp. Review the FreePBX backup log and verify a new archive.'));
+        }
+        return self::check('native_backup', _('FreePBX backup snapshot'), 'ok',
+            sprintf(_('SLL staged a snapshot at %s. Verify the saved archive separately.'), gmdate('Y-m-d H:i \U\T\C', $time)))
+            + ['age_seconds'=>max(0, $now - $time)];
+    }
+
+    public static function nativeRestore(array $snapshot): ?array
+    {
+        $data = $snapshot['data'] ?? [];
+        if (!array_key_exists('last_native_restore_status', $data)) { return null; }
+        $label = _('FreePBX restore');
+        return match ($data['last_native_restore_status']) {
+            'ok' => self::check('native_restore', $label, 'ok', _('Integration repair was verified after restore.')),
+            'warning' => self::check('native_restore', $label, 'warning',
+                _('Restore verification is pending. Check the maintenance worker before resuming delivery.')),
+            'fault' => self::check('native_restore', $label, 'warning',
+                _('Restore failed. Preserve the backup and review the restore log before retrying.')),
+            default => self::check('native_restore', $label, 'unknown', _('Restore status could not be verified.')),
+        };
+    }
+
     public static function heartbeat(string $id, string $label, array $snapshot, int $maximumAge, int $now): array
     {
         $data = is_array($snapshot['data'] ?? null) ? $snapshot['data'] : [];

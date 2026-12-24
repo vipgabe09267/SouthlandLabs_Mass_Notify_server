@@ -65,7 +65,7 @@ JOURNAL = Path('/var/lib/sls-mass-notify-installer')
 DATA = Path('/var/lib/asterisk/SLS_Mass_Notifications_Plugin')
 WEB_ROOT = Path('/var/www/html')
 PROBE_PROGRAM = WEB_ROOT/'admin/modules/slsmassnotifyserver/LocalWebProbe.php'
-PROBE_DIGEST = '8201029ad671a7aac0da8dea1656f8f202ab53998453e7808a68bb51bbc9fcb0'
+PROBE_DIGEST = 'b7a6305a07bd13976054a0caf523e4f5f2cb52f9a6afc16acdfe6fd7137c2a4c'
 ROUTE_FAILURES = {'apache_inventory_invalid','apache_inventory_unavailable','apache_hostname_mismatch',
                   'apache_no_qualified_route','apache_rewrite_unqualified'}
 
@@ -298,15 +298,18 @@ TRUST_DIAGNOSTIC=r'''
 import json,pathlib,sys,types
 sys.dont_write_bytecode=True
 runtime,root,webroot=map(pathlib.Path,sys.argv[1:])
+stage='saved_inventory'
 try:
     loader=types.ModuleType('sls_doctor_trust');loader.__file__=str(runtime/'sls_module_trust.py')
     exec(compile((runtime/'sls_module_trust.py').read_bytes(),loader.__file__,'exec'),loader.__dict__)
     inventory,generation=loader.load(root,'slsmassnotifyserver')
+    stage='publisher_manifest'
     publisher=types.ModuleType('sls_doctor_publisher');publisher.__file__=str(runtime/'sls_release_trust.py')
     exec(compile(loader.read(runtime/'sls_release_trust.py',262144,protected=True),publisher.__file__,'exec'),publisher.__dict__)
     manifest=publisher.authenticate_manifest(loader.publisher_manifest(inventory,generation),loader.read(generation/'release-manifest.sig',64,protected=True),loader.PUBLIC_KEY,root)
     version=inventory['version']
     if manifest.get('version')!=version or manifest.get('tag') not in (('v'+version,'slsmassnotifyserver-'+version)+(('V0.1.9-beta','release-0.1.9-beta') if version=='0.1.9-beta' else ())) or manifest.get('package')!='slsmassnotifyserver-'+version+'.tgz' or manifest.get('package_sha256')!=inventory['source']['archive_sha256']:raise ValueError()
+    stage='installed_module'
     loader.check(root,'slsmassnotifyserver',webroot)
     stock={}
     for module in ('framework','dashboard'):
@@ -315,7 +318,7 @@ try:
     print(json.dumps({'ok':all(stock.values()),'publisher_authenticated':True,'installed_inventory_matches':True,'stock_inventories':stock,
        'version':version,'package':manifest['package'],'package_sha256':manifest['package_sha256'],'installer_sha256':manifest.get('installer_sha256'),'inventory_sha256':generation.name.rsplit('-',1)[1]}))
 except Exception:
-    print(json.dumps({'ok':False,'failure_code':'release_trust_or_inventory_invalid'}));sys.exit(1)
+    print(json.dumps({'ok':False,'failure_code':'release_trust_or_inventory_invalid','stage':stage}));sys.exit(1)
 '''
 
 
@@ -338,6 +341,9 @@ def release_probe(*, budget='quick'):
     try:
         value=json.loads(raw)
         if not isinstance(value,dict) or type(value.get('ok')) is not bool:raise ValueError()
+        if (status == 1 and value['ok'] is False and value.get('failure_code') == 'release_trust_or_inventory_invalid'
+                and value.get('stage') in ('saved_inventory','publisher_manifest','installed_module')):
+            return {'ok':False,'failure_code':value['failure_code'],'stage':value['stage']}
         if status==0 and value.get('publisher_authenticated') is True and value.get('installed_inventory_matches') is True:
             if not isinstance(value.get('version'),str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-beta)?',value['version']):raise ValueError()
             if value.get('package')!='slsmassnotifyserver-'+value['version']+'.tgz':raise ValueError()
@@ -391,6 +397,12 @@ def resource_probe(desktops,phones,profile=None,*,budget='quick'):
     status,output=command(arguments,resource_timeout)
     try:
         value=json.loads(output)
+        if status == 3 and isinstance(value,dict) and value.get('schema') == 1:
+            errors=value.get('errors')
+            if isinstance(errors,list) and len(errors)==1 and isinstance(errors[0],dict):
+                reason=errors[0].get('code')
+                if reason in ('runtime_bytecode_unreadable','storage_directory_unreadable','storage_scan_timeout'):
+                    return {'ok':False,'failure_code':reason}
         if not isinstance(value,dict) or value.get('schema')!=1 or not isinstance(value.get('resource_checks'),dict):raise ValueError()
         result={key:value.get(key) for key in ('schema','deployment_profile','requested_limit','requested_phone_limit','eligible_limit','eligible_phone_limit','requirements','resource_checks')}
         return {'ok':status==0,'allocation':result}
@@ -552,6 +564,10 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick', public_host=
                     'Use sudo slsconsole doctor --json for root-only publisher and stock inventory verification. '
                     'Preserve rejected evidence and restore matching signed module and runtime files. '
                     'Never approve arbitrary installed hashes.')
+    if release_identity.get('stage') == 'installed_module':
+        trust_remedy = ('The saved publisher manifest verified. Check the installed SLL files against '
+                        'the approved inventory, including any local dependency updates. Preserve changes '
+                        'for independent review before repair. Do not sign the observed files.')
     add('release_trust',release_identity.get('ok') is True,release_identity,trust_remedy,
         'warning' if release_identity.get('root_required') else 'error')
     state=installation_state()
@@ -567,8 +583,12 @@ def report(desktops=25, phones=25, profile=None, *, budget='quick', public_host=
             if state['restore_repair']=='queued' else
             'After FreePBX restore finishes, run Repair Installation and check SLL Doctor again. Keep the recovery evidence.')
     resource=observations['resource']
-    add('resource_capacity',resource.get('ok') is True,resource,
-        'Reduce the requested workload or provide the reported CPU/RAM/filesystem headroom. Restore a missing/unsafe protected helper through the authenticated installer; no web-owned helper is executed.',
+    resource_remedy={
+        'runtime_bytecode_unreadable': 'The PBX account cannot inspect /usr/local/bin/sls_mass_notify/__pycache__. Preserve it for authenticated installer review and quarantine. Run Python maintenance with -B.',
+        'storage_directory_unreadable': 'Check storage directory permissions under the PBX account. Preserve the affected files for repair.',
+        'storage_scan_timeout': 'Check disk latency and retained file counts before repeating the storage scan.',
+    }.get(resource.get('failure_code'), 'Reduce the requested workload or provide the reported CPU/RAM/filesystem headroom. Restore a missing/unsafe protected helper through the authenticated installer; no web-owned helper is executed.')
+    add('resource_capacity',resource.get('ok') is True,resource,resource_remedy,
         'warning' if resource.get('failure_code')=='resource_helper_unsafe_or_missing' else 'error')
     # A successful probe can expire while other futures or local evidence/XML
     # inspection finishes. Charge only time after its original age reference,

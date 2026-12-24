@@ -23,6 +23,20 @@ backup = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(backup)
 
 
 class OperationalBackupTests(unittest.TestCase):
+    def test_snapshot_verifies_staged_bytes_after_sync(self):
+        original = os.fsync
+        changed = []
+        def damage(descriptor):
+            original(descriptor)
+            if self.file.exists() and not changed and os.fstat(descriptor).st_ino == self.file.stat().st_ino:
+                changed.append(True)
+                with self.file.open('r+b') as staged:
+                    staged.write(b'X')
+        with mock.patch.object(backup.os,'fsync',side_effect=damage),self.assertRaises(backup.RecoveryError):
+            backup.snapshot(self.data,self.file)
+        self.assertTrue(changed)
+        self.assertFalse(self.file.exists())
+
     def test_supported_large_desktop_journal_is_backed_up_exactly_without_activation(self):
         name = 'sipnotify/sipnotify_events.jsonl'
         original = b'{"id":"private-evidence"}\n' * (18 * 1024 * 1024 // 26)

@@ -109,6 +109,24 @@ $module=new \FreePBX\modules\ReadinessFixture();$report=$module->getDeploymentRe
 $phpOk=\SLS\MassNotify\PhpSecurityPolicy::evaluate(PHP_VERSION)['ok'];
 $baselineAttention=$phpOk?0:1;
 check($report['operational_ready']===$phpOk&&count($report['checks'])===10&&$report['attention_count']===$baselineAttention,'Real report aggregation failed.');
+$backupFile=$root.'/status.json';
+file_put_contents($backupFile,json_encode(['last_native_backup_status'=>'fault','last_native_backup_message'=>'private-error']));
+chmod($backupFile,0600);
+$failedBackup=$module->getDeploymentReadiness();
+check(!$failedBackup['operational_ready']&&$failedBackup['attention_count']===$baselineAttention+1,'Failed native snapshot missed.');
+check(!str_contains(json_encode($failedBackup),'private-error'),'Backup errors disclosed to monitor.');
+file_put_contents($backupFile,json_encode(['last_native_backup_status'=>'ok','last_native_backup_at'=>gmdate('c')]));
+$goodBackup=$module->getDeploymentReadiness();
+check($goodBackup['attention_count']===$baselineAttention&&in_array('native_backup',array_column($goodBackup['checks'],'id'),true),'Snapshot health did not recover.');
+foreach (['warning', 'fault', 'ok'] as $state) {
+    file_put_contents($backupFile,json_encode(['last_native_backup_status'=>'ok','last_native_backup_at'=>gmdate('c'),
+        'last_native_restore_status'=>$state,'last_native_restore_at'=>gmdate('c'),'last_native_restore_message'=>'private-error']));
+    $restored=$module->getDeploymentReadiness();
+    check($restored['attention_count']===$baselineAttention+($state==='ok'?0:1)
+        && in_array('native_restore',array_column($restored['checks'],'id'),true),'Successful snapshot masked native restore state.');
+    check(!str_contains(json_encode($restored),'private-error'),'Restore errors disclosed to monitor.');
+}
+unlink($backupFile);
 file_put_contents($root.'/storage-summary.json',json_encode(['checked_at'=>time()-1000,'audit_failed_records'=>0,'audit_fault_active'=>false,'audit_at_capacity'=>false]));
 $before=hash_file('sha256',$root.'/storage-summary.json');$report=$module->getDeploymentReadiness();
 check($report['operational_ready']===false&&$report['attention_count']===$baselineAttention+1,'Stopped maintenance was not detected independently.');

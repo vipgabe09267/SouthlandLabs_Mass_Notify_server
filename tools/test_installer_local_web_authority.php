@@ -89,6 +89,16 @@ namespace {
     routeCheck(!$ordered('pbx.example.test','pbx.example.test',$unnamed.$named),'An earlier nameless non-PBX vhost can inherit the later explicit hostname');
     routeCheck(!$ordered('other.example.test','pbx.example.test',$named.$other),'Permuted native vhost order cannot prove selected document root');
     routeCheck($ordered('pbx.example.test','pbx.example.test',$named.$unnamed),'An explicit first native PBX host should retain authority');
+    // An unnamed stock TLS site precedes a named PBX site on the same listener.
+    $ssl='Listen 8443'."\n".'AliasMatch "^/sll-admin/?$" "/var/www/html/mass-notify/index.php"'."\n";
+    $sites=str_replace("DocumentRoot", "SSLEngine on\nDocumentRoot", $unnamed.$named);
+    $dump=$nativeRows('other.example.test','pbx.example.test');
+    $routes=SlsLocalWebProbe::targets('pbx.example.test',$dump,$ssl.$sites,'/sll-admin',$diag);
+    routeCheck(!$routes && in_array('ambiguous_vhost_name',$diag['rejection_codes'],true),
+        'Report an earlier unnamed TLS site without trusting the later site');
+    $explicit=preg_replace('/SSLEngine on/',"ServerName other.example.test\nSSLEngine on",$sites,1);
+    $routes=SlsLocalWebProbe::targets('pbx.example.test',$dump,$ssl.$explicit,'/sll-admin',$diag);
+    routeCheck(count($routes)===2 && !$diag['rejection_codes'],'Two explicitly named TLS sites should qualify the matching one');
     foreach(['RewriteCond UNKNOWN UNKNOWN [UNKNOWN]','RewriteCond %{REQUEST_URI} -U','RewriteCond %{LA-U:REQUEST_FILENAME} ^/','RewriteCond expr true'] as $opaque) {
         routeCheck(!$select($opaque."\n".$exclusion."\n".$redirect),'An opaque condition was hidden by a later false URI condition: '.$opaque);
     }

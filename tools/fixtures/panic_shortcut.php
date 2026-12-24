@@ -96,6 +96,7 @@ $phone = new AutomationPhone($agi,new LivePagingState($root.'/state'),static fn(
     },
     static fn($sound)=>is_file($root.'/data/sounds/'.$sound.'.wav'));
 $result = $phone->run($env);
+if ($result['state'] !== 'queued') { $agi->finishPanicCall(); }
 $events = (new AutomationStore($root.'/state/events'))->read()['events'];
 if (array_keys($events) !== $queued) { throw new RuntimeException('Queued IDs differ from the private journal.'); }
 file_put_contents($root.'/panic.tmp',json_encode([

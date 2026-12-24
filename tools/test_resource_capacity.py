@@ -398,6 +398,23 @@ preflight_python
                 RESOURCE.main(['--check','--mode',mode,'--reserve-install-workspace'])
             self.assertEqual(caught.exception.code,2)
 
+    def test_protected_top_level_python_cache_has_a_specific_failure(self):
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root=Path(directory.name)
+        cache=root/'__pycache__'
+        cache.mkdir(exist_ok=True)
+        original = RESOURCE.os.scandir
+        def scan(path):
+            if Path(path) == cache:
+                raise PermissionError(13, 'private error', str(path))
+            return original(path)
+        with patch.dict(RESOURCE.MANAGED_TREES, runtime=str(root)), \
+             patch.object(RESOURCE.os, 'scandir', scan), self.assertRaises(RESOURCE.ResourceProbeError) as caught:
+            RESOURCE.measure_tree(root, RESOURCE.time.monotonic() + 2)
+        self.assertEqual(caught.exception.code,'runtime_bytecode_unreadable')
+        self.assertNotIn('private error',str(caught.exception))
+
     def test_permission_failure_identifies_the_unreadable_storage_root(self):
         with tempfile.TemporaryDirectory(prefix='sls-capacity-private-cache-') as name:
             cache = Path(name) / '__pycache__'

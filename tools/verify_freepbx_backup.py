@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Check retained SLL payloads in an unencrypted FreePBX 17 tar.gz, without extracting files."""
 import argparse
+from datetime import datetime
 import gzip
 import hashlib
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import stat
 import sys
 import tarfile
+import time
 import zlib
 
 MODULE = 'slsmassnotifyserver'
@@ -68,15 +70,18 @@ def inventory(stream):
     return manifests, observed
 
 
-def verify(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def verify(path, *, parent=None, expected=None, max_age=None):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     with os.fdopen(descriptor, 'rb') as source:
         initial = os.fstat(descriptor)
+        if expected is not None:
+            require(os.path.samestat(initial, expected) and initial.st_ctime_ns == expected.st_ctime_ns)
         require(stat.S_ISREG(initial.st_mode) and 0 < initial.st_size <= 8 * 1024 * MIB)
         with gzip.GzipFile(fileobj=source, mode='rb') as stream:
             manifests, observed = inventory(Reader(stream))
         final = os.fstat(descriptor)
         require(initial.st_size == final.st_size and initial.st_ctime_ns == final.st_ctime_ns)
+        require(os.path.samestat(final, os.stat(path, dir_fd=parent, follow_symlinks=False)))
     require(set(manifests) == {'metadata.json', MODULE_JSON})
     master = manifests['metadata.json']
     if 'modules' in master:
@@ -85,7 +90,12 @@ def verify(path):
         require(master['module']['rawname'] == MODULE)
     data = manifests[MODULE_JSON]
     manifest = data['configs']['native_backup']
-    require(manifest['module'] == MODULE and manifest['schema_version'] == 1)
+    require(manifest['module'] == MODULE and type(manifest['schema_version']) is int and manifest['schema_version'] == 1)
+    if max_age is not None:
+        now = time.time()
+        created = datetime.fromisoformat(manifest['created_at'])
+        require(created.tzinfo is not None)
+        require(-60 <= now-created.timestamp() <= max_age and -60 <= now-initial.st_mtime <= max_age)
     files = manifest['files']
     require(set(files) <= set(PAYLOADS) | {'tones'} and len(files['tones']) <= 100)
     expected = {}
@@ -113,11 +123,49 @@ def verify(path):
     return len(observed)
 
 
+def latest(directory, max_age):
+    """Monitor one backup job. Never fall back to an older archive on failure."""
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        before = os.fstat(parent)
+        newest = None
+        tied = False
+        with os.scandir(parent) as entries:
+            for index, entry in enumerate(entries):
+                require(index < 10000)
+                if not entry.name.lower().endswith(('.tgz','.tar.gz')):
+                    continue
+                metadata = entry.stat(follow_symlinks=False)
+                require(stat.S_ISREG(metadata.st_mode))
+                if newest is None or metadata.st_mtime_ns > newest[1].st_mtime_ns:
+                    newest = (entry.name, metadata)
+                    tied = False
+                elif metadata.st_mtime_ns == newest[1].st_mtime_ns:
+                    tied = True
+        require(newest is not None and not tied)
+        count = verify(newest[0],parent=parent,expected=newest[1],max_age=max_age)
+        after = os.stat(directory, follow_symlinks=False)
+        require(os.path.samestat(before,after) and before.st_ctime_ns == after.st_ctime_ns)
+        return count
+    finally:
+        os.close(parent)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('archive', type=Path)
+    parser.add_argument('archive', nargs='?', type=Path)
+    parser.add_argument('--latest',type=Path,help='Inspect the newest .tgz or .tar.gz in a single job directory.')
+    parser.add_argument('--max-age-hours',type=int,help='Maximum age of both the file and the SLL snapshot.')
+    args=parser.parse_args()
+    if (args.archive is None) == (args.latest is None):
+        parser.error('Choose an archive or --latest DIRECTORY.')
+    if args.latest is not None and args.max_age_hours is None:
+        parser.error('Use --max-age-hours with --latest.')
+    if args.max_age_hours is not None and not 1 <= args.max_age_hours <= 24*366:
+        parser.error('Choose a positive maximum age up to 366 days.')
+    age = args.max_age_hours * 3600 if args.max_age_hours else None
     try:
-        count = verify(parser.parse_args().archive)
-    except (ValueError, OSError, EOFError, TypeError, KeyError, AttributeError, RecursionError, zlib.error, tarfile.TarError):
-        sys.exit('No verified SLL backup. Check the archive format, backup log and retained files.')
+        count = latest(args.latest,age) if args.latest is not None else verify(args.archive,max_age=age)
+    except (ValueError, OSError, EOFError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, zlib.error, tarfile.TarError):
+        sys.exit('No verified SLL backup. Check the archive age, format, backup log and retained files.')
     print(f'Verified {count} SLL payload sizes and SHA-256 hashes. Test restore on an isolated PBX.')

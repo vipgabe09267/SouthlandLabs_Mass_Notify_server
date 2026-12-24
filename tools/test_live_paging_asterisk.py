@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix='sls-paging-agi-') as folder:
     (root/'etc/modules.conf').write_text('[modules]\nautoload=no\n'+''.join('load='+name+'.so\n' for name in [
         'app_playtones','app_waitforsilence','res_timing_timerfd','res_speech','res_agi','res_mutestream','app_playback','app_mixmonitor','app_read','app_senddtmf','app_verbose',
         'res_pjproject','res_sorcery_config','res_sorcery_memory','res_sorcery_astdb',
-        'res_rtp_asterisk','res_pjsip','res_pjsip_session','res_pjsip_sdp_rtp','res_pjsip_pubsub','res_pjsip_registrar',
+        'res_rtp_asterisk','res_pjsip','res_pjsip_logger','res_pjsip_session','res_pjsip_rfc3326','res_pjsip_sdp_rtp','res_pjsip_pubsub','res_pjsip_registrar',
         'res_pjsip_authenticator_digest','res_pjsip_endpoint_identifier_user','res_pjsip_endpoint_identifier_ip','res_pjsip_notify','chan_pjsip',
         'app_page','app_confbridge','app_stack','app_exec','bridge_softmix','bridge_simple',
         'bridge_builtin_features','func_pjsip_aor','func_pjsip_contact','func_db',
@@ -518,10 +518,15 @@ raise SystemExit(module.main())
             else:raise RuntimeError('Private PJSIP endpoint did not initialize: '+endpoint)
             t85w = 'Yealink SIP-T85W 185.87.0.35'
             register_contact(300, t85w)
+            def private_sip_logging(state):
+                subprocess.run([asterisk, '-C', str(config), '-rx', 'pjsip set logger ' + state],
+                               capture_output=True, check=True, timeout=5)
+            private_sip_logging('on')
+            call = root/'panic.call'
+            ready = root/'return-ready'
             # Calling through the includes is essential: originating directly into
             # the final context would hide a mismatch in the AGI environment.
-            for digit, delay, state, events in [('2', 3.8, 'not_confirmed', 0), ('1', 0.25, 'queued', 1)]:
-                call = root/'panic.call'
+            def shortcut_call(digit, delay, state, events):
                 call.write_text('Channel: PJSIP/1000/sip:8998@127.0.0.1:5068\nMaxRetries: 0\nWaitTime: 8\n'
                                 f'Setvar: SLS_TEST_DELAY={delay}\n'
                                 f'Context: fixture-shortcut-caller\nExtension: {digit}\nPriority: 1\n')
@@ -536,18 +541,30 @@ raise SystemExit(module.main())
                 shortcut = json.loads(result.read_text())
                 result.unlink()
                 assert shortcut == {'context':'sls-trigger-panic', 'state':state, 'events':events}, shortcut
-            ready = root/'return-ready'
-            for _ in range(70):
-                if ready.exists() and ready.read_text().endswith('\n'):
-                    break
-                time.sleep(.1)
-            else:
+            def return_dispatch():
+                for _ in range(70):
+                    if ready.exists() and ready.read_text().endswith('\n'):
+                        times = ready.read_text().splitlines()
+                        assert len(times) == 1, 'Repeated shortcut dispatch'
+                        return float(times[0])
+                    time.sleep(.1)
                 raise RuntimeError('No return dispatch: '+(root/'private-worker.log').read_text()[-900:])
+            shortcut_call('2', 3.8, 'not_confirmed', 0)
+            shortcut_call('1', 0.25, 'queued', 1)
+            dispatched = return_dispatch()
+            private_sip_logging('off')
             evidence = (root/'log/evidence').read_text()
+            byes = re.findall(r'(?s)<--- Transmitting SIP request [^\n]+\n(BYE .*?)\n\n', evidence)
+            assert len(byes) == 2, ('expected one SIP BYE per shortcut call', evidence[evidence.rfind('BYE sip:')-155:][:660])
+            replies = re.findall(r'(?s)<--- Received SIP response [^\n]+\n(SIP/2.0 200 OK.*?)\n\n', evidence)
+            for bye in byes:
+                assert re.search(r'(?m)^Reason: Q\.850;cause=16\b', bye), ('shortcut did not signal normal clearing', bye)
+                dialog = [line for line in bye.splitlines() if line.startswith(('Call-ID:', 'CSeq:'))]
+                assert len(dialog) == 2 and any(all(line in reply.splitlines() for line in dialog) for reply in replies), \
+                    'The caller did not acknowledge the SIP BYE before return dispatch.'
             releases = re.findall(r'(?m)^\[(\d+\.\d+)\].*NoOp\(.*SLS_SHORTCUT_RELEASED', evidence)
             assert len(releases) == 2 and 'SLS_SHORTCUT_STILL_UP' not in evidence, evidence[-1400:]
-            assert len(ready.read_text().splitlines()) == 1
-            gap = float(ready.read_text()) - float(releases[-1])
+            gap = dispatched - float(releases[-1])
             assert gap >= .75, ('dispatch started before the caller could return to idle', gap)
             call.write_text('Channel: PJSIP/1000/sip:1000@127.0.0.1:5068\nMaxRetries: 0\nWaitTime: 5\n'
                             'Context: fixture-return\nExtension: s\nPriority: 1\n')
@@ -559,6 +576,24 @@ raise SystemExit(module.main())
             else:
                 raise RuntimeError('Private same-endpoint playback failed: '+(root/'log/evidence').read_text()[-1300:])
             print(f'Private PJSIP shortcut cancelled on 2, accepted early 1 once, released caller, then returned audio on 1000 (dispatch gap {gap:.3f}s).', flush=True)
+            # Repeat in a fresh private journal with an overlong queued receipt.
+            # The purpose prompt and the durable admission are unchanged.
+            (root/'state').rename(root/'normal-shortcut-state')
+            (root/'state').mkdir()
+            ready.rename(root/'normal-shortcut-dispatch')
+            queued = root/'data/sounds'/(panic['prompts']['panic_queued']+'.wav')
+            with wave.open(str(queued), 'wb') as handle:
+                handle.setnchannels(1); handle.setsampwidth(2); handle.setframerate(8000)
+                handle.writeframes(bytes(2*8000*15))
+            shortcut_call('1', 0.25, 'queued', 1)
+            dispatched = return_dispatch()
+            evidence = (root/'log/evidence').read_text()
+            releases = re.findall(r'(?m)^\[(\d+\.\d+)\].*NoOp\(.*SLS_SHORTCUT_RELEASED', evidence)
+            prompts = re.findall(r"(?m)^\[(\d+\.\d+)\].*Playing '[^'\n]*" + re.escape(queued.stem), evidence)
+            assert len(releases) == 3 and len(prompts) == 2 and 'SLS_SHORTCUT_STILL_UP' not in evidence, evidence[-1800:]
+            elapsed = float(releases[-1]) - float(prompts[-1])
+            assert 4.8 <= elapsed <= 7.5 and dispatched - float(releases[-1]) >= .75, (elapsed, dispatched, releases)
+            print(f'Overlong receipt stopped after {elapsed:.3f}s. The caller released before one dispatch.', flush=True)
             # Exercise the native AMI Variable parser and the actual SIP body.
             spec = importlib.util.spec_from_file_location('fixture_notify', repo/'slsmassnotifyserver/bin/sls_mass_notify/sls_notify.py')
             notify = importlib.util.module_from_spec(spec)

@@ -220,6 +220,14 @@ class Doctor(unittest.TestCase):
             self.assertTrue(value['ok'], 'Installed health incorrectly requires future installation workspace')
             self.assertEqual(value['allocation']['requirements']['storage']['mode'], 'runtime')
 
+    def test_resource_failures_report_only_reviewed_reason_codes(self):
+        for reason in ('runtime_bytecode_unreadable','storage_directory_unreadable','storage_scan_timeout','unknown-secret'):
+            body = json.dumps({'schema':1,'errors':[{'code':reason,'message':'private-contents'}]})
+            with self.subTest(reason=reason), patch.object(DOCTOR,'protected',return_value=True), \
+                 patch.object(DOCTOR,'command',return_value=(3,body)):
+                result=DOCTOR.resource_probe(25,25)
+                self.assertEqual(result,{'ok':False,'failure_code':reason if reason!='unknown-secret' else 'resource_probe_invalid'})
+
     def test_operational_capacity_still_fails_real_limits_unreadable_probes_and_timeouts(self):
         for failed in ('cpu', 'memory', 'storage', 'temporary'):
             payload = {'schema': 1, 'deployment_profile': 'standard',
@@ -738,9 +746,15 @@ class Doctor(unittest.TestCase):
                 stock=web/'admin/modules/dashboard/module.xml';stock.write_bytes(b'changed')
                 value=DOCTOR.release_probe();self.assertFalse(value['ok']);self.assertTrue(value['publisher_authenticated']);self.assertFalse(value['stock_inventories']['dashboard'])
                 installed.write_bytes(b'changed')
-                self.assertEqual(DOCTOR.release_probe()['failure_code'],'release_trust_or_inventory_invalid')
+                result=DOCTOR.release_probe()
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['failure_code'],'release_trust_or_inventory_invalid')
+                self.assertEqual(result.get('stage'),'installed_module')
+                self.assertNotIn('module.xml',json.dumps(result))
                 installed.write_bytes(body);(generation/'release-manifest.sig').write_bytes(b'0'*64)
-                self.assertEqual(DOCTOR.release_probe()['failure_code'],'release_trust_or_inventory_invalid')
+                result=DOCTOR.release_probe()
+                self.assertEqual(result['failure_code'],'release_trust_or_inventory_invalid')
+                self.assertEqual(result.get('stage'),'publisher_manifest')
     def test_restore_health_stays_incomplete_until_verified_repair(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(DOCTOR, 'DATA', Path(tmp)), patch.object(DOCTOR, 'JOURNAL', Path(tmp)/'journal'):
             marker = Path(tmp)/'freepbx-restore-pending.json'
@@ -765,7 +779,7 @@ class Doctor(unittest.TestCase):
                 row=json.loads(path.read_text());row['stage']='must-not-appear';path.write_text(json.dumps(row))
                 self.assertTrue(DOCTOR.installation_state()['unsafe_evidence'])
     def test_vm_requires_explicit_disposable_opt_in_before_loading_any_image(self):
-        for baseline in ('fresh', '0.1.8-beta', '0.2.0-beta'):
+        for baseline in ('fresh', '0.1.8-beta', *(f'0.2.{n}-beta' for n in range(6))):
             with self.subTest(baseline=baseline):
                 result=subprocess.run(['python3','-I',str(ROOT/'tools/qualify_installer_vm.py'),'--image','/nonexistent','--image-sha256','a'*64,'--bundle','/nonexistent','--baseline',baseline,'--report','/nonexistent'],capture_output=True,text=True,timeout=5)
                 self.assertEqual(result.returncode,2)

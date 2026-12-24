@@ -538,7 +538,11 @@ def scenario(guest,bundle,name,baseline,environment,release_identity):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image',type=Path,required=True);parser.add_argument('--image-sha256',required=True)
-    parser.add_argument('--bundle',type=Path,required=True);parser.add_argument('--baseline',choices=('fresh','0.1.4-beta','0.1.5-beta','0.1.6-beta','0.1.7-beta','0.1.8-beta','0.1.9-beta','0.2.0-beta'),required=True)
+    parser.add_argument('--bundle',type=Path,required=True)
+    parser.add_argument('--baseline', choices=(
+        'fresh', '0.1.4-beta', '0.1.5-beta', '0.1.6-beta', '0.1.7-beta',
+        '0.1.8-beta', '0.1.9-beta', '0.2.0-beta', '0.2.1-beta', '0.2.2-beta',
+        '0.2.3-beta', '0.2.4-beta', '0.2.5-beta'), required=True)
     parser.add_argument('--scenarios',nargs='+',choices=SCENARIOS,default=list(SCENARIOS))
     parser.add_argument('--report',type=Path,required=True)
     parser.add_argument('--allow-disposable-vm',action='store_true')

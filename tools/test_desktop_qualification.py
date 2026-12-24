@@ -69,11 +69,28 @@ class DesktopQualification(unittest.TestCase):
 
     def test_sll_app_renamed_contract_suites_run(self):
         (self.root / "src/sls_mass_notify.py").rename(self.root / "src/sll_mass_notify.py")
-        modules = [name.replace("test_sls_", "test_sll_") for name in MODERN]
+        modules = [name.replace("test_sls_", "test_sll_") for name in MODERN] + ["test_sll_paging", "test_sll_desktop_audio"]
         self.source(modules)
         self.assert_consumers_ran(modules)
 
-    def test_renamed_app_requires_all_five_matching_suites(self):
+    def test_archive_build_requires_a_reviewed_client(self):
+        build = (ROOT / "tools/build_tgz.sh").read_text()
+        self.assertLess(build.index("export SLS_DESKTOP_APP_REQUIRED=1"),
+                        build.index("tools/test_desktop_app_compat.py"))
+        result = self.run_gate({"SLS_DESKTOP_APP_SOURCE": ""})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reviewed desktop checkout", result.stderr)
+
+    def test_current_app_requires_paging_and_desktop_audio(self):
+        (self.root / "src/sls_mass_notify.py").rename(self.root / "src/sll_mass_notify.py")
+        self.source([name.replace("test_sls_", "test_sll_") for name in MODERN])
+        result = self.run_gate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("test_sll_paging.py",result.stderr)
+        self.assertIn("test_sll_desktop_audio.py",result.stderr)
+        self.assertFalse(self.marker.exists())
+
+    def test_renamed_app_requires_all_matching_suites(self):
         (self.root / "src/sls_mass_notify.py").rename(self.root / "src/sll_mass_notify.py")
         self.source(MODERN)
         self.source([name.replace("test_sls_", "test_sll_") for name in COMMON])

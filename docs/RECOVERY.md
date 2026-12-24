@@ -6,6 +6,8 @@ Native FreePBX module backups include configuration, schedule execution state, c
 
 In 0.2.3-beta, FreePBX Backup also saves the start page and access choice for `/sll-admin` if an administrator has set them. A restore keeps the page paused if either the backup or the destination had it paused. It doesn’t install the page, change the Dashboard mode or carry over a login session. Older backups and configuration-only imports leave these preferences alone. To resume access, use **Mass Notify → General Settings → Administration** in FreePBX.
 
+When moving SLL to a new PBX, install it on the destination first. An SLL-only restore or configuration import keeps that PBX’s dedicated Asterisk Manager (AMI) account, password, loopback address and port. A combined FreePBX backup that lists Manager uses the matching saved credentials. Restore Manager as well in that case. If you need only SLL, use a single-module backup. Never replace an unrelated Manager account to clear a restore error. Check collector authentication and phone history before rearming.
+
 The central `.config` uses AES-256-GCM and a separate root-owned keyring at
 `/etc/sls-mass-notify/config-keys.json`. Retain that protected keyring with any
 older encrypted configuration or local configuration backup that needs it.
@@ -26,6 +28,14 @@ FreePBX can return exit code zero when a module failed and only metadata was sav
 python3 -I tools/verify_freepbx_backup.py /private/path/backup.tar.gz
 ```
 
+The 0.2.6-beta candidate also checks the operational snapshot after writing it. A successful snapshot confirms staging on the PBX. To monitor the retained copy, run the following on the backup host after the job finishes. Use a private directory for one backup job and set the maximum age to suit its schedule.
+
+```bash
+python3 -I tools/verify_freepbx_backup.py --latest /private/backups/nightly --max-age-hours 36
+```
+
+The monitor checks the newest `.tar.gz` or `.tgz` and compares both its modification time and the snapshot timestamp to the age limit. An empty directory, ambiguous newest file, invalid archive or stale copy returns a nonzero exit status. A failed latest backup never falls back to an older success. Schedule this read-only check on the storage host if needed. The installer leaves backup jobs and their schedules alone.
+
 The check reads single or combined backups without extracting files. It compares the SLL manifest, file list, sizes and SHA-256 hashes, including the recovery key and operational evidence. It rejects incomplete or unsupported files and limits scanning to 100,000 tar entries and 8 GiB of expanded data. A match checks internal consistency only. Confirm the archive came from your backup system and test recovery on an isolated PBX.
 
 ## Operational evidence
@@ -44,7 +54,7 @@ The directory is mode `0700`; archives are `0600`. Identical restores reuse the 
 
 ## Rearming after restore
 
-Wait for FreePBX to finish. In 0.2.5-beta, single-module restore requests integration repair directly. Combined restores use the FreePBX completion hook. Check SLL Doctor after maintenance runs. If repair remains pending, run **General Settings → Danger Zone → Repair Installation** and check again.
+Wait for FreePBX to finish. Single-module restore requests integration repair directly. Combined restores use the FreePBX completion hook. FreePBX can report completion before SLL finishes this work. Check **Deployment Readiness → FreePBX restore** and SLL Doctor after maintenance runs. If repair remains pending, run **General Settings → Danger Zone → Repair Installation** and check again. Resume delivery only after SLL has verified the repair.
 
 Review operator roles, enrolled trigger identities, locations, scripts and Enterprise Labs permissions before re-enabling them. Restore disables these features and the Control API. Replace revoked API credentials and update authorized integrations before enabling access.
 

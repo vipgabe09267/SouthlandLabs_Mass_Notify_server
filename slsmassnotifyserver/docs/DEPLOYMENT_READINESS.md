@@ -31,6 +31,10 @@ not refresh either heartbeat.
 
 ## Monitor from a separate host
 
+When the PBX records a native backup, the `native_backup` check reports the most recent SLL snapshot. A failed snapshot raises a warning without disclosing backup contents or private errors. A successful snapshot includes its age in seconds. Monitor the [retained archive](RECOVERY.md#verify-a-retained-backup) separately to check the final copy.
+
+After a FreePBX restore, check `native_restore` on the PBX before rearming delivery. It stays in warning while integration repair is pending or if it fails. A fresh backup cannot clear this warning. See [Rearming after restore](RECOVERY.md#rearming-after-restore).
+
 An unrestricted, named Control API credential with only the **read** permission
 can request `GET /api/sls-mass-notify/?resource=readiness` over the configured
 HTTPS address, using the existing bearer authentication. Keep that credential in

@@ -32,6 +32,8 @@ the journal or its lock to bypass that check.
 
 ## Desktop listeners
 
+**Select active** adds only the matching desktops that reported a recent opt-in for live audio. **Show inactive** lets you review other enabled computers and add them individually for future pages. A saved member stays visible and selected when it goes offline. Removing it from a group leaves its enrollment intact.
+
 In **Dial-in Paging**, create or edit an independent group. Under **Desktop listeners** search for enabled enrollments, select the computers that should play the caller’s voice, and enter the page message. Save the group and use **Apply Config**. To keep a group phone-only, leave the listener list empty. A group linked to an older announcement group must be converted before its desktop audience can be selected.
 
 - Enable live paging in desktop app **1.0.17-beta or later** on the receiving computer. Look for **Recent opt-in** beside the desktop when you open the editor. Reload to refresh this snapshot. A report expires after 45 seconds and cannot confirm that speakers are audible.

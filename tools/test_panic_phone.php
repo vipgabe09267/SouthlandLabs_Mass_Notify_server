@@ -39,16 +39,20 @@ class PanicAgiFixture extends LivePagingAgi {
     public string $endpoint='1000'; public string $key='1'; public array $calls=[]; public ?Closure $onDigits=null;
     public ?Closure $onReceipt=null;
     public bool $failWorker=false;
+    public bool $failReceiptDeadline=false;
     public bool $disconnected=false;
     public function __construct() {}
     public function variable(string $expression):string {$this->calls[]=['identity',$expression];return $this->endpoint;}
     public function answer():void {$this->calls[]=['answer'];}
-    public function autoHangup(int $seconds):void {$this->calls[]=['deadline',$seconds];}
+    public function autoHangup(int $seconds):void {
+        $this->calls[]=['deadline',$seconds];
+        if ($this->failReceiptDeadline && $seconds<45) { throw new RuntimeException('agi_hangup'); }
+    }
     public function play(string $file):void {
         $this->calls[]=['play',$file];
         if ($this->onReceipt!==null) { ($this->onReceipt)($file); }
     }
-    public function hangup():void {
+    public function finishPanicCall():void {
         $this->calls[]=['hangup'];
         if ($this->disconnected) { throw new RuntimeException('agi_hangup'); }
     }
@@ -88,10 +92,12 @@ $run=static function(PanicAgiFixture $agi,array $environment,string $name)use(&$
 $agi=new PanicAgiFixture();$result=$run($agi,$env,'confirmed');
 panicCheck(($result['state']??null)==='queued' && count($workers)===1,'Confirmed internal panic did not queue exactly one event.');
 $prompts=LivePagingConfig::promptFiles($settings);
-panicCheck(array_column($agi->calls,0)===['identity','answer','deadline','digits','play','hangup','worker']
+panicCheck(array_column($agi->calls,0)===['identity','answer','deadline','digits','deadline','play','hangup','worker']
+    && $agi->calls[2]===['deadline',45]
     && $agi->calls[3]===['digits',$prompts['panic_'.$rule['id']],1]
-    && $agi->calls[4]===['play',$prompts['panic_queued']],
-    'Collect one key during the purpose prompt, acknowledge the durable event and hang up before dispatch.');
+    && $agi->calls[4]===['deadline',6]
+    && $agi->calls[5]===['play',$prompts['panic_queued']],
+    'Limit only the queued receipt to six seconds, then disconnect before dispatch.');
 $journal=(new AutomationStore($root.'/confirmed/events'))->read();
 panicCheck(is_array($journal['events']??null)&&count($journal['events'])===1,'Confirmed panic journal shape changed.');
 $event=array_values($journal['events'])[0];
@@ -123,6 +129,11 @@ panicCheck($result['state']==='queued' && count($workers)===2
     && (new AutomationStore($root.'/start-failure/events'))->read()['events'][$result['event_id']]['state']==='queued'
     && !in_array(['play',$prompts['panic_failed']],$agi->calls,true),
     'Worker launch failure incorrectly reported a durable event as rejected.');
+$agi=new PanicAgiFixture(); $agi->failReceiptDeadline=true;
+$result=$run($agi,$env,'lost-receipt-deadline');
+panicCheck($result['state']==='queued' && count($workers)===3
+    && array_slice(array_column($agi->calls,0),-3)===['deadline','hangup','worker'],
+    'Loss of the receipt timer must skip playback, release the caller and dispatch once.');
 $agi=new PanicAgiFixture();
 $processed=[]; $during=null; $service=null;
 $agi->onReceipt=static function()use($root,$settings,&$processed,&$service,&$during) {

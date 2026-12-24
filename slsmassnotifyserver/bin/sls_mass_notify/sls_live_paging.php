@@ -407,6 +407,12 @@ class LivePagingAgi
         $this->command('SET VARIABLE AGISIGHUP "no"');
     }
     public function hangup(): void { $this->command('HANGUP'); }
+    public function finishPanicCall(): void
+    {
+        // AGI HANGUP alone can send a BYE with Q.850 cause 0. Set normal
+        // clearing explicitly, scoped to this shortcut's own channel.
+        $this->command('EXEC Hangup 16');
+    }
     public function hasReturnedToIvr(): bool { return $this->returnedToIvr; }
     public function returnToIvr(string $context): bool
     {

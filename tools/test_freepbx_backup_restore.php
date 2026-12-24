@@ -487,9 +487,17 @@ namespace {
 	$restoreAdapter->data['backupInfo'] = ['modules' => ['slsmassnotifyserver', 'core']];
 	$restoreAdapter->runRestore();
 	slsAssert(!$fakeSnapshotModule->repairs, 'Multi-module repair ran before other modules completed.');
+	slsAssert(($fakeSnapshotModule->restoreArguments[4] ?? null) === true, 'A restore without Manager must keep the local AMI account.');
+	foreach ([['modules'=>['slsmassnotifyserver'=>'1','manager'=>'17']],
+		['processorder'=>[['module'=>'slsmassnotifyserver'],['module'=>'manager']]]] as $batch) {
+		$restoreAdapter->data['backupInfo'] = $batch;
+		$restoreAdapter->runRestore();
+		slsAssert(($fakeSnapshotModule->restoreArguments[4] ?? null) === false, 'A restore including the Manager table must use the paired account.');
+	}
 	$restoreAdapter->data['backupInfo'] = ['module' => ['rawname' => 'slsmassnotifyserver'], 'moddata' => ['dependencies' => ['recordings']]];
 	$restoreAdapter->runRestore();
 	slsAssert($fakeSnapshotModule->repairs === ['tx-restore'], 'Single-module restore left integration repair pending.');
+	slsAssert(($fakeSnapshotModule->restoreArguments[4] ?? null) === true, 'Single-module restore did not retain local AMI.');
 
 	$fakeBackupJobs = new class {
 		public $data = [

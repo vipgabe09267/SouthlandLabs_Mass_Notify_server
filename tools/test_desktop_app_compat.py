@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Optional cross-repository compatibility checks in the private test namespace."""
+"""Desktop client contracts in the private test namespace."""
 import os
 from pathlib import Path
 import subprocess
@@ -13,6 +13,8 @@ def qualification_suites(root):
     # shipped either the consolidated suite or three separate contract suites.
     if prefix == "sll" or (root / "tests/test_sls_desktop_compatibility.py").is_file():
         modules.append("desktop_compatibility")
+        if prefix == "sll":
+            modules.extend(["paging", "desktop_audio"])
     else:
         modules.extend(["live_poll_cursor", "panic", "media_auth"])
     names = [f"test_{prefix}_{module}" for module in modules]

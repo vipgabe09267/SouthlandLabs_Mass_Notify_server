@@ -161,7 +161,29 @@ fail_maintenance() { log "$*"; exit "$3"; }
                 info = target.lstat()
                 self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
                                  (account.pw_uid, account.pw_gid, 0o640))
+            # Native single-module restore also rewrites *existing* files to 0664.
+            target.write_bytes(b'old progress must never be trusted')
+            target.chmod(0o664)
+            previous = target.stat()
+            self.assertEqual(publish().returncode, 0)
+            self.assertNotEqual(previous.st_ino, target.stat().st_ino)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o640)
+            self.assertEqual(json.loads(target.read_bytes())['state'], 'running')
             original = target.read_bytes()
+            for owner, group, mode in ((0,account.pw_gid,0o664),(account.pw_uid,0,0o664),
+                                       (account.pw_uid,account.pw_gid,0o666),(account.pw_uid,account.pw_gid,0o764)):
+                os.chown(target, owner, group)
+                target.chmod(mode)
+                self.assertNotEqual(publish().returncode, 0)
+                self.assertEqual(target.read_bytes(), original)
+            os.chown(target, account.pw_uid, account.pw_gid)
+            target.chmod(0o664)
+            link = root / 'linked-progress'
+            os.link(target, link)
+            self.assertNotEqual(publish().returncode, 0)
+            self.assertEqual(link.read_bytes(), original)
+            link.unlink()
+            target.chmod(0o640)
             self.assertNotEqual(publish(runtime/'other.json').returncode, 0)
             self.assertNotEqual(publish(kind='update').returncode, 0)
             runtime.chmod(0o555)  # Prove the progress writer cannot override the service UID's directory permissions.

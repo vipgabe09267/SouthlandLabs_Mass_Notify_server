@@ -5,7 +5,7 @@ namespace FreePBX\modules;
 final class SlsLocalWebProbe
 {
 	private const CURRENT_DESKTOP_INDEX_SHA256 = 'b04edf1c50f936015f2f720c5d3a180aa52fd94ed24b35e52f8767440d185e31';
-	private const CURRENT_CONTROL_INDEX_SHA256 = 'cbc49d0bdd4c2b7b809482b045271e4daeee1e9fd26490e9c7ba52ae8ed4c3cc';
+	private const CURRENT_CONTROL_INDEX_SHA256 = '5e274aa7f3bded3b97c5b839ae1bca91b48424e52d00fd3c302dffd4b213bb12';
 
 	public static function mediaAccess(array $settings, ?iterable $observations = null): array
 	{
@@ -123,7 +123,8 @@ final class SlsLocalWebProbe
 			$wrapper = "<?php\n// Southland Servers Mass Notifications Server by the Southland Servers Group\n"
 				. "require __DIR__ . '/sls-mass-notify/index.php';\n";
 			// Current API dispatcher and signed predecessor indexes needed for recovery.
-			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, '1df0408ce7b1ab557f3e497eb527e76478bbe2d0e8fca3f8a6fdf1c2ca7a9e8e',
+			$indexes = [self::CURRENT_CONTROL_INDEX_SHA256, 'cbc49d0bdd4c2b7b809482b045271e4daeee1e9fd26490e9c7ba52ae8ed4c3cc',
+				'1df0408ce7b1ab557f3e497eb527e76478bbe2d0e8fca3f8a6fdf1c2ca7a9e8e',
 				'4ef412395756d3a62f3104447963c9f75182770ed97e6d2ddaa88f51f6c4cd43',
 				'63af6e843a9064f8f441f0a5b72c60d1c7ffde863a7d53066532ffeb887c1e09', 'b732725aa85db432f332d2a54c20681d3d402826ffc58e4965b1c1aeb00757ff', 'a49dfb656228bedeea8c36529419c96394214b0d68a8cdab84a1d9f06b4eb512',
 				'96f18216454c27c22650b6f8d187ee9a0e97e9b133ea126eb3520d83918b7cde',
@@ -430,7 +431,7 @@ final class SlsLocalWebProbe
 	}
 
 	/** Apply Apache address specificity and first matching name before trusting a root. */
-	private static function selectedRoute(array $records, string $host, int $port, string $address, array $known): ?int
+	private static function selectedRoute(array $records, string $host, int $port, string $address, array $known, array &$reasons): ?int
 	{
 		$priority = -1; $candidates = [];
 		foreach ($records as $index=>$record) {
@@ -469,7 +470,10 @@ final class SlsLocalWebProbe
 			// An earlier unnamed vhost may inherit this exact hostname, even
 			// when a later vhost declares it explicitly. Its aliases alone do
 			// not establish a primary name or let us skip native precedence.
-			if (count($candidates) > 1 && !isset($records[$index]['primary_name'])) { return null; }
+			if (count($candidates) > 1 && !isset($records[$index]['primary_name'])) {
+				$reasons['ambiguous_vhost_name'] = true;
+				return null;
+			}
 			if (!empty($records[$index]['names_inferred'])) { continue; }
 			foreach ($records[$index]['names'] as $name) { if (fnmatch($name, $host)) { return $index; } }
 			if (!empty($records[$index]['main']) && !$records[$index]['names'] && $host === '127.0.0.1') { return $index; }
@@ -796,7 +800,7 @@ final class SlsLocalWebProbe
 				$port=$binding['port']; $addresses=$binding['addresses'];
 				if ($listeners) { $allowed=[]; foreach ($listeners as $listener) { if ($listener['port']===$port) { $allowed=array_merge($allowed,$listener['addresses']); } } $addresses=array_values(array_intersect($addresses,$allowed)); }
 				foreach ($addresses as $address) {
-					if (self::selectedRoute($records, $chosen, $port, $address, $known) !== $index) { continue; }
+					if (self::selectedRoute($records, $chosen, $port, $address, $known, $reasons) !== $index) { continue; }
 					$ports[$port]=true; if (count($ports)>16) { throw new \RuntimeException('More than sixteen actual PBX listeners require explicit route qualification.'); }
 					$scheme=$item['ssl']?'https':'http'; $connectHost=$address==='::1'?'[::1]':$address;
 					$key=$scheme.'://'.$chosen.':'.$port.'@'.$connectHost;

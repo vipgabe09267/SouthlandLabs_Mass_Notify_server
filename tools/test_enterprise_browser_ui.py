@@ -237,6 +237,14 @@ $service=new \SLS\MassNotify\IncidentService(new \SLS\MassNotify\IncidentStore(_
  fn($d,$m,$t,$c)=>['success'=>true,'job_id'=>'job_'.md5(json_encode($c))],fn($j)=>['success'=>true,'job_id'=>$j,'receipts'=>[['channel'=>'desktop','target'=>'Fixture desktop','state'=>'received','detail'=>'Received by desktop app']]],null,
  fn($t,$d,$f,$l,$test)=>\SLS\MassNotify\IncidentLanguages::plan($t,$d,$preferences,$f,$l,$test,fn($targets)=>$targets));
 $incident=$service->start(['template_id'=>$template['id'],'request_id'=>str_repeat('d',32),'fields'=>[],'is_test'=>false],['identity'=>'Browser fixture','source'=>'test']);$incident=$service->get($incident['id']);
+if (isset($_GET['busy_phone'])) {
+ $first=array_key_first($incident['operations']);
+ $result=&$incident['operations'][$first]['language_jobs'][0]['delivery_result'];
+ $result['receipts'][]=['channel'=>'audio','target'=>'1000','state'=>'queued','detail'=>'Submitted to Asterisk'];
+ $result['phone_outcomes']=['available'=>true,'truncated'=>false,'targets'=>[
+    ['recipient_id'=>'1000','attempt'=>1,'contact_index'=>1,'dial_status'=>'BUSY','ended'=>true,'answered'=>false,'joined'=>false,'uncertain'=>false]]];
+ unset($result);
+}
 ?><!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}body{margin:0;font:14px Arial}.container-fluid{padding:0 15px}.btn{display:inline-block;padding:6px 12px}</style></head><body><?php
 if (isset($_GET['templates'])) {
  $incident=null;
@@ -1456,6 +1464,25 @@ if($path==='/mass-notify/'){require __DIR__.'/mass-notify/index.php';return;}htt
                              ('tones_tts','Fixture_Tone',''))
         finally:
             page.close()
+
+    def test_incident_distinguishes_busy_return_page_from_submission(self):
+        page = self.page
+        try:
+            for width in (MOBILE_WIDTH, 1440):
+                page.set_viewport_size({'width':width,'height':900})
+                page.goto(self.browser_url+'/config.php?display=slsmassnotifyserver_incidents&busy_phone=1')
+                busy = page.get_by_text('Busy · no answer', exact=True)
+                self.assertEqual(busy.count(), 1)
+                page.locator('details').filter(has=busy).locator('summary').first.click()
+                expect(busy).to_be_visible()
+                row = page.locator('tr').filter(has=busy).last
+                expect(row).to_contain_text('1000')
+                expect(row).to_contain_text('queued')
+                row.get_by_text('Original receipt', exact=True).click()
+                self.assertIn('Submitted to Asterisk', row.inner_text())
+                self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= window.innerWidth + 1'))
+        finally:
+            page.set_viewport_size({'width':1440,'height':1000})
 
     def test_recipient_language_preferences_review_and_receipt_ui(self):
         page=self.page;page.goto(self.browser_url+'/config.php?display=slsmassnotifyserver_incidents')

@@ -43,6 +43,11 @@ trait SlsSupportDiagnostics
             $checks[] = $runtimeCheck;
         }
         $storage = SlsDeploymentReadiness::snapshot(self::PLUGIN_DATA_DIR . '/storage-summary.json');
+        $status = SlsDeploymentReadiness::snapshot(self::PLUGIN_DATA_DIR . '/status.json', 2097152);
+        $backup = SlsDeploymentReadiness::nativeBackup($status, $now);
+        if ($backup !== null) { $checks[] = $backup; }
+        $restore = SlsDeploymentReadiness::nativeRestore($status);
+        if ($restore !== null) { $checks[] = $restore; }
         $checks[] = SlsDeploymentReadiness::heartbeat('maintenance', _('Maintenance heartbeat'), $storage, 300, $now);
         $checks = array_merge($checks, SlsDeploymentReadiness::audit($storage, ($settings['control_api']['audit_syslog'] ?? '0') === '1'));
         $checks[] = SlsDeploymentReadiness::heartbeat('worker_probe', _('Announcement worker heartbeat'),

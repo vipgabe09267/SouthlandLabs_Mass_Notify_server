@@ -491,10 +491,16 @@ try:
                 raise SystemExit('Asterisk runtime identity unavailable for progress publication')
     try: existing = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError: existing = None
+    # FreePBX Backup can reset an existing display file to 0664. Discard
+    # that inode without reading or modifying it, only as the service user.
+    replace_progress = (live_progress and service_directory and shared_service_group
+                        and existing is not None and stat.S_IMODE(existing.st_mode) == 0o664
+                        and (existing.st_uid, existing.st_gid) == (account.pw_uid, account.pw_gid)
+                        and (os.geteuid(), os.getegid()) == (account.pw_uid, account.pw_gid))
     if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1
                                  or existing.st_uid not in (0, account.pw_uid)
                                  or existing.st_gid not in (0, account.pw_gid)
-                                 or existing.st_mode & 0o022):
+                                 or (existing.st_mode & 0o022 and not replace_progress)):
         raise SystemExit('Unsafe maintenance status destination')
     temporary = '.sls-status-' + os.urandom(12).hex()
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
@@ -515,7 +521,9 @@ try:
     temporary = None
     os.fsync(parent)
     published = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-    if (published.st_dev, published.st_ino) != temporary_identity or published.st_nlink != 1:
+    if ((published.st_dev, published.st_ino) != temporary_identity or published.st_nlink != 1
+            or stat.S_IMODE(published.st_mode) != 0o640
+            or (published.st_uid, published.st_gid) != (account.pw_uid, account.pw_gid)):
         raise SystemExit('Maintenance status publication could not be confirmed')
 finally:
     if temporary is not None:

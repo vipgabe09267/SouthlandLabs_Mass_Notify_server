@@ -667,7 +667,7 @@ def _mark_weather_fault_email_sent(path: Path, fault: dict, sent_at: str) -> Non
 
 def process_faults(config: dict, faults: dict[str, dict], state_path: Path, *, sender=send_branded_email, on_sent=None,
                    now: int | None = None, preserve_status_faults: bool = False,
-                   journal_lock: int | None = None) -> dict:
+                   preserve_maintenance_fault: bool = False, journal_lock: int | None = None) -> dict:
     current = int(time.time() if now is None else now)
     if len(faults) > MAX_ACTIVE_FAULTS:
         raise RuntimeError("system fault inventory exceeds the protected limit")
@@ -725,6 +725,8 @@ def process_faults(config: dict, faults: dict[str, dict], state_path: Path, *, s
     raw_attempts = state.get("attempts") if isinstance(state.get("attempts"), dict) else {}
     raw_history = state.get("history") if isinstance(state.get("history"), dict) else {}
     def unobserved_status_channel(channel):
+        if channel == "maintenance":
+            return preserve_maintenance_fault
         return preserve_status_faults and (channel in {"weather", "module", "scheduled_worker"}
                                            or str(channel).startswith("lightning_"))
     active = {
@@ -905,11 +907,18 @@ def main() -> int:
     status = _read_json(STATUS_FILE, tolerate_corrupt=True)
     if status is None:
         print("Weather status is temporarily unavailable; its fault state is preserved while independent worker and storage checks continue.", file=sys.stderr)
+    # A native restore may change the permissions on the display-only
+    # progress file before the worker replaces it. Never trust those bytes.
+    try:
+        maintenance = _read_json(MAINTENANCE_PROGRESS_FILE)
+    except (OSError, RuntimeError):
+        maintenance = None
+        print("Maintenance progress could not be verified. Its previous fault state is preserved.", file=sys.stderr)
     faults = collect_faults(
         status or {},
         _read_json(INSTALL_FAILURE_FILE),
         _read_json(UPDATE_PROGRESS_FILE),
-        _read_json(MAINTENANCE_PROGRESS_FILE),
+        maintenance or {},
         config=config,
     )
     worker, worker_error = _read_health_snapshot(WORKER_HEALTH_FILE)
@@ -925,7 +934,8 @@ def main() -> int:
             _mark_weather_fault_email_sent(STATUS_FILE, fault, sent_at)
 
         process_faults(config, faults, STATE_FILE, on_sent=record_sent,
-                       preserve_status_faults=status is None, journal_lock=descriptor)
+                       preserve_status_faults=status is None, preserve_maintenance_fault=maintenance is None,
+                       journal_lock=descriptor)
     finally:
         os.close(descriptor)
     return 0

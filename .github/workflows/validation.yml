@@ -90,8 +90,49 @@ jobs:
               output.write('SLS_UI_JQUERY='+str(jquery)+'\n')
               output.write('SLS_UI_BOOTSTRAP_CSS='+str(bootstrap)+'\n')
           PY
+      - name: Prepare the reviewed 1.0.17-beta desktop client
+        env:
+          DESKTOP_REVISION: 8dc6566dd43e72146170ebf24422fcfaf11ede05
+          UV_PYTHON_INSTALL_DIR: /opt/sls-desktop-runtime
+          UV_SYSTEM_CERTS: "1"
+        run: |
+          set -eu
+          client=/opt/sls-desktop-client
+          git init -q "$client"
+          git -C "$client" fetch --depth=1 https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app.git "$DESKTOP_REVISION"
+          git -C "$client" checkout -q --detach "$DESKTOP_REVISION"
+          test "$(git -C "$client" rev-parse HEAD)" = "$DESKTOP_REVISION"
+          tools=/opt/sls-desktop-tools
+          python3 -m pip install --target "$tools" --no-deps --require-hashes --only-binary=:all: -r tools/desktop-qualification-requirements.txt
+          "$tools/bin/uv" python install --no-bin 3.14.9
+          runtime="$UV_PYTHON_INSTALL_DIR/cpython-3.14.9-linux-x86_64-gnu/bin/python3.14"
+          test -x "$runtime"
+          {
+            echo "SLS_DESKTOP_APP_REQUIRED=1"
+            echo "SLS_DESKTOP_APP_SOURCE=$client"
+            echo "SLS_DESKTOP_PYTHON=$runtime"
+            echo "SLS_DESKTOP_PYTHON_PATH=$tools"
+          } >> "$GITHUB_ENV"
+          printf 'Desktop contract source `%s`\n' "$DESKTOP_REVISION" >> "$GITHUB_STEP_SUMMARY"
       - name: Exercise isolated behavior and failure recovery
-        run: bash tools/run_isolated_tests.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          report=$(mktemp)
+          trap 'rm -f -- "$report"' EXIT
+          rc=0
+          bash tools/run_isolated_tests.sh | tee "$report" || rc=$?
+          {
+            echo '### Isolated suite coverage'
+            awk '/^RESULT (PASS|PARTIAL|FAIL|TIMEOUT) tools\/test_[A-Za-z0-9_]+\.[a-z]+ pass=[0-9]+ seconds=[0-9.]+$/ {
+              count[$2]++
+              if ($2!="PASS") print "- " $2 " " $3
+            } END {
+              printf "\nPassed %d, partial %d, failed %d, timed out %d.\n", count["PASS"], count["PARTIAL"], count["FAIL"], count["TIMEOUT"]
+            }' "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -Eq '^RESULT PASS tools/test_desktop_app_compat\.py pass=1 seconds=' "$report"
+          exit "$rc"
       - name: Validate dependency inventory
         run: python3 tools/build_sbom.py --output /tmp/sls-sbom.cdx.json
       - name: Check inventoried dependencies against OSV

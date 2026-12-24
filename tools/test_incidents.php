@@ -325,6 +325,36 @@ $html = load_view(dirname(__DIR__) . '/slsmassnotifyserver/views/incidents.php',
     'choices' => ['extensions' => [['id' => '1000', 'name' => 'Fixture phone']], 'desktop_clients' => [['id' => 'fixture.desktop', 'name' => 'Fixture desktop']]],
     'tones' => [], 'listing' => ['success' => true, 'incidents' => []], 'csrf_token' => 'fixture', 'hero_image' => 'fixture.png']);
 incident_check(strpos($html, '<script>bad()</script>') === false && strpos($html, '&lt;script&gt;') !== false, 'Template name injected HTML.');
+// The trigger history link opens this view. Keep job submission separate
+// from what happened on each registered phone, including language batches.
+$renderPhoneResult = static function (array $contacts, bool $localized=false, bool $truncated=false) use ($plannedRecord): string {
+    $report=$plannedRecord;
+    $operation=reset($report['operations']);
+    $delivery=['receipts'=>[
+        ['channel'=>'audio','target'=>'1000','state'=>'queued','detail'=>'Submitted to Asterisk'],
+        ['channel'=>'sip_notify','target'=>'1000','state'=>'submitted','detail'=>'Visual submitted'],
+    ], 'phone_outcomes'=>['available'=>true,'truncated'=>$truncated,'targets'=>$contacts]];
+    $operation['delivery']=$delivery;
+    $operation['language_jobs']=$localized ? [['locale'=>'es-mx','state'=>'queued','delivery'=>['extensions'=>['1000']],
+        'job_id'=>$operation['job_id'],'delivery_result'=>$delivery]] : [];
+    $report['operations']=[$operation];
+    return load_view(dirname(__DIR__).'/slsmassnotifyserver/views/incidents.php', ['incident'=>$report,'hero_image'=>'fixture.png']);
+};
+$busyPhone=['recipient_id'=>'1000','attempt'=>1,'contact_index'=>1,'dial_status'=>'BUSY','answered'=>false,
+    'joined'=>false,'ended'=>true,'uncertain'=>false];
+$answeredPhone=array_replace($busyPhone,['contact_index'=>2,'dial_status'=>'ANSWER','answered'=>true]);
+foreach ([false,true] as $localized) {
+    $phoneHtml=$renderPhoneResult([$busyPhone,$answeredPhone],$localized);
+    incident_check(substr_count($phoneHtml,'Busy · no answer')===1 && substr_count($phoneHtml,'Answered · playback unverified')===1
+        && str_contains($phoneHtml,'Submitted to Asterisk') && str_contains($phoneHtml,'Visual submitted'),
+        'Incident delivery hid the busy phone behind a queued receipt, merged handsets, or attributed phone evidence to SIP NOTIFY.');
+}
+foreach ([['uncertain'=>true],['ended'=>false],['answered'=>true],['joined'=>true],['recipient_id'=>'1001']] as $change) {
+    incident_check(!str_contains($renderPhoneResult([array_replace($busyPhone,$change)]),'Busy · no answer'),
+        'Inconclusive, contradictory or unrelated evidence became a definite busy outcome.');
+}
+incident_check(!str_contains($renderPhoneResult([$busyPhone],false,true),'Busy · no answer'),
+    'Truncated evidence was treated as a definite phone result.');
 $resourceHtml=load_view(dirname(__DIR__).'/slsmassnotifyserver/views/incident_resources.php',[
  'incident'=>['template'=>['resources'=>[array_replace($template['resources'][0],['label'=>'<img src=x onerror=bad()>'])]]],
  'e'=>static fn($value)=>htmlspecialchars((string)$value,ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8')]);

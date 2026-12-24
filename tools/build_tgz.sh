@@ -28,6 +28,7 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Registered suites get separate fixture namespaces even during archive builds.
 # Non-test interpreter calls retain their ordinary behavior.
+export SLS_DESKTOP_APP_REQUIRED=1
 sls_build_fixture() {
   local interpreter="$1"; shift
   if [[ "$#" -eq 1 && "$1" == "$ROOT_DIR"/tools/test_* ]]; then

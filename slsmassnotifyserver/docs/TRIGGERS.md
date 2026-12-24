@@ -49,11 +49,17 @@ After the PBX answers, press **1** during or after the prompt to activate the
 configured recipients and actions. To check the route without sending, hang
 up before pressing 1. A different key or no response cancels the request.
 
-Once queued, the alert stays queued even if the caller hangs up during the
-acknowledgment. The PBX releases the caller and gives the phone a second
-to return to idle before dispatch. If the caller is also a recipient, its
-ability to auto-answer a return page still depends on the handset. Check
-Trigger history and the phone outcome before trying again.
+Once you hear that the alert is queued, you can hang up. Ending the call
+during that acknowledgment keeps the accepted alert in the queue. The PBX
+limits this final prompt to six seconds and requests normal call clearing.
+The worker waits one second before dispatch to let the phone return to idle.
+
+If the same phone should receive the page, open **Triggers and Actions**,
+choose **Open incident delivery details** and expand the announcement.
+**Queued** records submission to Asterisk. **Busy · no answer** means that
+contact did not take the page. Other phones and channels may have received
+the alert. Check their results before you consider a new activation.
+**Answered** does not establish that anyone heard the full message.
 
 The first spoken incident uses the saved title and message. A drill starts
 with its test warning. Updates and all-clears speak the new message.

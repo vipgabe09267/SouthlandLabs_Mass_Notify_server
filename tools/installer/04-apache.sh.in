@@ -42,7 +42,7 @@ try:
                     raise ValueError('unrecognized probe')
                 source = archive.extractfile(member).read(65537)
                 if (len(source) != member.size or not source.startswith(b'<?php\n')
-                        or hashlib.sha256(source).hexdigest() != '8201029ad671a7aac0da8dea1656f8f202ab53998453e7808a68bb51bbc9fcb0'):
+                        or hashlib.sha256(source).hexdigest() != 'b7a6305a07bd13976054a0caf523e4f5f2cb52f9a6afc16acdfe6fd7137c2a4c'):
                     raise ValueError('unrecognized probe')
                 # php -r consumes source without its opening tag. Only the
                 # publisher-pinned public helper leaves the private carrier.
@@ -170,8 +170,13 @@ try {
           detail=" path=$route_path"
           if [ -z "$observed_ports" ]; then detail+=" candidate_ports=none"
           elif [[ "$observed_ports" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4}){0,31}$ ]]; then detail+=" candidate_ports=$observed_ports"; fi
-          local reason_pattern='(document_root|directory_override|directory_access|routing_directive|reverse_mapping|request_header)'
-          if [[ "$codes" =~ ^$reason_pattern(,$reason_pattern){0,5}$ ]]; then detail+=" rejected=$codes"; fi ;;
+          local reason_pattern='(document_root|directory_override|directory_access|routing_directive|reverse_mapping|request_header|ambiguous_vhost_name)'
+          if [[ "$codes" =~ ^$reason_pattern(,$reason_pattern){0,6}$ ]]; then
+            detail+=" rejected=$codes"
+            if [[ ",$codes," == *,ambiguous_vhost_name,* ]]; then
+              detail+=" Check ServerName on earlier virtual hosts sharing the listener, including the default HTTPS site."
+            fi
+          fi ;;
       esac
       log "Apache route preflight failed ($category)$detail. Review the active admin virtual host, API and generated-media paths."
     done <<< "$result"

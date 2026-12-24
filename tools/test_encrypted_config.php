@@ -13,6 +13,7 @@ namespace {
         throw new RuntimeException($message);
     }
     $settings = ['enabled' => '1', 'setup' => ['complete' => '1'],
+        'ami' => ['username'=>'other','password'=>str_repeat('x', 32),'host'=>'127.0.0.1','port'=>5038],
         'control_api' => ['api_key' => 'fixture-private-credential'],
         'mail_from_domain' => 'fixture.invalid', 'system_notification_emails' => '',
 	    'xweather' => ['enabled' => '1'],
@@ -57,7 +58,7 @@ namespace {
     $class = new ReflectionClass(FreePBX\modules\Slsmassnotifyserver::class);
     $lines = file($class->getFileName()); $methods = '';
     foreach (['generateApiKey', 'disableControlApiAfterRecovery', 'normalizeDeploymentProfile',
-        'assertDeploymentProfileUnchanged', 'exportConfig', 'encodeConfigExport',
+        'assertDeploymentProfileUnchanged', 'localAmiForRecovery', 'exportConfig', 'encodeConfigExport',
         'exportEncryptedConfig', 'importConfigUpload'] as $name) {
         $method = $class->getMethod($name);
         $methods .= implode('', array_slice($lines, $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
@@ -91,8 +92,12 @@ namespace {
         $result = $module->importConfigUpload($upload, 'incorrect fixture words');
         check(!$result['success'] && $module->staged === null, 'Failed authentication staged settings.');
         check(strpos(json_encode($module->progress), $password) === false, 'Passphrase retained in progress state.');
+        $target = ['username'=>'target','password'=>str_repeat('q',32),'host'=>'::1','port'=>5041];
+        $module->plain = json_encode(['settings'=>array_replace($settings,['ami'=>$target])]);
         $result = $module->importConfigUpload($upload, $password);
+        check(($module->staged['ami'] ?? null) === $target, 'Import replaced local AMI credentials.');
 	        $expected = $settings;
+        $expected['ami'] = $target;
 	        $expected['enabled'] = '0';
 	        $expected['xweather']['enabled'] = '0';
 	        $expected['announcement_sms']['enabled'] = false;
@@ -113,6 +118,9 @@ namespace {
             'A repeated import reused the prior recovery credential.');
         $expected['control_api']['api_key'] = $module->staged['control_api']['api_key'];
         check($module->staged === $expected, 'Legacy import changed settings beyond the required replay-safe controls.');
+        $module->plain = json_encode(['settings'=>array_replace($settings,['ami'=>array_replace($target,['host'=>'remote.invalid'])])]);
+        check(!$module->importConfigUpload($upload)['success'] && $module->staged === $expected, 'Invalid local AMI endpoint was imported.');
+        $module->plain = json_encode(['settings'=>array_replace($settings,['ami'=>$target])]);
         $module->staged = null; $upload['tmp_name'] = '/not-an-upload';
         check(!$module->importConfigUpload($upload)['success'] && $module->staged === null, 'Non-upload file was accepted.');
     } finally { unlink($file); }

@@ -1,6 +1,12 @@
 # Installer diagnostics, recovery and qualification
 
-This guide covers the signed 0.2.5-beta installer for FreePBX 17.
+The published installer is 0.2.5-beta. The unpublished 0.2.6-beta candidate adds diagnostic detail to Doctor.
+
+If the installer reports `ambiguous_vhost_name`, inspect `apache2ctl -S` and the enabled sites on that listener. An earlier virtual host without an explicit `ServerName` can take precedence over the named PBX site. Review the default HTTPS site too. Confirm each site's intended name and aliases with the web administrator before making changes. The installer leaves these files alone.
+
+An `installed_module` failure means the saved publisher manifest passed, but the installed SLL tree could not be verified. Preserve local maintenance records and compare the exact original inventory before attempting repair. A matching version number is insufficient. Keep dependency updates under independent review.
+
+If Doctor reports `runtime_bytecode_unreadable`, keep the protected runtime cache for authenticated installer review. Use `python3 -B` for maintenance scripts that import runtime modules. Avoid changing cache permissions or deleting recovery evidence.
 
 ## Administration modes in 0.2.5-beta
 

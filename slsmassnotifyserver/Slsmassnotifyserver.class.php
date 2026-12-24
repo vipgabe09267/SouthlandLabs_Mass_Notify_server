@@ -102,7 +102,7 @@ class Slsmassnotifyserver implements \BMO
 	use SlsEnterpriseCluster;
 	use SlsEnterpriseLabs;
 	use SlsEnterpriseIntegrations;
-	const MODULE_VERSION = '0.2.5-beta';
+	const MODULE_VERSION = '0.2.6-beta';
 	const INCIDENT_JOB_CONTRACT = 1;
 	const EVENTS_LOG = '/var/log/sls_mass_notify_events.jsonl';
 	const LEGACY_EVENTS_LOG = '/var/log/nws_weather_alert_events.jsonl';
@@ -402,6 +402,7 @@ class Slsmassnotifyserver implements \BMO
 				if ($this->configurationPathMetadata(self::PENDING_SETTINGS_JSON) !== null) {
 					$this->loadSettingsFile(self::PENDING_SETTINGS_JSON);
 				}
+				$settings['ami'] = $this->localAmiForRecovery($this->loadSettingsFile(self::SETTINGS_JSON));
 				$this->writeSettingsFileUnlocked(self::SETTINGS_JSON, $settings, true);
 				$this->removePendingSettingsFileUnlocked(
 					_('The restored configuration was written, but stale staged settings could not be removed safely.')
@@ -605,12 +606,12 @@ class Slsmassnotifyserver implements \BMO
 	}
 
 	/** Restore a fully validated native FreePBX module snapshot. */
-	public function restoreFreePbxBackupSnapshot(array $manifest, array $files, $backupTmpDir, $transactionId)
+	public function restoreFreePbxBackupSnapshot(array $manifest, array $files, $backupTmpDir, $transactionId, bool $keepLocalAmi = true)
 	{
 		$previous = $this->nativeRestoreStagingDir;
 		$this->nativeRestoreStagingDir = $this->nativeRestoreStagingDirectory();
 		try {
-			return $this->restoreValidatedFreePbxBackup($manifest, $files, $backupTmpDir, $transactionId);
+			return $this->restoreValidatedFreePbxBackup($manifest, $files, $backupTmpDir, $transactionId, $keepLocalAmi);
 		} finally {
 			$this->nativeRestoreStagingDir = $previous;
 		}
@@ -666,7 +667,7 @@ class Slsmassnotifyserver implements \BMO
 		return $staging;
 	}
 
-	private function restoreValidatedFreePbxBackup(array $manifest, array $files, $backupTmpDir, $transactionId)
+	private function restoreValidatedFreePbxBackup(array $manifest, array $files, $backupTmpDir, $transactionId, bool $keepLocalAmi)
 	{
 		if (is_link(self::PLUGIN_DATA_DIR) || is_link(self::TONES_DIR)) {
 			throw new \RuntimeException(_('The protected restore directories must not be symbolic links.'));
@@ -690,7 +691,8 @@ class Slsmassnotifyserver implements \BMO
 			$prepared['warnings'],
 			$payload['sms'] ?? null,
 			$payload['operational'] ?? null,
-			$validatedManifest['admin_workspace'] ?? null
+			$validatedManifest['admin_workspace'] ?? null,
+			$keepLocalAmi
 		);
 		$this->updateStatusData([
 			'last_native_restore_at' => gmdate('c'),
@@ -716,19 +718,30 @@ class Slsmassnotifyserver implements \BMO
 		if ((int)($marker['version'] ?? 1) >= 2 && !hash_equals('committed', (string)($marker['commit_state'] ?? ''))) {
 			throw new \RuntimeException(_('The protected restore was interrupted before all files were committed. Preserve recovery evidence and retry the restore before integration repair.'));
 		}
-		$result = $this->repairInstallation();
-		if (empty($result['success'])) {
+		// This hook can run in a separate FreePBX process with a retained primary
+		// group. Revalidate private staging before publishing the worker request.
+		$previous = $this->nativeRestoreStagingDir;
+		try {
+			$this->nativeRestoreStagingDir = $this->nativeRestoreStagingDirectory();
+			// The worker may finish as soon as the request appears. Only the
+			// verifier may replace this pending state with success.
+			$this->updateStatusData([
+				'last_native_restore_status' => 'warning',
+				'last_native_restore_message' => _('Protected data was restored. Authenticated integration repair is pending.'),
+			]);
+			$result = $this->repairInstallation();
+			if (empty($result['success'])) {
+				throw new \RuntimeException(_('Installation repair could not be queued.'));
+			}
+		} catch (\Throwable $error) {
 			$this->updateStatusData([
 				'last_native_restore_status' => 'fault',
 				'last_native_restore_message' => _('Protected data was restored, but FreePBX integration repair failed.'),
 			]);
-			throw new \RuntimeException(_('Mass Notifications restore integration repair failed.'));
+			throw new \RuntimeException(_('Mass Notifications restore integration repair failed.'), 0, $error);
+		} finally {
+			$this->nativeRestoreStagingDir = $previous;
 		}
-
-		$this->updateStatusData([
-			'last_native_restore_status' => 'warning',
-			'last_native_restore_message' => _('Protected data was restored; authenticated integration repair was queued.'),
-		]);
 		return true;
 	}
 
@@ -2388,7 +2401,8 @@ class Slsmassnotifyserver implements \BMO
 		$settings = is_array($decoded['settings'] ?? null) ? $decoded['settings'] : $decoded;
 		$settings = $this->migrateConfigCompatibility($settings);
 		try {
-			$this->assertDeploymentProfileUnchanged($settings, $this->getActiveSettings());
+			$active = $this->getActiveSettings();
+			$this->assertDeploymentProfileUnchanged($settings, $active);
 		} catch (\DomainException $error) {
 			$this->writeMaintenanceProgress('config', 'failed', _('The uploaded configuration uses a different deployment profile.'));
 			return ['success' => false, 'message' => $error->getMessage(), 'errors' => []];
@@ -2420,6 +2434,7 @@ class Slsmassnotifyserver implements \BMO
 				$settings['_legacy_live_email_recipients'] = $legacyMailRecipients;
 			}
 			$replacement = $this->normalizeSettings(array_replace($this->getDefaultSettings(), $settings));
+			$replacement['ami'] = $this->localAmiForRecovery($active);
 			$this->disableEnterpriseAfterRecovery($replacement);
 			$this->disableControlApiAfterRecovery($replacement);
 			foreach ($replacement['operator_access']['accounts'] ?? [] as $index => $account) { $replacement['operator_access']['accounts'][$index]['enabled'] = false; }
@@ -15837,13 +15852,26 @@ PY;
 		}
 	}
 
-	private function commitNativeRestorePayload($configRaw, $scheduleRaw, $schedulePresent, array $tones, $transactionId, array $warnings, ?array $sms = null, ?array $operational = null, ?array $workspace = null)
+	/** An SLL-only import cannot replace an AMI account owned by the receiving PBX. */
+	private function localAmiForRecovery(array $active): array
+	{
+		$ami = $active['ami'] ?? null;
+		if (!is_array($ami) || !is_string($ami['username'] ?? null) || !preg_match('/^[a-zA-Z0-9_.-]{1,64}$/D', $ami['username'])
+			|| !is_string($ami['password'] ?? null) || !preg_match('/^[\x21-\x7E]{1,128}$/D', $ami['password'])
+			|| !in_array($ami['host'] ?? null, ['127.0.0.1', '::1', 'localhost'], true)
+			|| !is_int($ami['port'] ?? null) || $ami['port'] < 1 || $ami['port'] > 65535) {
+			throw new \RuntimeException(_('Verify the local SLL AMI account and loopback connection before importing settings.'));
+		}
+		return $ami;
+	}
+
+	private function commitNativeRestorePayload($configRaw, $scheduleRaw, $schedulePresent, array $tones, $transactionId, array $warnings, ?array $sms = null, ?array $operational = null, ?array $workspace = null, bool $keepLocalAmi = false)
 	{
 		$this->ensurePluginDataDir();
 		if (is_link(self::PLUGIN_DATA_DIR) || is_link(self::TONES_DIR)) {
 			throw new \RuntimeException(_('The protected restore directories must not be symbolic links.'));
 		}
-		$this->validateNativeBackupConfig((string)$configRaw);
+		$restoredSettings = $this->validateNativeBackupConfig((string)$configRaw);
 		if ($schedulePresent) {
 			$this->validateNativeScheduleLedger((string)$scheduleRaw);
 		}
@@ -15875,9 +15903,6 @@ PY;
 		$preserveRecovery = false;
 		try {
 			$stageConfig = $stageRoot . '/mass-notifications.config';
-			$encodedConfig = SlsConfigCrypto::encode($this->validateNativeBackupConfig((string)$configRaw));
-			$this->writeNativeSnapshotFile($stageConfig, $encodedConfig, 0600);
-			unset($encodedConfig);
 			$stageSms = null;
 			if ($sms !== null) {
 				$stageSms = $stageRoot . '/sms-ledger.jsonl';
@@ -15940,11 +15965,13 @@ PY;
 				self::ANNOUNCEMENT_LOCK_FILE,
 				_('An active announcement did not complete in time for restore.')
 			);
-			$restoredSettings = json_decode((string)$configRaw, true);
-			if (!is_array($restoredSettings)) { throw new \RuntimeException(_('Restored configuration is not a JSON object.')); }
 			$activeSettings = $this->loadSettingsFile(self::SETTINGS_JSON);
 			$this->assertDeploymentProfileUnchanged($restoredSettings, $activeSettings);
 			$this->assertDesktopCapacityChange($restoredSettings, $activeSettings);
+			if ($keepLocalAmi && is_file(self::SETTINGS_JSON)) {
+				$restoredSettings['ami'] = $this->localAmiForRecovery($activeSettings);
+			}
+			$this->writeNativeSnapshotFile($stageConfig, SlsConfigCrypto::encode($restoredSettings), 0600);
 			$bundledTones = array_fill_keys([
 				self::DEFAULT_ANNOUNCEMENT_OPENING_TONE,
 				self::DEFAULT_ANNOUNCEMENT_CLOSING_TONE,
