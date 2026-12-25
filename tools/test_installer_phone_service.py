@@ -103,17 +103,21 @@ esac
                 completed = subprocess.run(['bash', '-c', 'source "$1"; validate_phone_collector_probe_file "$2" "$3"', '_', str(self.source), kind, str(path)], env=self.env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(completed.returncode == 0, expected, completed.stderr)
 
-    def startup_probe(self, active_after=1, disabled=False, healthy=True):
+    def startup_probe(self, active_after=1, disabled=False, healthy=True, ami_report=None, ami_status=0):
         health={'ok':healthy,'connected':healthy,'heartbeat_age_seconds':1,'active_batches':0,'reserved_contacts':0}
+        if ami_report is None:
+            ami_report = json.dumps({'ok': True, 'ping': True, 'show_dialplan': True})
         probe=self.root/'startup-probe'
         # The actual privilege boundary deliberately clears caller variables.
         # Keep the inert child's private inputs in its protected fixture source.
         probe.write_text('#!/bin/bash\nfixture_root='+shlex.quote(str(self.root))+
+            '\nfixture_ami='+shlex.quote(ami_report)+'\nfixture_status='+str(ami_status)+
             '\nfixture_health='+shlex.quote(json.dumps(health))+r'''
 [[ -z "${SLS_PHONE_TEST_ROOT+x}" && -z "${FIXTURE_HEALTH+x}" ]] || exit 95
 printf '%s\n' "${@: -1}" >>"$fixture_root/probe-calls"
 if [ "${@: -1}" = --probe-ami ]; then
- printf '%s\n' '{"ok":true,"ping":true,"show_dialplan":true}'
+ printf '%s\n' "$fixture_ami"
+ exit "$fixture_status"
 else
  printf '%s\n' "$fixture_health"
 fi
@@ -141,6 +145,31 @@ verify_phone_collector
         return subprocess.run(['bash','-c',harness,'_',str(source)],env={**self.env,
             'FIXTURE_DISABLED':'1' if disabled else '0','FIXTURE_ACTIVE_AFTER':str(active_after),
             'FIXTURE_HEALTH':'caller-value-must-be-cleared'},capture_output=True,text=True,timeout=10)
+
+    def test_ami_failures_are_distinct_bounded_and_never_echo_probe_details(self):
+        success = '{"ok":true,"ping":true,"show_dialplan":true}'
+        secret = 'private-fixture-do-not-log'
+        denied = json.dumps({'ok': False, 'failure_code': 'phone_ami_action_rejected', 'detail': secret})
+        for code, body, reason in (
+            (124, success, 'phone_probe_timeout'),
+            (137, '', 'phone_probe_interrupted'),
+            (1, denied, 'phone_ami_action_rejected'),
+            (1, success, 'phone_probe_failed'),
+            (1, denied.replace('phone_ami_action_rejected', secret), 'phone_probe_failed'),
+            (0, success.replace('"ok":true', '"ok":false,"ok":true'), 'phone_probe_invalid'),
+            (0, success + ' ' * 8192, 'phone_probe_invalid'),
+            (0, secret, 'phone_probe_invalid'),
+        ):
+            with self.subTest(code=code, reason=reason):
+                for name in ('log', 'probe-calls'):
+                    (self.root / name).unlink(missing_ok=True)
+                result = self.startup_probe(ami_report=body, ami_status=code)
+                self.assertNotEqual(result.returncode, 0)
+                messages = result.stdout + result.stderr + (self.root / 'log').read_text()
+                self.assertIn(reason, messages)
+                self.assertNotIn(secret, messages)
+                self.assertLess(len(messages), 2048)
+                self.assertEqual((self.root / 'probe-calls').read_text().splitlines(), ['--probe-ami'])
 
     def test_collector_startup_waits_through_systemd_restart_before_authentication(self):
         result=self.startup_probe(active_after=3)

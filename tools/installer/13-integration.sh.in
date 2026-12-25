@@ -179,16 +179,49 @@ verify_ami_with_repair() (
 )
 
 validate_phone_collector_probe_file() {
-  python3 -I - "$1" "$2" <<'PY'
+  python3 -I - "$1" "$2" "${3:-0}" <<'PY'
 import json
 import math
 import sys
 
-kind, path = sys.argv[1:]
-with open(path, encoding="utf-8") as handle:
-    result = json.load(handle)
-if not isinstance(result, dict) or result.get("ok") is not True:
-    raise SystemExit("Phone runtime probe failed; review the collector service and local AMI permissions.")
+kind, path, status = sys.argv[1:]
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+def reject(code):
+    raise SystemExit(f"SLL phone runtime check failed ({code}).")
+
+if status == "124":
+    reject("phone_probe_timeout")
+if int(status) >= 128:
+    reject("phone_probe_interrupted")
+try:
+    with open(path, "rb") as handle:
+        raw = handle.read(4097)
+    if len(raw) > 4096:
+        raise ValueError
+    result = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(result, dict):
+        raise ValueError
+except (OSError, ValueError, RecursionError):
+    reject("phone_probe_invalid" if status == "0" else "phone_probe_failed")
+
+# A nonzero supervisor result always fails, even with a complete reply. Only
+# known codes can enter the log. Never include Manager text or probe details.
+if status != "0" or result.get("ok") is not True:
+    code = result.get("failure_code")
+    if result.get("ok") is False and isinstance(code, str) and code in {
+        "phone_ami_action_rejected", "phone_ami_credentials_invalid", "phone_ami_disconnected",
+        "phone_ami_endpoint_invalid", "phone_ami_inventory_timeout", "phone_ami_response_incomplete",
+        "phone_channel_inventory_incomplete", "phone_dialplan_inventory_incomplete",
+        "phone_runtime_unavailable",
+    }:
+        reject(code)
+    reject("phone_probe_failed")
 if kind == "ami":
     if result.get("ping") is not True or result.get("show_dialplan") is not True:
         raise SystemExit("AMI Ping/ShowDialPlan authorization was not confirmed; the SLL account requires reporting permission.")
@@ -204,7 +237,7 @@ PY
 }
 
 verify_phone_collector() (
-  local probe_dir attempt service_ready=0
+  local probe_dir attempt service_ready=0 probe_status=0
   systemctl is-enabled --quiet sls-mass-notify-phone-events.service || {
       log "The phone outcome collector must be enabled and active. Review systemctl status sls-mass-notify-phone-events.service, then run Repair Installation."
       return 1
@@ -222,10 +255,12 @@ verify_phone_collector() (
   }
   probe_dir="$(mktemp -d "$INSTALL_TEMP_ROOT/sls-phone-collector-check.XXXXXX")" || return 1
   trap 'rm -f -- "$probe_dir/ami.json" "$probe_dir/health.json"; rmdir -- "$probe_dir" 2>/dev/null || true' EXIT
-  if ! sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 15 /usr/bin/python3 -I \
+  sls_supervised_as_asterisk /usr/bin/timeout --signal=TERM --kill-after=1 15 /usr/bin/python3 -I \
       /usr/local/bin/sls_mass_notify/sls_phone_admission.py --probe-ami >"$probe_dir/ami.json" 2>>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" \
-    || ! validate_phone_collector_probe_file ami "$probe_dir/ami.json" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1; then
-    log "The SLL phone runtime could not confirm AMI Ping and ShowDialPlan reporting authorization. Review the local AMI connection and run Repair Installation."
+    || probe_status=$?
+  if ! validate_phone_collector_probe_file ami "$probe_dir/ami.json" "$probe_status" >>"${INSTALL_LOG_OUTPUT:-$LOG_FILE}" 2>&1 \
+    || [ "$probe_status" -ne 0 ]; then
+    log "The Asterisk Manager readiness check failed. See $LOG_FILE for the reason. Check the local connection, reporting permissions and channel inventory before running Repair Installation."
     return 1
   fi
   for attempt in 1 2 3; do

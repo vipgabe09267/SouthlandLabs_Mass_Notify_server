@@ -5,7 +5,8 @@
 - Panic shortcuts explicitly release the confirmation call. The final acknowledgment ends within six seconds, even if a longer recording is installed. An accepted activation stays queued if the caller hangs up.
 - Incident delivery details show the result for each phone contact, including busy, answered and unconfirmed calls. Check these outcomes before repeating an alert.
 - Dial-in Paging hides inactive desktop listeners by default. You can still review and select them individually. Existing group members remain visible.
-- The backup worker reads back the operational snapshot before handing it to FreePBX. Deployment readiness flags failed snapshots. The archive verifier can check the newest file in one job directory and enforce a maximum age.
+- Backups retry brief conflicts with desktop status updates and verify the snapshot before handing it to FreePBX. Deployment Readiness flags failures. The archive verifier can check the newest file in one job directory and enforce a maximum age.
+- The installer reports Asterisk Manager timeouts, interrupted checks and rejected actions separately in the installation log.
 - FreePBX restores can queue integration repair when the backup process retains its original group. Deployment Readiness tracks restore verification independently of backup success.
 - The repair worker replaces a progress file whose permissions FreePBX reset during restore. An unreadable progress file no longer interrupts storage and delivery health checks.
 - When moving SLL settings to another PBX, standalone restores and configuration imports keep the receiving PBX’s local Asterisk Manager account and connection settings.

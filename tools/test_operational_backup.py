@@ -503,6 +503,58 @@ class OperationalBackupTests(unittest.TestCase):
         with self.assertRaises(OSError): backup.snapshot(alias, self.file)
         self.assertEqual(victim.read_bytes(), b'unrelated secret')
 
+    def test_poll_finishing_during_snapshot_captures_committed_presence(self):
+        path = self.data / 'desktop-last-seen.json'
+        path.write_bytes(b'{"before":1}')
+        path.chmod(0o600)
+        current = b'{"after":2}'
+        self.records[path.name] = current
+        with path.open('rb') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+
+            def commit(_delay):
+                replacement = self.data / 'presence-new'
+                replacement.write_bytes(current)
+                replacement.chmod(0o600)
+                replacement.replace(path)
+                fcntl.flock(writer, fcntl.LOCK_UN)
+
+            with mock.patch.object(backup.time, 'sleep', side_effect=commit) as wait:
+                body = self.snapshot()
+        wait.assert_called_once()
+        record = next(row for row in map(json.loads, body.splitlines()[1:-1]) if row['path'] == path.name)
+        self.assertEqual(base64.b64decode(record['base64']), current)
+        self.assertTrue(backup.inspect(body)['ok'])
+
+    def test_busy_presence_is_bounded_and_never_omitted(self):
+        path = self.data / 'desktop-last-seen.json'
+        path.write_bytes(b'{}')
+        path.chmod(0o600)
+        with path.open('rb') as writer, mock.patch.object(backup.time, 'sleep') as wait:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            with self.assertRaises((BlockingIOError, backup.RecoveryError)):
+                backup.snapshot(self.data, self.file)
+        self.assertGreater(wait.call_count, 0)
+        self.assertLessEqual(sum(call.args[0] for call in wait.call_args_list), 0.3)
+        self.assertFalse(self.file.exists())
+
+    def test_presence_retry_rejects_unsafe_replacement(self):
+        path = self.data / 'desktop-last-seen.json'
+        path.write_bytes(b'{}')
+        path.chmod(0o600)
+        with path.open('rb') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+
+            def replace(_delay):
+                path.unlink()
+                path.symlink_to(self.data / 'mass-notifications.config')
+
+            with mock.patch.object(backup.time, 'sleep', side_effect=replace) as wait:
+                with self.assertRaises((OSError, backup.RecoveryError)):
+                    backup.snapshot(self.data, self.file)
+        wait.assert_called_once()
+        self.assertFalse(self.file.exists())
+
     def test_busy_or_replaced_input_refuses_partial_snapshot(self):
         path = self.data / 'weather-delivery.json'
         with path.open('r+b') as held:

@@ -375,6 +375,19 @@ def read(path, maximum):
         return stream.read(size + 1)
 
 
+def read_snapshot_file(path, maximum):
+    # Each desktop poll can briefly hold the presence inode exclusively and
+    # replace it on commit. Reopen and validate the current file on each try.
+    # Budget at most 254 ms of backoff once per snapshot, never per ledger.
+    if path.name == 'desktop-last-seen.json':
+        for delay in (0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128):
+            try:
+                return read(path, maximum)
+            except BlockingIOError:
+                time.sleep(delay)
+    return read(path, maximum)
+
+
 def compressed_reports(path, remaining, output_remaining):
     # Keep the v2 record format. Read SQLite once under the incident locks,
     # without allocating a second database-sized buffer in the backup worker.
@@ -565,7 +578,8 @@ def captured_snapshot(data, output):
                     size, digest, encoded = compressed_reports(path, MAX_SOURCE_BYTES - total, MAX_ARCHIVE - written)
                     codec = 'zlib'
                 else:
-                    raw = compact_enterprise_payload(name, read(path, min(MAX_FILE if name == REPORTS else source_bound(name), MAX_SOURCE_BYTES - total)), start)
+                    limit = min(MAX_FILE if name == REPORTS else source_bound(name), MAX_SOURCE_BYTES - total)
+                    raw = compact_enterprise_payload(name, read_snapshot_file(path, limit), start)
                     size = len(raw)
                     digest = hashlib.sha256(raw).hexdigest()
                     encoded = zlib.compress(raw, 1) if size > 65536 else raw
