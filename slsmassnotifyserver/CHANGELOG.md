@@ -4,6 +4,7 @@
 
 - Panic shortcuts explicitly release the confirmation call. The final acknowledgment ends within six seconds, even if a longer recording is installed. An accepted activation stays queued if the caller hangs up.
 - Incident delivery details show the result for each phone contact, including busy, answered and unconfirmed calls. Check these outcomes before repeating an alert.
+- If Asterisk lists a channel twice during paging, the collector requests a fresh list once within the original timeout. It never uses the ambiguous list to release phone capacity.
 - Dial-in Paging hides inactive desktop listeners by default. You can still review and select them individually. Existing group members remain visible.
 - Backups retry brief conflicts with desktop status updates and verify the snapshot before handing it to FreePBX. Deployment Readiness flags failures. The archive verifier can check the newest file in one job directory and enforce a maximum age.
 - The installer reports Asterisk Manager timeouts, interrupted checks and rejected actions separately in the installation log.

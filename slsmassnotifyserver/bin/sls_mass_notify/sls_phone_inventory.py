@@ -23,9 +23,9 @@ def refresh(directory=DATA, *, settings_reader=None, ami_factory=None):
     from sls_notify import (ami_response_is_empty_contact_inventory, endpoint_format_summary,
                             get_registered_endpoint_info, saved_phone_format_overrides)
     class InventoryAmi(PhoneAmi):
-        def action(self, fields, complete_event=None):
+        def action(self, fields, complete_event=None, **options):
             if fields.get('Action') != 'PJSIPShowContacts':
-                return super().action(fields, complete_event)
+                return super().action(fields, complete_event, **options)
             action_id = secrets.token_hex(16)
             self.send({**fields, 'ActionID': action_id})
             deadline = time.monotonic() + 5

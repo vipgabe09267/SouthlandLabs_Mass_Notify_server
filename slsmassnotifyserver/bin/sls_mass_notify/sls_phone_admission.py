@@ -58,6 +58,10 @@ class PhoneAdmissionError(RuntimeError):
     """A fixed operator-safe category; never embeds contact URIs or credentials."""
 
 
+class _DuplicateChannelId(PhoneAdmissionError):
+    """A channel list captured during a transition may repeat a Uniqueid."""
+
+
 def checked_json(raw):
     try:
         return json.loads(raw, object_pairs_hook=_config_crypto._pairs,
@@ -279,7 +283,7 @@ def inventory_rows(inventory):
             raise PhoneAdmissionError('phone_channel_inventory_invalid')
         uid = row['uniqueid']
         if uid in result:
-            raise PhoneAdmissionError('phone_channel_inventory_invalid')
+            raise _DuplicateChannelId('phone_channel_inventory_invalid')
         if 'accountcode' not in row or not isinstance(row['accountcode'], str):
             raise PhoneAdmissionError('phone_channel_inventory_invalid')
         result[uid] = row
@@ -1734,10 +1738,13 @@ class PhoneAmi:
                 message[key] = value.lstrip()
         return message
 
-    def action(self, fields, complete_event=None, *, missing_database=False):
+    def action(self, fields, complete_event=None, *, missing_database=False, deadline=None):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError('phone_ami_timeout')
         action_id = os.urandom(16).hex()
         self.send({**fields, 'ActionID': action_id})
-        deadline = time.monotonic() + 5
+        if deadline is None:
+            deadline = time.monotonic() + 5
         response = None
         rows = []
         received_bytes = 0
@@ -1829,18 +1836,30 @@ class PhoneAmi:
         return result
 
     def inventory(self, generation, boot_id):
+        deadline = time.monotonic() + 5
+        try:
+            return self._inventory_once(generation, boot_id, deadline)
+        except _DuplicateChannelId:
+            # Asterisk can repeat a channel during page teardown. Discard the
+            # entire list, including its start time. Only retry this read.
+            pass
+        return self._inventory_once(generation, boot_id, deadline)
+
+    def _inventory_once(self, generation, boot_id, deadline):
         # Fence against binds that happen DURING collection. Completion time
         # would falsely make those channels eligible for absent-row cleanup.
         started = time.monotonic()
-        _, events = self.action({'Action': 'CoreShowChannels'}, 'CoreShowChannelsComplete')
+        _, events = self.action({'Action': 'CoreShowChannels'}, 'CoreShowChannelsComplete', deadline=deadline)
         rows = [event for event in events if event.get('Event') == 'CoreShowChannel']
         complete = events[-1]
         if (len(events) != len(rows) + 1 or any(any(key not in row for key in ('AccountCode', 'Uniqueid', 'Channel', 'Context')) for row in rows)
                 or not str(complete.get('ListItems', '')).isdigit() or int(complete['ListItems']) != len(rows)):
             raise PhoneAdmissionError('phone_channel_inventory_incomplete')
-        return {'complete': True, 'started_tick': started, 'generation': generation, 'boot_id': boot_id,
-                'channels': [{'uniqueid': row['Uniqueid'], 'accountcode': row['AccountCode'],
-                              'channel': row['Channel'], 'context': row['Context']} for row in rows]}
+        snapshot = {'complete': True, 'started_tick': started, 'generation': generation, 'boot_id': boot_id,
+                    'channels': [{'uniqueid': row['Uniqueid'], 'accountcode': row['AccountCode'],
+                                  'channel': row['Channel'], 'context': row['Context']} for row in rows]}
+        inventory_rows(snapshot)
+        return snapshot
 
     def dialplan(self, context, extension=None):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', context) or (extension is not None and not re.fullmatch(r'[+0-9A-Za-z_-]{1,80}', extension)):

@@ -1158,6 +1158,70 @@ class PhoneAmiTests(unittest.TestCase):
         self.assertEqual(inventory['channels'], [{'uniqueid': '1.1', 'accountcode': 'fixture', 'channel': 'PJSIP/1000-1', 'context': 'default'}])
         self.assertEqual(sock.sent[0]['Events'], 'off')
 
+    def test_duplicate_channel_snapshot_is_replaced_once_within_original_deadline(self):
+        requests = []
+        observed = []
+        callbacks = []
+        def responses(fields):
+            action_id = fields['ActionID']
+            success = {'Response': 'Success', 'ActionID': action_id}
+            if fields['Action'] == 'Login':
+                return [success]
+            self.assertEqual(fields['Action'], 'CoreShowChannels')
+            requests.append(action_id)
+            row = {'Event': 'CoreShowChannel', 'ActionID': action_id, 'Uniqueid': '1.1',
+                   'AccountCode': '', 'Channel': 'PJSIP/1000-1', 'Context': 'default'}
+            if len(requests) == 1:
+                observed.append(time.monotonic())
+                rows = [row, dict(row, Channel='PJSIP/1000-2')]
+            else:
+                rows = [dict(row, Uniqueid='2.1')]
+            return [success, *rows, {'Event': 'Hangup', 'Uniqueid': str(len(requests))},
+                    {'Event': 'CoreShowChannelsComplete', 'ActionID': action_id, 'ListItems': str(len(rows))}]
+        with phone.PhoneAmi({'ami': {'username': 'fixture', 'password': 'not-logged'}},
+                            events=True, callback=callbacks.append, connect=lambda *a, **kw: self.Socket(responses)) as ami:
+            with mock.patch.object(ami, 'receive', wraps=ami.receive) as receive:
+                inventory = ami.inventory('a' * 32, 'fixture-boot')
+        self.assertEqual(len(set(requests)), 2)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len({call.args[0] for call in receive.call_args_list}), 1)
+        self.assertGreaterEqual(inventory['started_tick'], observed[0])
+        self.assertEqual(list(phone.inventory_rows(inventory)[1]), ['2.1'])
+        self.assertEqual([row['Uniqueid'] for row in callbacks], ['1', '2'])
+
+    def test_persistent_duplicate_channel_inventory_rejected_without_merging(self):
+        ami = phone.PhoneAmi({})
+        item = {'Event': 'CoreShowChannel', 'Uniqueid': '1.1', 'AccountCode': '',
+                'Channel': 'Local/1000@fixture-1;1', 'Context': 'default'}
+        complete = {'Event': 'CoreShowChannelsComplete', 'ListItems': '2'}
+        with mock.patch.object(ami, 'action', return_value=({}, [item, item, complete])) as request:
+            with self.assertRaisesRegex(phone.PhoneAdmissionError, 'phone_channel_inventory_invalid'):
+                ami.inventory('a' * 32, 'fixture-boot')
+            self.assertEqual(request.call_count, 2)
+        with mock.patch.object(ami, 'action', return_value=({}, [item, dict(item, Uniqueid=''), complete])) as request:
+            with self.assertRaisesRegex(phone.PhoneAdmissionError, 'phone_channel_inventory_invalid'):
+                ami.inventory('a' * 32, 'fixture-boot')
+            self.assertEqual(request.call_count, 1)
+
+    def test_inventory_does_not_send_a_retry_after_expiry(self):
+        ami = phone.PhoneAmi({})
+        tick = [100.0]
+        def late_duplicate(fields):
+            row = {'Event': 'CoreShowChannel', 'ActionID': fields['ActionID'], 'Uniqueid': '1.2',
+                   'AccountCode': '', 'Channel': 'PJSIP/1000-1', 'Context': 'default'}
+            finish = {'Event': 'CoreShowChannelsComplete', 'ActionID': fields['ActionID'], 'ListItems': '2'}
+            return [{'Response': 'Success', 'ActionID': fields['ActionID']}, row, row, finish]
+        ami.sock = self.Socket(late_duplicate)
+        validate = phone.inventory_rows
+        def expire(snapshot):
+            tick[0] += 5
+            return validate(snapshot)
+        with mock.patch.object(phone.time, 'monotonic', side_effect=lambda: tick[0]), \
+                mock.patch.object(phone, 'inventory_rows', side_effect=expire):
+            with self.assertRaisesRegex(TimeoutError, 'phone_ami_timeout'):
+                ami.inventory('a' * 32, 'fixture-boot')
+        self.assertEqual(len(ami.sock.sent), 1)
+
     def test_truncated_inventory_and_malformed_messages_fail_closed(self):
         def responses(fields):
             success = {'Response': 'Success', 'ActionID': fields['ActionID']}
