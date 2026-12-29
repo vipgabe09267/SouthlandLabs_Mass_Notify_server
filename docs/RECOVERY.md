@@ -20,15 +20,15 @@ on this local keyring. Review retained archives before manually retiring keys.
 
 ## Verify a retained backup
 
-In FreePBX Backup & Restore, choose Mass Notifications and a storage destination in the intended job. In 0.2.5-beta, upgrades preserve each job’s selections. Include System Recordings if you want the original FreePBX recordings as well as imported SLL tones.
+In FreePBX Backup & Restore, choose Mass Notifications and a storage destination in the intended job. Upgrades preserve each job’s selections. Include System Recordings if you want the original FreePBX recordings as well as imported SLL tones.
 
-FreePBX can return exit code zero when a module failed and only metadata was saved. Check the backup log and the file at its destination. From a 0.2.5-beta source checkout, run the following as an account with read access to a private, unencrypted FreePBX 17 archive.
+FreePBX can return exit code zero when a module failed and only metadata was saved. Check the backup log and the file at its destination. From a 0.2.6-beta source checkout, run the following as an account with read access to a private, unencrypted FreePBX 17 archive.
 
 ```bash
 python3 -I tools/verify_freepbx_backup.py /private/path/backup.tar.gz
 ```
 
-The 0.2.6-beta candidate also checks the operational snapshot after writing it. A successful snapshot confirms staging on the PBX. To monitor the retained copy, run the following on the backup host after the job finishes. Use a private directory for one backup job and set the maximum age to suit its schedule.
+SLL verifies each operational snapshot before handing it to FreePBX. A successful snapshot confirms staging on the PBX. To monitor the retained copy, run the following on the backup host after the job finishes. Use a private directory for one backup job and set the maximum age to suit its schedule.
 
 ```bash
 python3 -I tools/verify_freepbx_backup.py --latest /private/backups/nightly --max-age-hours 36
@@ -42,7 +42,7 @@ The check reads single or combined backups without extracting files. It compares
 
 The operational snapshot preserves recognized weather deduplication files, cross-zone claims, queued weather delivery records, lightning storm and provider quota state, phone call evidence and daily reservations, desktop event publication and receipt records, announcement jobs, incident histories and schedule state. Private payloads can contain recipient addresses, message text and provider routing, so handle this evidence like the configuration. Runtime code, credentials from the central configuration, models, generated media, lock files, live process identities and unrelated files are not included in this separate evidence file. Configuration and custom tones are backed up separately; ordinary FreePBX call records and external log archives need their own backup policy.
 
-Each hash covers the bytes stored in the snapshot. SLL compacts expired temporary Labs entries before hashing. Files are captured individually. A busy or changing file can stop backup. In 0.2.5-beta, capture scans up to 100,000 entries for up to five seconds and stores up to 25,000 records. Most files are limited to 16 MiB. The desktop journal and two audit logs allow 64 MiB each. Incident reports share the 256 MiB total source budget. The encoded archive must fit in 128 MiB after compression. Custom tones have a separate limit of 100 files, 20 MiB each and 200 MiB total. Export retained history and review retention before reaching these limits.
+Each hash covers the bytes stored in the snapshot. SLL compacts expired temporary Labs entries before hashing. Files are captured individually. A busy or changing file can stop backup. In 0.2.6-beta, capture scans up to 100,000 entries for up to five seconds and stores up to 25,000 records. Most files are limited to 16 MiB. The desktop journal and two audit logs allow 64 MiB each. Incident reports share the 256 MiB total source budget. The encoded archive must fit in 128 MiB after compression. Custom tones have a separate limit of 100 files, 20 MiB each and 200 MiB total. Export retained history and review retention before reaching these limits.
 
 Restore verifies the manifest and every evidence record, then retains the archive under:
 
@@ -69,7 +69,7 @@ Existing operational data on the target PBX is preserved. Do not manually copy t
 
 ## Interrupted announcements
 
-Version 0.2.5-beta keeps a list of pending job IDs in `announcement-jobs/pending-index.json`. The first lookup imports existing markers. Routine reconciliation checks those markers again, repairs missing ones and removes stale references. Each job file still holds the delivery state.
+SLL keeps a list of pending job IDs in `announcement-jobs/pending-index.json`. The first lookup imports existing markers. Routine reconciliation checks those markers again, repairs missing ones and removes stale references. Each job file still holds the delivery state.
 
 If a worker stops during submission, check **Delivery details** for the channel receipts before deciding whether to send again. SLL marks uncertain submissions for review and does not replay them automatically. If installation reports pending work, let the worker and reconciliation finish. Preserve the job files, markers, locks and index together if the warning persists. Deleting them can lose the evidence needed to distinguish an unsent alert from an uncertain delivery.
 

@@ -6,22 +6,22 @@
 
 Send a page to desk phones, show a message on desktops, and notify people by email, SMS or webhook from one FreePBX announcement. Schedule recurring messages, set up dial-in paging and review delivery results for each destination.
 
-**[0.2.5-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.5-beta)** · FreePBX 17 · Debian 12 (amd64) · [Changelog](CHANGELOG.md)
+**[0.2.6-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.6-beta)** · FreePBX 17 · Debian 12 (amd64) · [Changelog](CHANGELOG.md)
 
-**0.2.6-beta is an unpublished candidate.** It improves panic call release, shows phone outcomes in incidents and filters inactive desktop listeners. The installation commands below still use the published 0.2.5-beta release. [See the changes](CHANGELOG.md)
+**New in 0.2.6-beta** · Panic calls hang up after confirmation. Incident details show what happened at each phone. Dial-in Paging hides inactive desktops by default, and backup checks now verify the snapshot before handing it to FreePBX. [See all changes](CHANGELOG.md#026-beta)
 
 > **Beta software.** Test your phones, desktop clients and delivery providers before use. Do not rely on SLL for emergency or life-safety alerts.
 
 [Install or update](#install-or-update) · [Requirements](#requirements) · [Features](#features) · [Service commands](#service-commands) · [Documentation](#documentation)
 
-## Desktop audio in 0.2.5-beta
+## Desktop audio and live paging
 
 Use Windows app **1.0.17-beta or later**. Older versions show **Update required** in Help & Diagnostics and can still receive alerts.
 
 - **Announcements** can request silence, a local chime, speech or both. Local mute still applies. Earlier clients may read a message even when you select silence.
-- **Dial-in Paging** can include selected desktops alongside phones or on their own. Select the computers under **Desktop listeners** in the paging group, then save and apply the changes. Each listener must enable live paging in the app. See [Desktop listeners](docs/PAGING.md#desktop-listeners).
+- **Dial-in Paging** can include selected desktops alongside phones or on their own. Select the computers under **Desktop listeners** in the paging group, then save and apply the changes. Each listener must enable live paging in the app. Inactive desktops are hidden by default. Existing group members stay visible. See [Desktop listeners](docs/PAGING.md#desktop-listeners).
 
-## Additional weather alerts in 0.2.5-beta
+## Additional weather alerts
 
 Under **Weather Alerts → Additional NWS events**, select the products you want and review each zone’s recipients before applying. These choices apply to every matching zone. None are selected on upgrade.
 
@@ -54,18 +54,18 @@ Check the [module versions](#requirements) first. For an upgrade, take a FreePBX
 
 ```bash
 curl --fail --location --proto '=https' --tlsv1.2 -o sls-bootstrap.sh \
-  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.5-beta/tools/install_bootstrap.sh &&
+  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.6-beta/tools/install_bootstrap.sh &&
 printf '%s\n' '6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d10837bba930114  sls-bootstrap.sh' | sha256sum --check &&
-sudo bash ./sls-bootstrap.sh 0.2.5-beta --upgrade
+sudo bash ./sls-bootstrap.sh 0.2.6-beta --upgrade
 ```
 
 ### Fresh installation
 
 ```bash
 curl --fail --location --proto '=https' --tlsv1.2 -o sls-bootstrap.sh \
-  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.5-beta/tools/install_bootstrap.sh &&
+  https://raw.githubusercontent.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/v0.2.6-beta/tools/install_bootstrap.sh &&
 printf '%s\n' '6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d10837bba930114  sls-bootstrap.sh' | sha256sum --check &&
-sudo bash ./sls-bootstrap.sh 0.2.5-beta
+sudo bash ./sls-bootstrap.sh 0.2.6-beta
 ```
 
 Each command checks the bootstrap before it runs. The bootstrap verifies the publisher signature and the installer checks the module archive. Keep `--upgrade` on an existing PBX so verification uses its installed publisher policy. [Release verification](docs/FIRST_INSTALL_VERIFICATION.md) · [Offline installation](docs/INSTALLER_OPERATIONS.md#offline-support-bundles)

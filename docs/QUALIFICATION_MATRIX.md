@@ -1,10 +1,25 @@
 # Qualification boundaries
 
-## 0.2.6-beta (unpublished)
+## 0.2.6-beta (published)
 
-Local checks cover early panic confirmation, call release before dispatch, receipt timeouts, per-contact results, desktop listener selection, staged backup corruption and monitoring. The desktop test includes the 1.0.17-beta paging and announcement audio suites. A simulated SIP endpoint cannot confirm playback on a physical phone.
+[Signed release assets](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.6-beta) · [Installation requirements](../INSTALL.md#administration-modes)
 
-Qualify the exact installer and package together. Record the tested platform, upgrade source, recovery outcome, any skipped checks and the handset and Windows observations separately.
+The signed package was installed over 0.2.5-beta on a FreePBX 17 PBX. All 2,651 package files matched after installation. Doctor passed 16 of 16 checks twice. Both administration routes responded over HTTPS. Settings, phone history, recordings and scheduled jobs were preserved.
+
+The isolated installation tests used Debian 12.15 amd64, Framework 17.0.35, Dashboard 17.0.5, Core 17.0.19, Backup 17.0.13, Recordings 17.0.6, Asterisk 20.7.0, Apache 2.4.72 and PHP 8.2.37. They covered switching administration modes, verifying a native backup, restoring it and completing the queued repair. Separate storage tests exhausted blocks and inodes, then verified a retry with history intact.
+
+The build ran 492 fixture suites. Two needed separate checks for the timezone catalogue and trigger actions. Both passed in the supplementary tests. A paging test exposed a repeated Asterisk channel ID. The collector now requests a fresh list once. The failing case passed on replay.
+
+A 48-hour simulated desktop workload recorded 18,000 receipts for 18,000 expected deliveries. The desktop tests covered the 1.0.17-beta client contract, reconnection and live paging. Test physical handset release, Windows playback, external delivery providers and the public HTTPS route at each site. A delivery receipt cannot establish that a person heard a page.
+
+| Release file | SHA-256 |
+| --- | --- |
+| install_bootstrap.sh | `6396cb691cba8e35fc93430808cbfe9ff2de6f67d64c8ccd9d10837bba930114` |
+| install_release.sh | `787c77ceb1d08ef30ff5974003eae27b84859bc3143cfc7925059072694caa8f` |
+| slsmassnotifyserver-0.2.6-beta.tgz | `c90a51d022ec9a8c41da9963789687238d40a31d14a97059895dd2be6cfa96f0` |
+| sll-admin.html | `22feaa7b87a67f758f4858eca6e781a88f3dd869f173ab3ddb87d83f25e505b4` |
+| release-manifest.json | `29c30f4afd39a4b0032f77c346b2d4490ac683838d65f9edd8bc915dccb31167` |
+| release-manifest.sig | `e7e9ab99d82332ebfee7cbc60bae93260f1b98a1bf42c0660e3cf4f3421ef291` |
 
 ## 0.2.5-beta (published)
 

@@ -1,8 +1,8 @@
 # SLL Mass Notify Server Control API
 
-The unpublished 0.2.6-beta candidate keeps the existing endpoints and desktop protocols. When FreePBX has recorded a snapshot, readiness includes a `native_backup` check. A successful snapshot still needs verification at its storage destination.
+The published [0.2.6-beta release](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.6-beta) keeps the v1 routes and desktop protocols. System Recording searches accept up to 200 Unicode characters.
 
-The published [0.2.5-beta release](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/releases/tag/v0.2.5-beta) keeps the v1 routes. System Recording searches accept up to 200 Unicode characters.
+When FreePBX has recorded a snapshot, readiness includes a `native_backup` check. [Verify the retained archive](RECOVERY.md#verify-a-retained-backup) at the storage destination as a separate step.
 
 The API contract remains additive: notification
 payload schema **1** and desktop SSE protocol **2** are unchanged. Labs features

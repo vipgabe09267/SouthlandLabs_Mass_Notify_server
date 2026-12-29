@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.6-beta (unpublished)
+## 0.2.6-beta
 
 - Panic shortcuts explicitly release the confirmation call. The final acknowledgment ends within six seconds, even if a longer recording is installed. An accepted activation stays queued if the caller hangs up.
 - Incident delivery details show the result for each phone contact, including busy, answered and unconfirmed calls. Check these outcomes before repeating an alert.
